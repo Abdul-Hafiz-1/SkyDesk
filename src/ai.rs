@@ -128,7 +128,182 @@ fn reasoning_temperature(level: &str) -> f64 {
     }
 }
 
+/// Multi-turn agent step: sends real structured conversation history + tool results
+/// across the free-tier provider waterfall (`primary -> fallback -> error`), preserving context!
+pub fn ask_agent_step(
+    user_prompt: &str,
+    history: &[(crate::conversation::Role, String)],
+    settings: &AppSettings,
+) -> Result<(String, String), String> {
+    let has_groq = !settings.local_only_mode && !groq_key(settings).is_empty();
+    let has_gemini = !settings.local_only_mode && !gemini_key(settings).is_empty();
+    let ollama_ok = settings.ai_provider == "ollama";
+    let mut chain = providers::text_waterfall(&settings.ai_provider, has_groq, has_gemini, ollama_ok);
+    if !settings.local_only_mode && settings.ai_provider == "openrouter" && !settings.ai_api_key.trim().is_empty() {
+        chain.insert(0, "openrouter");
+    }
+    if chain.is_empty() {
+        return Err("No eligible free AI provider is configured. Running in local-only mode.".to_string());
+    }
+
+    let sys = format!(
+        "You are SkyDesk, an intelligent, honest, context-aware Windows desktop AI agent.\n\
+         Always use prior conversation history to resolve follow-ups (e.g. 'What about tomorrow?', 'the second one').\n\
+         Never fabricate live data (use `get_weather`, `search_web`, `get_desktop_state`, `uia_snapshot`, `read_file`).\n\
+         Never claim an action succeeded unless the tool result confirms ok=true.\n{}\n{}",
+        crate::agent::tools::tool_catalog_prompt(),
+        if settings.custom_instructions.trim().is_empty() {
+            String::new()
+        } else {
+            format!("User instructions: {}", settings.custom_instructions.trim())
+        }
+    );
+
+    let max_tokens = speed_max_tokens(&settings.model_speed).max(260);
+    let temp = reasoning_temperature(&settings.reasoning);
+
+    let mut errors = Vec::new();
+    for prov in chain {
+        if providers::is_on_cooldown(prov) {
+            errors.push(format!("{prov}: cooling down"));
+            continue;
+        }
+        if !providers::check_budget(prov, settings.max_daily_requests) {
+            errors.push(format!("{prov}: daily budget reached"));
+            continue;
+        }
+        let model = if prov == settings.ai_provider && !settings.ai_model.trim().is_empty() {
+            settings.ai_model.trim().to_string()
+        } else {
+            providers::default_free_model(prov).to_string()
+        };
+        if !providers::is_free_model_allowed(prov, &model) {
+            errors.push(format!("{prov}: model '{model}' not on free-tier allowlist"));
+            continue;
+        }
+
+        let res: Result<(u32, String), String> = match prov {
+            "ollama" => {
+                let endpoint = if settings.ai_endpoint.trim().is_empty() {
+                    "http://localhost:11434/api/chat"
+                } else {
+                    settings.ai_endpoint.trim()
+                };
+                let mut msgs = vec![json!({"role": "system", "content": sys})];
+                for (r, txt) in history {
+                    let role_s = match r {
+                        crate::conversation::Role::User => "user",
+                        crate::conversation::Role::Assistant => "assistant",
+                        _ => "system",
+                    };
+                    msgs.push(json!({"role": role_s, "content": txt}));
+                }
+                msgs.push(json!({"role": "user", "content": user_prompt}));
+                let body = json!({
+                    "model": model,
+                    "stream": false,
+                    "keep_alive": "30m",
+                    "format": "json",
+                    "options": {"temperature": temp, "num_predict": max_tokens},
+                    "messages": msgs
+                });
+                http::post_json_status(endpoint, None, &body.to_string(), HARD_TIMEOUT_MS)
+            }
+            "gemini" => {
+                let key = gemini_key(settings);
+                let endpoint = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                );
+                let mut contents = Vec::new();
+                for (r, txt) in history {
+                    let role_s = match r {
+                        crate::conversation::Role::Assistant => "model",
+                        _ => "user",
+                    };
+                    contents.push(json!({"role": role_s, "parts": [{"text": txt}]}));
+                }
+                contents.push(json!({"role": "user", "parts": [{"text": user_prompt}]}));
+                let body = json!({
+                    "systemInstruction": {"parts": [{"text": sys}]},
+                    "contents": contents,
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": temp,
+                        "maxOutputTokens": max_tokens
+                    }
+                });
+                http::post_json_status(&endpoint, None, &body.to_string(), HARD_TIMEOUT_MS)
+            }
+            _ => {
+                let key = if prov == "groq" { groq_key(settings) } else { settings.ai_api_key.trim() };
+                let endpoint = if prov == "groq" {
+                    "https://api.groq.com/openai/v1/chat/completions"
+                } else {
+                    "https://openrouter.ai/api/v1/chat/completions"
+                };
+                let mut msgs = vec![json!({"role": "system", "content": sys})];
+                for (r, txt) in history {
+                    let role_s = match r {
+                        crate::conversation::Role::User => "user",
+                        crate::conversation::Role::Assistant => "assistant",
+                        _ => "system",
+                    };
+                    msgs.push(json!({"role": role_s, "content": txt}));
+                }
+                msgs.push(json!({"role": "user", "content": user_prompt}));
+                let body = json!({
+                    "model": model,
+                    "temperature": temp,
+                    "max_tokens": max_tokens,
+                    "messages": msgs
+                });
+                http::post_json_status(endpoint, Some(key), &body.to_string(), HARD_TIMEOUT_MS)
+            }
+        };
+
+        match res {
+            Ok((status, resp_text)) => {
+                if let Some(kind) = ProviderErrorKind::from_http_status(status) {
+                    let safe = crate::security::redact_secrets(&resp_text);
+                    providers::record_failure(prov, kind, safe.clone());
+                    errors.push(format!("{prov}: {safe}"));
+                    continue;
+                }
+                let raw_content = match prov {
+                    "ollama" => serde_json::from_str::<serde_json::Value>(&resp_text)
+                        .ok()
+                        .and_then(|v| v.get("message")?.get("content")?.as_str().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                    "gemini" => serde_json::from_str::<serde_json::Value>(&resp_text)
+                        .ok()
+                        .and_then(|v| v.get("candidates")?.get(0)?.get("content")?.get("parts")?.get(0)?.get("text")?.as_str().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                    _ => serde_json::from_str::<serde_json::Value>(&resp_text)
+                        .ok()
+                        .and_then(|v| v.get("choices")?.get(0)?.get("message")?.get("content")?.as_str().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                };
+                if raw_content.trim().is_empty() {
+                    providers::record_failure(prov, ProviderErrorKind::EmptyResponse, "Empty response".into());
+                    errors.push(format!("{prov}: empty response"));
+                    continue;
+                }
+                let est = ((sys.len() + user_prompt.len() + raw_content.len()) / 4).max(1) as u64;
+                providers::record_success(prov, est);
+                return Ok((raw_content, prov.to_string()));
+            }
+            Err(e) => {
+                let (kind, safe) = classify_transport_err(&e);
+                providers::record_failure(prov, kind, safe.clone());
+                errors.push(format!("{prov}: {safe}"));
+            }
+        }
+    }
+    Err(crate::security::redact_secrets(&errors.join(" | ")))
+}
+
 /// Text inference with strict free-tier waterfall (`primary → other eligible free providers`).
+#[allow(dead_code)]
 pub fn ask(prompt: &str, settings: &AppSettings) -> Result<AiPlan, String> {
     let fg = crate::win::foreground_window_title();
     let enriched = if fg.is_empty() || fg == "SkyDesk" {

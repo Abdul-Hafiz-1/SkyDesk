@@ -83,10 +83,54 @@ try {
 }
 "#;
 
-    /// Optional local TTS process manager (Piper TTS with Windows SAPI fallback).
+    /// Authoritative voice session lifecycle state.
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum VoiceLifecycle {
+        Idle,
+        Listening,
+        Transcribing,
+        Processing,
+        Executing,
+        Speaking,
+        Interrupted,
+        Error,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TtsEvent {
+        Ready,
+        Started(String),
+        Finished,
+        Stopped,
+        Error(String),
+        Exited,
+    }
+
+    pub fn parse_tts_event(line: &str) -> Option<TtsEvent> {
+        let t = line.trim();
+        if t == "READY" {
+            Some(TtsEvent::Ready)
+        } else if let Some(rest) = t.strip_prefix("STARTED:") {
+            Some(TtsEvent::Started(rest.trim().to_string()))
+        } else if t == "FINISHED" {
+            Some(TtsEvent::Finished)
+        } else if t == "STOPPED" {
+            Some(TtsEvent::Stopped)
+        } else if let Some(rest) = t.strip_prefix("ERROR:") {
+            Some(TtsEvent::Error(rest.trim().to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Optional local TTS process manager (Piper TTS with Windows SAPI fallback)
+    /// with full stdout/stderr event reporting (`STARTED`/`FINISHED`/`STOPPED`/`ERROR`).
     pub struct LocalTts {
         child: Child,
         stdin: Option<std::process::ChildStdin>,
+        pub rx: Receiver<TtsEvent>,
+        pub speaking: bool,
     }
 
     impl LocalTts {
@@ -96,8 +140,8 @@ try {
             cmd.arg("-u")
                 .arg(script)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -105,15 +149,44 @@ try {
             }
             let mut child = cmd.spawn().ok()?;
             let stdin = child.stdin.take();
-            Some(Self { child, stdin })
+            let stdout = child.stdout.take()?;
+            let stderr = child.stderr.take();
+            let (tx, rx) = mpsc::channel::<TtsEvent>();
+
+            let tx_out = tx.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(ev) = parse_tts_event(&line) {
+                        let _ = tx_out.send(ev);
+                    }
+                }
+                let _ = tx_out.send(TtsEvent::Exited);
+            });
+
+            if let Some(err_stream) = stderr {
+                thread::spawn(move || {
+                    let reader = BufReader::new(err_stream);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            let _ = tx.send(TtsEvent::Error(t.to_string()));
+                        }
+                    }
+                });
+            }
+
+            Some(Self { child, stdin, rx, speaking: false })
         }
 
         pub fn speak(&mut self, text: &str) {
             use std::io::Write;
             if let Some(sin) = self.stdin.as_mut() {
                 let clean = text.replace('\n', " ").replace('\r', " ");
-                let _ = writeln!(sin, "SPEAK:{clean}");
-                let _ = sin.flush();
+                if writeln!(sin, "SPEAK:{clean}").is_ok() {
+                    let _ = sin.flush();
+                    self.speaking = true;
+                }
             }
         }
 
@@ -123,6 +196,22 @@ try {
                 let _ = writeln!(sin, "STOP");
                 let _ = sin.flush();
             }
+            self.speaking = false;
+        }
+
+        pub fn poll_events(&mut self) -> Vec<TtsEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.rx.try_recv() {
+                match ev {
+                    TtsEvent::Started(_) => self.speaking = true,
+                    TtsEvent::Finished | TtsEvent::Stopped | TtsEvent::Error(_) | TtsEvent::Exited => {
+                        self.speaking = false;
+                    }
+                    TtsEvent::Ready => {}
+                }
+                out.push(ev);
+            }
+            out
         }
     }
 
@@ -254,4 +343,26 @@ pub fn spawn(ctx: egui::Context, engine: &str, mic_device: Option<i32>) -> Resul
     }
 
     Ok(VoiceProcess { child, rx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tts_worker_events() {
+        assert_eq!(parse_tts_event("READY"), Some(TtsEvent::Ready));
+        assert_eq!(
+            parse_tts_event("STARTED:Hello world\r\n"),
+            Some(TtsEvent::Started("Hello world".to_string()))
+        );
+        assert_eq!(parse_tts_event("FINISHED"), Some(TtsEvent::Finished));
+        assert_eq!(parse_tts_event("STOPPED"), Some(TtsEvent::Stopped));
+        assert_eq!(
+            parse_tts_event("ERROR: SAPI failed"),
+            Some(TtsEvent::Error("SAPI failed".to_string()))
+        );
+        assert_eq!(parse_tts_event("noise line"), None);
+        assert_eq!(parse_tts_event(""), None);
+    }
 }

@@ -125,7 +125,15 @@ mod imp {
         }
     }
 
-    pub fn post_json(url: &str, bearer: Option<&str>, body: &str, timeout_ms: i32) -> Result<String, String> {
+    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+    pub fn request_text(
+        verb: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+        timeout_ms: i32,
+    ) -> Result<String, String> {
         let parsed = parse_url(url)?;
         let agent = wide("SkyDesk/1.0");
         let session = Handle(unsafe {
@@ -144,7 +152,7 @@ mod imp {
             return Err(format!("Could not connect to {}.", parsed.host));
         }
 
-        let verb_w = wide("POST");
+        let verb_w = wide(verb);
         let path_w = wide(&parsed.path);
         let flags = if parsed.secure { WINHTTP_FLAG_SECURE } else { 0 };
         let req = Handle(unsafe {
@@ -162,29 +170,34 @@ mod imp {
             return Err("WinHttpOpenRequest failed.".to_string());
         }
 
-        let mut hdr = String::from("Content-Type: application/json\r\n");
+        let mut hdr = String::new();
+        if body.is_some() {
+            hdr.push_str("Content-Type: application/json\r\n");
+        }
         if let Some(tok) = bearer {
             if !tok.is_empty() {
                 hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
             }
         }
-        let hdr_w = wide(&hdr);
-        unsafe {
-            WinHttpAddRequestHeaders(
-                req.0,
-                hdr_w.as_ptr(),
-                (hdr_w.len() - 1) as u32,
-                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-            );
+        if !hdr.is_empty() {
+            let hdr_w = wide(&hdr);
+            unsafe {
+                WinHttpAddRequestHeaders(
+                    req.0,
+                    hdr_w.as_ptr(),
+                    (hdr_w.len() - 1) as u32,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
         }
 
-        let body_bytes = body.as_bytes();
+        let body_bytes = body.map(|b| b.as_bytes()).unwrap_or(&[]);
         let sent = unsafe {
             WinHttpSendRequest(
                 req.0,
                 ptr::null(),
                 0,
-                body_bytes.as_ptr() as *const c_void,
+                if body_bytes.is_empty() { ptr::null() } else { body_bytes.as_ptr() as *const c_void },
                 body_bytes.len() as u32,
                 body_bytes.len() as u32,
                 0,
@@ -214,11 +227,18 @@ mod imp {
 
         let mut out = Vec::with_capacity(2048);
         loop {
+            if out.len() >= MAX_RESPONSE_BYTES {
+                break;
+            }
             let mut avail: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
                 break;
             }
-            let chunk = avail.min(65536) as usize;
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(out.len());
+            let chunk = (avail.min(65536) as usize).min(remaining);
+            if chunk == 0 {
+                break;
+            }
             let start = out.len();
             out.resize(start + chunk, 0);
             let mut read: u32 = 0;
@@ -243,9 +263,25 @@ mod imp {
         Ok(text)
     }
 
+    pub fn post_json(url: &str, bearer: Option<&str>, body: &str, timeout_ms: i32) -> Result<String, String> {
+        request_text("POST", url, bearer, Some(body), timeout_ms)
+    }
+
+    pub fn get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
+        request_text("GET", url, None, None, timeout_ms)
+    }
+
     /// Returns `(status_code, body)` for structured error classification (`429/401/403/5xx`).
     pub fn post_json_status(url: &str, bearer: Option<&str>, body: &str, timeout_ms: i32) -> Result<(u32, String), String> {
-        match post_json(url, bearer, body, timeout_ms) {
+        map_status(post_json(url, bearer, body, timeout_ms))
+    }
+
+    pub fn get_text_status(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
+        map_status(get_text(url, timeout_ms))
+    }
+
+    fn map_status(res: Result<String, String>) -> Result<(u32, String), String> {
+        match res {
             Ok(b) => Ok((200, b)),
             Err(e) => {
                 if let Some(rest) = e.strip_prefix("HTTP ") {
@@ -262,7 +298,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::post_json_status;
+pub use imp::{get_text_status, post_json_status};
 
 #[cfg(not(windows))]
 pub fn post_json(_url: &str, _bearer: Option<&str>, _body: &str, _timeout_ms: i32) -> Result<String, String> {

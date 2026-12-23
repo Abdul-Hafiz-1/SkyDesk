@@ -1,5 +1,8 @@
+use crate::agent;
 use crate::ai;
+use crate::conversation::{self, ConversationStore};
 use crate::cursor_overlay;
+use crate::diagnostics;
 use crate::engine::{self, Action};
 use crate::input_monitor;
 use crate::providers;
@@ -89,6 +92,7 @@ enum EngineMsg {
     Done { task_id: u64, result: String, restore: bool },
     Failed { task_id: u64, error: String, restore: bool },
     AiReply { task_id: u64, reply: String, command: String },
+    AgentFinished { task_id: u64, reply: String, provider: String, items: Vec<String> },
     SpeedTest(Result<u128, String>),
 }
 
@@ -102,6 +106,7 @@ struct ScreenshotCfg {
 
 pub struct SkyDeskApp {
     settings: AppSettings,
+    conversations: ConversationStore,
     draft: String,
     tasks: Vec<TaskRecord>,
     next_task_id: u64,
@@ -158,6 +163,7 @@ impl SkyDeskApp {
         // Screenshot mode renders a clean, deterministic first-run view: saved
         // settings and task history from earlier sessions are ignored.
         let settings = if is_shot { AppSettings::default() } else { AppSettings::load() };
+        let conversations = if is_shot { ConversationStore::default() } else { ConversationStore::load() };
         let mut tasks = if is_shot { Vec::new() } else { load_tasks() };
         if tasks.is_empty() {
             tasks.push(welcome_task());
@@ -192,6 +198,7 @@ impl SkyDeskApp {
 
         let mut app = Self {
             settings,
+            conversations,
             draft: String::new(),
             tasks,
             next_task_id,
@@ -404,6 +411,7 @@ impl SkyDeskApp {
                         }
                     }
                     if is_current {
+                        diagnostics::record(task_id, "task_done", true, &result);
                         self.set_activity(ActivityKind::Success, result);
                         engine::play_cue("done");
                         if self.settings.save_recordings {
@@ -435,6 +443,9 @@ impl SkyDeskApp {
                         }
                     }
                     if is_current {
+                        diagnostics::record(task_id, "task_failed", false, &error);
+                        self.conversations.record_error(&error, Some(task_id));
+                        self.conversations.save();
                         self.set_activity(ActivityKind::Error, format!("Could not complete: {error}"));
                         let idx = self.tasks.iter().position(|t| t.id == task_id);
                         if let Some(i) = idx {
@@ -476,6 +487,9 @@ impl SkyDeskApp {
                         task.log.push(format!("{}  ✓ AI: {shown}", now_label()));
                     }
                     if is_current {
+                        diagnostics::record(task_id, "ai_reply", true, truncate_chars(&shown, 100));
+                        self.conversations.record_assistant(&shown, Some(task_id));
+                        self.conversations.save();
                         self.set_activity(ActivityKind::Success, shown);
                     }
                     self.save_tasks();
@@ -487,6 +501,41 @@ impl SkyDeskApp {
                             self.submit_draft(ctx);
                         }
                     }
+                }
+                EngineMsg::AgentFinished { task_id, reply, provider, items } => {
+                    let is_current = self.working == Some(task_id);
+                    if is_current {
+                        self.working = None;
+                        self.working_since = None;
+                        self.active_cancel = None;
+                    }
+                    self.conversations.record_assistant(&reply, Some(task_id));
+                    if !items.is_empty() {
+                        self.conversations.active_mut().last_result_items = items;
+                    }
+                    self.conversations.save();
+                    self.live_caption = Some(reply.clone());
+                    self.live_caption_sender = if provider.is_empty() {
+                        "SkyDesk".to_string()
+                    } else {
+                        format!("SkyDesk ({provider})")
+                    };
+                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                        task.status = TaskStatus::Done;
+                        task.log.push(format!("{}  ✓ {reply}", now_label()));
+                    }
+                    if is_current {
+                        self.set_activity(ActivityKind::Success, reply.clone());
+                    }
+                    if self.settings.tts_enabled {
+                        if self.tts.is_none() {
+                            self.tts = voice::LocalTts::spawn();
+                        }
+                        if let Some(tts) = self.tts.as_mut() {
+                            tts.speak(&reply);
+                        }
+                    }
+                    self.save_tasks();
                 }
                 EngineMsg::SpeedTest(res) => {
                     self.ai_speed_status = Some(match res {
@@ -521,6 +570,17 @@ impl SkyDeskApp {
                 VoiceEvent::Text(text) => {
                     let text = text.trim().to_string();
                     if text.is_empty() {
+                        continue;
+                    }
+                    // Echo protection: if TTS is actively speaking, only allow explicit stop/barge-in.
+                    if self.tts.as_ref().is_some_and(|t| t.speaking) {
+                        let low = text.to_lowercase();
+                        if low.contains("stop") || low.contains("cancel") || low.contains("quiet") {
+                            if let Some(tts) = self.tts.as_mut() {
+                                tts.stop();
+                            }
+                            self.set_activity(ActivityKind::Info, "Speech interrupted.");
+                        }
                         continue;
                     }
                     self.draft = text.clone();
@@ -900,6 +960,11 @@ impl SkyDeskApp {
                 }
                 Action::Unknown(original) => {
                     if ai::is_enabled(&self.settings) {
+                        let turn_id = diagnostics::new_turn_id();
+                        let history = self.conversations.active().context_turns(16);
+                        self.conversations.record_user(original, Some(id));
+                        self.conversations.save();
+
                         let tx = self.engine_tx.clone();
                         let ctx2 = ctx.clone();
                         let cfg = self.settings.clone();
@@ -911,36 +976,74 @@ impl SkyDeskApp {
                         self.set_activity(ActivityKind::Info, format!("Thinking via {}…", cfg.ai_provider));
                         self.save_tasks();
                         thread::spawn(move || {
-                            if cancel.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            match ai::ask(&prompt_text, &cfg) {
-                                Ok(plan) => {
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        let _ = tx.send(EngineMsg::AiReply {
-                                            task_id: id,
-                                            reply: plan.reply,
-                                            command: plan.command,
-                                        });
-                                        ctx2.request_repaint();
+                            agent::runtime::run_turn(
+                                turn_id,
+                                &prompt_text,
+                                &history,
+                                &cfg,
+                                &cancel,
+                                &mut |ev| {
+                                    match ev {
+                                        agent::runtime::AgentEvent::Status(s) => {
+                                            let _ = tx.send(EngineMsg::Log { task_id: id, line: s });
+                                        }
+                                        agent::runtime::AgentEvent::ToolStarted { name, args } => {
+                                            let _ = tx.send(EngineMsg::Log {
+                                                task_id: id,
+                                                line: format!("→ Tool `{name}` {args}"),
+                                            });
+                                        }
+                                        agent::runtime::AgentEvent::ToolFinished(res) => {
+                                            let _ = tx.send(EngineMsg::Log {
+                                                task_id: id,
+                                                line: format!(
+                                                    "{} Tool `{}` ({}, {}ms): {}",
+                                                    if res.ok { "✓" } else { "!" },
+                                                    res.name,
+                                                    if res.verified { "verified" } else { "unverified" },
+                                                    res.elapsed_ms,
+                                                    truncate_chars(&res.output, 140)
+                                                ),
+                                            });
+                                        }
+                                        agent::runtime::AgentEvent::AwaitingConfirm { call, reason } => {
+                                            let _ = tx.send(EngineMsg::Failed {
+                                                task_id: id,
+                                                error: format!("{reason} (tool `{}`)", call.name),
+                                                restore: false,
+                                            });
+                                        }
+                                        agent::runtime::AgentEvent::Finished { reply, provider, items } => {
+                                            let _ = tx.send(EngineMsg::AgentFinished {
+                                                task_id: id,
+                                                reply,
+                                                provider,
+                                                items,
+                                            });
+                                        }
+                                        agent::runtime::AgentEvent::Cancelled(msg) => {
+                                            let _ = tx.send(EngineMsg::Done {
+                                                task_id: id,
+                                                result: msg,
+                                                restore: false,
+                                            });
+                                        }
+                                        agent::runtime::AgentEvent::Failed(err) => {
+                                            let _ = tx.send(EngineMsg::Failed {
+                                                task_id: id,
+                                                error: err,
+                                                restore: false,
+                                            });
+                                        }
                                     }
-                                }
-                                Err(error) => {
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        let _ = tx.send(EngineMsg::Failed {
-                                            task_id: id,
-                                            error,
-                                            restore: false,
-                                        });
-                                        ctx2.request_repaint();
-                                    }
-                                }
-                            }
+                                    ctx2.request_repaint();
+                                },
+                            );
                         });
                         return;
                     }
                     let msg = format!(
-                        "I couldn't map “{}” locally. Turn on a free AI brain in Settings (Ollama / Groq / Gemini) or try: open notepad, show hello, screenshot, help.",
+                        "I couldn't map “{}” locally. Turn on a free AI brain in Settings (Groq / Gemini / Ollama) or try: open notepad, what is 2+2, show hello, screenshot, help.",
                         truncate_chars(original, 44)
                     );
                     if let Some(t) = self.tasks.last_mut() {
@@ -1868,6 +1971,12 @@ impl SkyDeskApp {
                         if ui.selectable_value(&mut self.notes_dir, "Notes".to_string(), "Notes").clicked() {
                             ui.close_menu();
                         }
+                        if ui.selectable_value(&mut self.notes_dir, "Chat".to_string(), "Chat").clicked() {
+                            ui.close_menu();
+                        }
+                        if ui.selectable_value(&mut self.notes_dir, "Diagnostics".to_string(), "Diagnostics").clicked() {
+                            ui.close_menu();
+                        }
                     });
                 let remaining = (combos_rect.width() - 116.0).max(160.0);
                 if self.notes_dir == "Tasks" {
@@ -1885,6 +1994,15 @@ impl SkyDeskApp {
                                 }
                             }
                         });
+                } else if self.notes_dir == "Chat" {
+                    let conv_title = truncate_chars(&self.conversations.active().title, 26);
+                    ui.label(RichText::new(conv_title).size(11.5).color(TEXT_SECONDARY));
+                    if soft_button(ui, "new_chat_btn", "New chat", false, 78.0) {
+                        self.conversations.new_conversation();
+                        self.set_activity(ActivityKind::Info, "Started a new conversation.");
+                    }
+                } else if self.notes_dir == "Diagnostics" {
+                    ui.label(RichText::new("Recent turn timeline (secrets redacted)").size(11.0).color(TEXT_TERTIARY));
                 } else {
                     egui::ComboBox::from_id_salt("notes_file_combo_notes")
                         .width(remaining)
@@ -1938,6 +2056,43 @@ impl SkyDeskApp {
     }
 
     fn notes_content(&self) -> String {
+        if self.notes_dir == "Diagnostics" {
+            return format!(
+                "DIAGNOSTICS (last 40 events, secrets redacted)\n────────────────────────────────────────────\n{}",
+                diagnostics::format_recent(40)
+            );
+        }
+        if self.notes_dir == "Chat" {
+            let conv = self.conversations.active();
+            let mut out = format!("CONVERSATION: {}\n", conv.title);
+            out.push_str(&format!(
+                "({} saved conversation{} · {} message{} in active thread)\n",
+                self.conversations.conversations.len(),
+                if self.conversations.conversations.len() == 1 { "" } else { "s" },
+                conv.messages.len(),
+                if conv.messages.len() == 1 { "" } else { "s" },
+            ));
+            out.push_str("────────────────────────────────────────────\n");
+            if !conv.summary.is_empty() {
+                out.push_str(&format!("[Summary] {}\n\n", conv.summary));
+            }
+            if conv.messages.is_empty() {
+                out.push_str("No messages yet.\n\nAsk a question or give a multi-step command — follow-ups\nlike \"What about tomorrow?\" or \"Open the second one\" will\nuse this thread's context automatically.\n");
+            } else {
+                for m in &conv.messages {
+                    let who = match m.role {
+                        conversation::Role::User => "YOU",
+                        conversation::Role::Assistant => "SKYDESK",
+                        conversation::Role::Tool => "TOOL",
+                        conversation::Role::Observation => "OBS",
+                        conversation::Role::Error => "ERR",
+                        conversation::Role::System => "SYS",
+                    };
+                    out.push_str(&format!("{who}: {}\n\n", m.content));
+                }
+            }
+            return out;
+        }
         if self.notes_dir == "Notes" {
             let mut out = String::from("ALL NOTES\n\n");
             let mut any = false;
@@ -2416,6 +2571,34 @@ impl SkyDeskApp {
         }
     }
 
+    fn poll_tts(&mut self) {
+        let mut events = Vec::new();
+        if let Some(tts) = self.tts.as_mut() {
+            events = tts.poll_events();
+        }
+        for ev in events {
+            match ev {
+                voice::TtsEvent::Started(_) => {
+                    diagnostics::record(0, "tts_started", true, "Speaking reply");
+                }
+                voice::TtsEvent::Finished => {
+                    diagnostics::record(0, "tts_finished", true, "Speech completed");
+                }
+                voice::TtsEvent::Stopped => {
+                    diagnostics::record(0, "tts_stopped", true, "Speech interrupted/stopped");
+                }
+                voice::TtsEvent::Error(e) => {
+                    diagnostics::record(0, "tts_error", false, &e);
+                    self.set_activity(ActivityKind::Warn, format!("Speech error: {e}"));
+                }
+                voice::TtsEvent::Exited => {
+                    diagnostics::record(0, "tts_exited", false, "TTS worker exited");
+                    self.tts = None;
+                }
+                voice::TtsEvent::Ready => {}
+            }
+        }
+    }
 }
 
 impl eframe::App for SkyDeskApp {
@@ -2424,6 +2607,7 @@ impl eframe::App for SkyDeskApp {
         let t = self.now_t();
         self.poll_engine(ctx);
         self.poll_voice(ctx);
+        self.poll_tts();
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);
 

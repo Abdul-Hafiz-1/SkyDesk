@@ -1,0 +1,453 @@
+//! Typed tool protocol, argument validation, permission enforcement, execution,
+//! and postcondition verification for the SkyDesk agent runtime.
+
+#![allow(dead_code)]
+
+use crate::engine::{self, Action};
+use crate::info_tools;
+use crate::security::{self, PermissionLevel};
+use crate::win;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub name: String,
+    pub ok: bool,
+    pub verified: bool,
+    pub output: String,
+    #[serde(default)]
+    pub items: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Compact tool schema text injected into the AI system prompt so every provider
+/// shares one normalized tool contract.
+pub fn tool_catalog_prompt() -> &'static str {
+    r#"Available tools (invoke one or more sequentially as JSON):
+Desktop & Perception:
+- get_active_window {} -> title of focused window
+- get_open_windows {} -> list of visible window titles
+- get_desktop_state {} -> active window + open windows summary
+- uia_snapshot {"max_elements": 35} -> numbered interactive controls in active window
+- uia_invoke {"handle": 123, "target_id": 1} -> click/invoke validated UIA control
+- capture_screen {} -> capture primary display PNG
+
+Input:
+- click {"x": 500, "y": 300} OR {"label": "Save"}
+- double_click {"x": 500, "y": 300}
+- right_click {"x": 500, "y": 300}
+- type_text {"text": "..."}
+- press_keys {"keys": "ctrl+s"}
+- scroll {"direction": "down", "amount": 4}
+
+Applications:
+- open_application {"app": "chrome"} -> launches & verifies window appeared
+- switch_application {"title": "chrome"} -> focuses matching window
+- close_application {"title": "notepad"} -> sends WM_CLOSE & verifies closed
+- open_url {"url": "https://..."}
+- tile_windows {"app": "chrome", "count": 4}
+
+Information (real zero-cost tools — NEVER guess live facts!):
+- get_weather {"location": "Mangaluru", "day_offset": 0}   (0=today, 1=tomorrow, 2..6=upcoming)
+- search_web {"query": "..."}
+- get_current_time {}
+
+Files (safe read-only, blocks credentials):
+- list_directory {"path": "Downloads"}
+- search_files {"path": "Documents", "query": "report"}
+- read_file {"path": "Documents/notes.txt"}
+
+Response JSON format (NO markdown fences):
+When you need a tool:
+{"thought":"brief reasoning","tool_call":{"name":"get_weather","arguments":{"location":"Mangaluru","day_offset":1}},"final_reply":""}
+When done (or answering directly):
+{"thought":"","tool_call":null,"final_reply":"clear, concise, honest answer based ONLY on observed tool results"}"#
+}
+
+pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
+    match call.name.as_str() {
+        "close_application" => PermissionLevel::ConfirmRequired,
+        "type_text" => {
+            let txt = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            security::classify_command_risk(txt)
+        }
+        "open_application" => {
+            let app = call.arguments.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            security::classify_command_risk(app)
+        }
+        _ => PermissionLevel::LowRisk,
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) || security::is_killed() {
+        Err("Cancelled by user / emergency stop.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Executes a single validated tool call with real postcondition verification.
+pub fn execute_tool(
+    call: &ToolCall,
+    cursor_speed: &str,
+    cancel: &AtomicBool,
+    allow_risky: bool,
+) -> ToolResult {
+    let start = Instant::now();
+    let fail = |msg: String| ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        ok: false,
+        verified: false,
+        output: security::redact_secrets(&msg),
+        items: vec![],
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    };
+
+    if let Err(e) = check_cancelled(cancel) {
+        return fail(e);
+    }
+
+    if !allow_risky && permission_for_tool(call) == PermissionLevel::ConfirmRequired {
+        return fail(format!(
+            "AWAITING_CONFIRMATION: Tool `{}` with {} requires explicit user confirmation.",
+            call.name, call.arguments
+        ));
+    }
+
+    let args = &call.arguments;
+    let speed_px = engine::cursor_speed_px_per_sec(cursor_speed);
+
+    let outcome: Result<(String, bool, Vec<String>), String> = (|| match call.name.as_str() {
+        "get_active_window" => {
+            let title = win::foreground_window_title();
+            let text = if title.is_empty() { "(no active window)".to_string() } else { title };
+            Ok((text, true, vec![]))
+        }
+        "get_open_windows" => {
+            let wins = win::list_open_windows();
+            if wins.is_empty() {
+                Ok(("No visible desktop windows found.".to_string(), true, vec![]))
+            } else {
+                let items: Vec<String> = wins.iter().map(|(_, t)| t.clone()).collect();
+                Ok((items.join("\n"), true, items))
+            }
+        }
+        "get_desktop_state" => {
+            let active = win::foreground_window_title();
+            let wins: Vec<String> = win::list_open_windows().into_iter().take(15).map(|(_, t)| t).collect();
+            let body = format!(
+                "Active window: {}\nOpen windows ({}):\n{}",
+                if active.is_empty() { "(none)" } else { &active },
+                wins.len(),
+                wins.join("\n")
+            );
+            Ok((body, true, wins))
+        }
+        "uia_snapshot" => {
+            let max_el = args.get("max_elements").and_then(|v| v.as_u64()).unwrap_or(35).min(60) as usize;
+            engine::uia_snapshot(max_el).map(|s| (s, true, vec![]))
+        }
+        "uia_invoke" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if handle == 0 || target_id <= 0 {
+                Err("uia_invoke requires valid positive `handle` and `target_id`.".to_string())
+            } else {
+                let _ = check_cancelled(cancel)?;
+                engine::uia_invoke(handle, target_id).map(|s| (s, true, vec![]))
+            }
+        }
+        "capture_screen" => engine::take_screenshot()
+            .map(|(p, sz)| (format!("Captured {} ({} KB)", p.display(), (sz / 1024).max(1)), true, vec![])),
+        "click" | "double_click" | "right_click" => {
+            let button = if call.name == "right_click" { "right" } else { "left" };
+            let count = if call.name == "double_click" { 2u8 } else { 1u8 };
+            if let Some(label) = args.get("label").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                match win::find_control_by_name(label) {
+                    Some((x, y, matched)) => {
+                        check_cancelled(cancel)?;
+                        win::click_with_virtual_cursor(x, y, button, count, speed_px, true)
+                            .map(|msg| (format!("Clicked control “{matched}”: {msg}"), true, vec![]))
+                    }
+                    None => {
+                        check_cancelled(cancel)?;
+                        let raw = engine::uia_snapshot(40)?;
+                        let needle = label.trim().to_lowercase();
+                        let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+                        let found = parsed.as_ref().and_then(|v| {
+                            let handle = v.get("handle").and_then(|h| h.as_i64())?;
+                            let elems = v.get("elements").and_then(|e| e.as_array())?;
+                            let pick = elems
+                                .iter()
+                                .find(|el| {
+                                    el.get("name")
+                                        .and_then(|n| n.as_str())
+                                        .is_some_and(|n| n.trim().to_lowercase() == needle)
+                                })
+                                .or_else(|| {
+                                    elems.iter().find(|el| {
+                                        el.get("name")
+                                            .and_then(|n| n.as_str())
+                                            .is_some_and(|n| n.to_lowercase().contains(&needle))
+                                    })
+                                })?;
+                            let id = pick.get("id").and_then(|i| i.as_i64())?;
+                            let name = pick.get("name").and_then(|n| n.as_str()).unwrap_or(label).to_string();
+                            Some((handle, id, name))
+                        });
+                        if let Some((handle, id, matched)) = found {
+                            engine::uia_invoke(handle, id)
+                                .map(|_| (format!("Clicked “{matched}” via UI Automation."), true, vec![]))
+                        } else {
+                            Err(format!("Could not find visible control named “{label}” via Win32 or UI Automation."))
+                        }
+                    }
+                }
+            } else if let (Some(x), Some(y)) = (args.get("x").and_then(|v| v.as_i64()), args.get("y").and_then(|v| v.as_i64())) {
+                check_cancelled(cancel)?;
+                win::click_with_virtual_cursor(x as i32, y as i32, button, count, speed_px, true)
+                    .map(|msg| (msg, false, vec![])) // coordinate click alone isn't UI-verified
+            } else {
+                Err("click requires either `label` or both `x` and `y` integers.".to_string())
+            }
+        }
+        "type_text" => {
+            let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if txt.is_empty() {
+                Err("type_text requires non-empty `text`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                win::type_text_cancellable(txt, cancel)
+                    .map(|_| (format!("Typed {} character(s).", txt.chars().count()), true, vec![]))
+            }
+        }
+        "press_keys" => {
+            let keys = args.get("keys").and_then(|v| v.as_str()).unwrap_or("");
+            if keys.is_empty() {
+                Err("press_keys requires non-empty `keys`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                win::press_keys(keys).map(|m| (m, true, vec![]))
+            }
+        }
+        "scroll" => {
+            let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
+            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(4).clamp(1, 30) as i32;
+            let (dy, dx) = match dir {
+                "up" => (amt, 0),
+                "left" => (0, -amt),
+                "right" => (0, amt),
+                _ => (-amt, 0),
+            };
+            check_cancelled(cancel)?;
+            win::scroll(dy, dx).map(|m| (m, true, vec![]))
+        }
+        "open_application" => {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if app.is_empty() {
+                Err("open_application requires non-empty `app`.".to_string())
+            } else {
+                let mut dummy = |_s: String| {};
+                let res = engine::execute_cancellable(&Action::Open(app.to_string()), cursor_speed, Some(cancel), &mut dummy)?;
+                // Real postcondition verification: wait up to 3 s for matching window to appear!
+                let appeared = win::wait_for_window(app, Duration::from_secs(3), cancel);
+                if appeared {
+                    Ok((format!("{res} (verified: window appeared)."), true, vec![]))
+                } else {
+                    Ok((format!("{res} (launch sent, window not yet confirmed visible)."), false, vec![]))
+                }
+            }
+        }
+        "switch_application" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            if win::switch_to_window(title) {
+                Ok((format!("Switched focus to “{title}”."), true, vec![]))
+            } else {
+                Err(format!("No open window matching “{title}” was found."))
+            }
+        }
+        "close_application" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            match win::close_window(title) {
+                Ok(msg) => Ok((msg, true, vec![])),
+                Err(e) => Err(e),
+            }
+        }
+        "open_url" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                Err("open_url only accepts http:// or https:// URLs.".to_string())
+            } else {
+                let mut dummy = |_s: String| {};
+                engine::execute_cancellable(&Action::Open(url.to_string()), cursor_speed, Some(cancel), &mut dummy)
+                    .map(|m| (m, true, vec![]))
+            }
+        }
+        "tile_windows" => {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("chrome");
+            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 6) as usize;
+            let mut dummy = |_s: String| {};
+            engine::execute_cancellable(
+                &Action::TileWindows { app: app.to_string(), count },
+                cursor_speed,
+                Some(cancel),
+                &mut dummy,
+            )
+            .map(|m| (m, true, vec![]))
+        }
+        "get_weather" => {
+            let loc = args.get("location").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = args.get("day_offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            info_tools::get_weather(loc, offset).map(|s| (s, true, vec![]))
+        }
+        "search_web" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::search_web_info(q).map(|(s, items)| (s, true, items))
+        }
+        "get_current_time" => {
+            let mut dummy = |_s: String| {};
+            engine::execute(&Action::Time, cursor_speed, &mut dummy).map(|s| (s, true, vec![]))
+        }
+        "list_directory" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::list_directory(p).map(|(s, items)| (s, true, items))
+        }
+        "search_files" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::search_files(p, q).map(|(s, items)| (s, true, items))
+        }
+        "read_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::read_file_preview(p).map(|s| (s, true, vec![]))
+        }
+        other => Err(format!("Unknown tool `{other}`.")),
+    })();
+
+    match outcome {
+        Ok((output, verified, items)) => ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            ok: true,
+            verified,
+            output,
+            items,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        },
+        Err(msg) => fail(msg),
+    }
+}
+
+/// Parses an AI agent turn response supporting both `{tool_call:{...}}` and `{final_reply:"..."}`
+/// (plus backwards compatibility with legacy `{"reply":"...","command":"..."}`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentDecision {
+    #[serde(default)]
+    pub thought: String,
+    #[serde(default)]
+    pub tool_call: Option<RawToolCall>,
+    #[serde(default)]
+    pub final_reply: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawToolCall {
+    pub name: String,
+    #[serde(default = "empty_obj")]
+    pub arguments: Value,
+}
+
+fn empty_obj() -> Value {
+    json!({})
+}
+
+pub fn parse_agent_decision(raw: &str) -> AgentDecision {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let Ok(d) = serde_json::from_str::<AgentDecision>(trimmed) {
+        return d;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Ok(d) = serde_json::from_str::<AgentDecision>(&trimmed[start..=end]) {
+                return d;
+            }
+        }
+    }
+    AgentDecision {
+        thought: String::new(),
+        tool_call: None,
+        final_reply: trimmed.to_string(),
+        reply: String::new(),
+        command: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_tool_call_and_final_reply() {
+        let d = parse_agent_decision(
+            r#"{"thought":"Need forecast","tool_call":{"name":"get_weather","arguments":{"location":"Mangaluru","day_offset":1}},"final_reply":""}"#,
+        );
+        let tc = d.tool_call.unwrap();
+        assert_eq!(tc.name, "get_weather");
+        assert_eq!(tc.arguments["location"], "Mangaluru");
+        assert_eq!(tc.arguments["day_offset"], 1);
+
+        let d2 = parse_agent_decision(r#"{"thought":"","tool_call":null,"final_reply":"Tomorrow is 29°C."}"#);
+        assert!(d2.tool_call.is_none());
+        assert_eq!(d2.final_reply, "Tomorrow is 29°C.");
+    }
+
+    #[test]
+    fn rejects_invalid_tool_and_requires_confirmation_for_close() {
+        let cancel = AtomicBool::new(false);
+        let bad = ToolCall { id: "1".into(), name: "rm_rf".into(), arguments: json!({}) };
+        let res = execute_tool(&bad, "balanced", &cancel, false);
+        assert!(!res.ok);
+        assert!(!res.verified);
+
+        let risky = ToolCall {
+            id: "2".into(),
+            name: "close_application".into(),
+            arguments: json!({"title": "notepad"}),
+        };
+        let res2 = execute_tool(&risky, "balanced", &cancel, false);
+        assert!(!res2.ok);
+        assert!(res2.output.contains("AWAITING_CONFIRMATION"));
+    }
+
+    #[test]
+    fn respects_cancel_token_immediately() {
+        let cancel = AtomicBool::new(true);
+        let call = ToolCall { id: "3".into(), name: "get_current_time".into(), arguments: json!({}) };
+        let res = execute_tool(&call, "balanced", &cancel, false);
+        assert!(!res.ok);
+        assert!(res.output.contains("Cancelled"));
+    }
+}

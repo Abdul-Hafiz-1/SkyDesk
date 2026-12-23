@@ -195,14 +195,17 @@ mod imp {
         true
     }
 
-    /// Types literal Unicode text into the currently focused window.
-    pub fn type_text(text: &str) -> Result<(), String> {
+    /// Types literal Unicode text into the currently focused window, aborting immediately on cancel.
+    pub fn type_text_cancellable(text: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
         if text.is_empty() {
             return Err("Nothing to type.".to_string());
         }
-        // Small lead-in lets the previously focused window become active.
         thread::sleep(Duration::from_millis(80));
         for ch in text.chars() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+                return Err("Typing cancelled.".to_string());
+            }
+            crate::input_monitor::mark_self_input();
             match ch {
                 '\n' => {
                     key_tap(0x0D, false);
@@ -222,6 +225,12 @@ mod imp {
             thread::sleep(Duration::from_millis(3));
         }
         Ok(())
+    }
+
+    /// Types literal Unicode text into the currently focused window.
+    pub fn type_text(text: &str) -> Result<(), String> {
+        let dummy = std::sync::atomic::AtomicBool::new(false);
+        type_text_cancellable(text, &dummy)
     }
 
     fn parse_key_token(raw: &str) -> Option<(u8, bool)> {
@@ -843,6 +852,102 @@ mod imp {
         Ok(take)
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> i32;
+    }
+
+    /// Lists visible top-level windows as `(hwnd_isize, title)`, excluding SkyDesk overlays.
+    pub fn list_open_windows() -> Vec<(isize, String)> {
+        struct Ctx {
+            out: Vec<(isize, String)>,
+        }
+        extern "system" fn cb(hwnd: Hwnd, lparam: isize) -> i32 {
+            let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() || title == "SkyDesk" || title == "SkyDesk Cursor" {
+                return 1;
+            }
+            ctx.out.push((hwnd as isize, title));
+            1
+        }
+        let mut ctx = Ctx { out: Vec::new() };
+        unsafe {
+            EnumWindows(cb, &mut ctx as *mut Ctx as isize);
+        }
+        ctx.out
+    }
+
+    /// Focuses and restores the first visible window whose title contains `needle`.
+    pub fn switch_to_window(needle: &str) -> bool {
+        let q = needle.trim().to_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        if let Some((hwnd_raw, _)) = list_open_windows()
+            .into_iter()
+            .find(|(_, t)| t.to_lowercase().contains(&q))
+        {
+            const SW_RESTORE: i32 = 9;
+            unsafe {
+                ShowWindow(hwnd_raw as Hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd_raw as Hwnd);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sends `WM_CLOSE` to the first window matching `needle` and verifies it closes.
+    pub fn close_window(needle: &str) -> Result<String, String> {
+        let q = needle.trim().to_lowercase();
+        if q.is_empty() {
+            return Err("Specify which window to close.".to_string());
+        }
+        let Some((hwnd_raw, title)) = list_open_windows()
+            .into_iter()
+            .find(|(_, t)| t.to_lowercase().contains(&q))
+        else {
+            return Err(format!("No open window matching “{needle}” found."));
+        };
+        const WM_CLOSE: u32 = 0x0010;
+        unsafe {
+            PostMessageW(hwnd_raw as Hwnd, WM_CLOSE, 0, 0);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !list_open_windows().iter().any(|(h, _)| *h == hwnd_raw) {
+                return Ok(format!("Closed “{title}” (verified)."));
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        Ok(format!("Sent close request to “{title}” (may be awaiting save prompt)."))
+    }
+
+    /// Condition-based dynamic wait: polls until a window matching `needle` appears or timeout expires.
+    pub fn wait_for_window(needle: &str, timeout: Duration, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        let q = needle.trim().to_lowercase();
+        let q_stem = q.strip_suffix(".exe").unwrap_or(&q).to_string();
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+                return false;
+            }
+            if list_open_windows()
+                .iter()
+                .any(|(_, t)| t.to_lowercase().contains(&q_stem))
+            {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        false
+    }
+
     pub fn foreground_window_title() -> String {
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_null() {
@@ -995,3 +1100,26 @@ mod fallback {
 
 #[cfg(not(windows))]
 pub use fallback::*;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_to_screen_validates_bounds_and_confidence() {
+        let (sw, sh) = screen_size();
+        if sw > 0 && sh > 0 {
+            let (x0, y0) = norm_to_screen(0.0, 0.0, Some(0.9)).unwrap();
+            assert_eq!((x0, y0), (0, 0));
+            let (xm, ym) = norm_to_screen(500.0, 500.0, None).unwrap();
+            assert!((xm - sw / 2).abs() <= 2);
+            assert!((ym - sh / 2).abs() <= 2);
+            let (x1, y1) = norm_to_screen(1000.0, 1000.0, Some(1.0)).unwrap();
+            assert_eq!((x1, y1), (sw - 1, sh - 1));
+        }
+        assert!(norm_to_screen(-1.0, 500.0, Some(0.9)).is_err());
+        assert!(norm_to_screen(1001.0, 500.0, Some(0.9)).is_err());
+        assert!(norm_to_screen(f64::NAN, 100.0, Some(0.9)).is_err());
+        assert!(norm_to_screen(500.0, 500.0, Some(0.2)).is_err());
+    }
+}

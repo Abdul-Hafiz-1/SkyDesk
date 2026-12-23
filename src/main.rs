@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod ai;
+mod conversation;
 mod cursor_overlay;
+mod diagnostics;
 mod engine;
 mod http;
+mod info_tools;
 mod input_monitor;
 mod providers;
 mod router;

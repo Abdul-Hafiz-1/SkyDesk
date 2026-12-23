@@ -3,9 +3,9 @@ Offline local TTS worker for SkyDesk using Piper TTS (CPU-first, zero cloud cost
 with clean fallback to Windows SAPI System.Speech.Synthesis if no Piper voice ONNX file
 is present yet.
 
-Usage (line-buffered stdin/stdout):
+Explicit structured event protocol (stdout, UTF-8, line-buffered):
   stdin:  SPEAK:<text>   |   STOP   |   QUIT
-  stdout: SPEAKING       |   DONE   |   ERROR:<msg>
+  stdout: READY          |   STARTED:<text>   |   FINISHED   |   STOPPED   |   ERROR:<msg>
 """
 
 import os
@@ -16,8 +16,11 @@ import io
 
 
 def emit(line: str) -> None:
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 
 class TtsEngine:
@@ -37,7 +40,7 @@ class TtsEngine:
                 from piper.voice import PiperVoice
                 self._piper = PiperVoice.load(self._voice_path)
             except Exception as exc:
-                emit(f"ERROR:Piper load failed ({exc}), falling back to Windows SAPI voice.")
+                emit(f"ERROR:Piper load failed ({exc}), using Windows SAPI fallback.")
                 self._piper = None
 
     def stop(self) -> None:
@@ -53,7 +56,9 @@ class TtsEngine:
         text = text.strip()
         if not text:
             return
-        emit("SPEAKING")
+        preview = text[:60].replace("\n", " ")
+        emit(f"STARTED:{preview}")
+
         if self._piper is not None:
             try:
                 import numpy as np
@@ -62,7 +67,7 @@ class TtsEngine:
                 with wave.open(buf, "wb") as wf:
                     self._piper.synthesize(text, wf)
                 if self._stop.is_set():
-                    emit("DONE")
+                    emit("STOPPED")
                     return
                 buf.seek(0)
                 with wave.open(buf, "rb") as wf:
@@ -70,10 +75,11 @@ class TtsEngine:
                     pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
                 sd.play(pcm, samplerate=sr, blocking=False)
                 while sd.get_stream() is not None and sd.get_stream().active:
-                    if self._stop.wait(0.05):
+                    if self._stop.wait(0.04):
                         sd.stop()
-                        break
-                emit("DONE")
+                        emit("STOPPED")
+                        return
+                emit("FINISHED")
                 return
             except Exception as exc:
                 emit(f"ERROR:Piper synth failed: {exc}")
@@ -90,14 +96,22 @@ class TtsEngine:
             proc = subprocess.Popen(
                 ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps],
                 creationflags=0x08000000,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
             )
             while proc.poll() is None:
-                if self._stop.wait(0.05):
+                if self._stop.wait(0.04):
                     proc.terminate()
-                    break
+                    emit("STOPPED")
+                    return
+            if proc.returncode != 0:
+                err = (proc.stderr.read() or "").strip() if proc.stderr else ""
+                emit(f"ERROR:SAPI TTS exited {proc.returncode}: {err}")
+                return
+            emit("FINISHED")
         except Exception as exc:
             emit(f"ERROR:Local TTS failed: {exc}")
-        emit("DONE")
 
 
 def main() -> None:
@@ -106,7 +120,7 @@ def main() -> None:
     except Exception:
         pass
     engine = TtsEngine()
-    worker = None
+    emit("READY")
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -116,12 +130,12 @@ def main() -> None:
             break
         if line == "STOP":
             engine.stop()
+            emit("STOPPED")
             continue
         if line.startswith("SPEAK:"):
             engine.stop()
             msg = line[6:].strip()
-            worker = threading.Thread(target=engine.speak, args=(msg,), daemon=True)
-            worker.start()
+            threading.Thread(target=engine.speak, args=(msg,), daemon=True).start()
 
 
 if __name__ == "__main__":
