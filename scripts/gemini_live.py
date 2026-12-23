@@ -365,7 +365,7 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "browser_fill",
-        "description": "Fill an input field via CDP and verify the resulting value.",
+        "description": "Fill an input field via CDP and verify the resulting value (no physical mouse move).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -373,6 +373,69 @@ SKYDESK_TOOL_DECLARATIONS = [
                 "value": {"type": "STRING"},
             },
             "required": ["selector", "value"],
+        },
+    },
+    {
+        "name": "browser_inspect_form",
+        "description": "Enumerate all form controls (including below the fold), labels, required flags, options, values, and validation errors via CDP.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_fill_form",
+        "description": "Fill multiple form fields semantically (text, select dropdown, checkbox, radio, date) without moving the physical mouse, then verify readback and conditional fields.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "fields": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "selector": {"type": "STRING"},
+                            "value": {"type": "STRING"},
+                        },
+                        "required": ["selector", "value"],
+                    },
+                }
+            },
+            "required": ["fields"],
+        },
+    },
+    {
+        "name": "uia_set_value",
+        "description": "Set text on a native Windows control via UIA ValuePattern without moving the physical mouse.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+                "value": {"type": "STRING"},
+            },
+            "required": ["handle", "target_id", "value"],
+        },
+    },
+    {
+        "name": "uia_toggle",
+        "description": "Toggle a native Windows checkbox/toggle via UIA TogglePattern without moving the physical mouse.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+            },
+            "required": ["handle", "target_id"],
+        },
+    },
+    {
+        "name": "uia_select",
+        "description": "Select a native Windows radio/list/tab item via UIA SelectionItemPattern without moving the physical mouse.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+            },
+            "required": ["handle", "target_id"],
         },
     },
 ]

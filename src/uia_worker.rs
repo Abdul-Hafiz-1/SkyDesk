@@ -259,6 +259,31 @@ pub fn invoke(handle: i64, target_id: i64) -> Result<String, String> {
     }
 }
 
+pub fn invoke_semantic(handle: i64, target_id: i64) -> Result<String, String> {
+    let v = request(json!({"cmd": "invoke", "handle": handle, "target_id": target_id, "semantic_only": true}))?;
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    } else {
+        Err(v.get("error").and_then(|x| x.as_str()).unwrap_or("Control lacks semantic invoke pattern.").to_string())
+    }
+}
+
+pub fn set_value(handle: i64, target_id: i64, value: &str) -> Result<Value, String> {
+    request(json!({"cmd": "set_value", "handle": handle, "target_id": target_id, "value": value}))
+}
+
+pub fn toggle(handle: i64, target_id: i64) -> Result<Value, String> {
+    request(json!({"cmd": "toggle", "handle": handle, "target_id": target_id}))
+}
+
+pub fn select_item(handle: i64, target_id: i64) -> Result<Value, String> {
+    request(json!({"cmd": "select", "handle": handle, "target_id": target_id}))
+}
+
+pub fn expand_collapse(handle: i64, target_id: i64, expand: bool) -> Result<Value, String> {
+    request(json!({"cmd": "expand_collapse", "handle": handle, "target_id": target_id, "expand": expand}))
+}
+
 pub fn read_focused_value() -> Option<String> {
     let v = request_with_timeout(json!({"cmd": "read_focused_value"}), Duration::from_secs(3)).ok()?;
     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {

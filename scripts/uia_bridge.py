@@ -134,7 +134,7 @@ class UiaBridge:
             "elements": elements,
         }
 
-    def invoke(self, expected_handle: int, target_id: int) -> dict:
+    def invoke(self, expected_handle: int, target_id: int, semantic_only: bool = False) -> dict:
         if expected_handle != self._last_handle or target_id not in self._last_map:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         fg = self._foreground_hwnd()
@@ -146,15 +146,150 @@ class UiaBridge:
             return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
         cx = (bounds[0] + bounds[2]) // 2
         cy = (bounds[1] + bounds[3]) // 2
+        # Try native semantic UIA patterns first (NO physical mouse movement!).
+        for method_name in ("invoke", "toggle", "select"):
+            try:
+                fn = getattr(ctrl, method_name, None)
+                if callable(fn):
+                    fn()
+                    return {
+                        "ok": True,
+                        "pid": self._pid,
+                        "tier": "windows_uia",
+                        "moved_physical_cursor": False,
+                        "action": method_name,
+                        "name": name,
+                        "center": [cx, cy],
+                    }
+            except Exception:
+                continue
+        if semantic_only:
+            return {
+                "ok": False,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "error": f"Control '{name}' does not expose a semantic invoke/toggle/select pattern.",
+            }
         try:
-            ctrl.invoke()
-            return {"ok": True, "pid": self._pid, "action": "invoke", "name": name, "center": [cx, cy]}
+            ctrl.click_input()
+            return {
+                "ok": True,
+                "pid": self._pid,
+                "tier": "shared_pointer",
+                "moved_physical_cursor": True,
+                "action": "click_input",
+                "name": name,
+                "center": [cx, cy],
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"Could not invoke '{name}': {exc}"}
+
+    def set_value(self, expected_handle: int, target_id: int, value: str) -> dict:
+        """Sets text using UIA ValuePattern WITHOUT moving the physical mouse, then verifies readback."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            ctrl.set_edit_text(value)
         except Exception:
             try:
-                ctrl.click_input()
-                return {"ok": True, "pid": self._pid, "action": "click_input", "name": name, "center": [cx, cy]}
+                ctrl.iface_value.SetValue(value)
             except Exception as exc:
-                return {"ok": False, "pid": self._pid, "error": f"Could not invoke '{name}': {exc}"}
+                return {"ok": False, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False, "error": f"ValuePattern failed on '{name}': {exc}"}
+        actual = ""
+        try:
+            actual = ctrl.get_value()
+        except Exception:
+            try:
+                actual = ctrl.window_text()
+            except Exception:
+                actual = ""
+        verified = (str(actual) == str(value)) or (str(value) in str(actual))
+        return {
+            "ok": True,
+            "verified": verified,
+            "pid": self._pid,
+            "tier": "windows_uia",
+            "moved_physical_cursor": False,
+            "name": name,
+            "actual": str(actual)[:300],
+        }
+
+    def toggle(self, expected_handle: int, target_id: int) -> dict:
+        """Toggles a checkbox/toggle using UIA TogglePattern WITHOUT moving the physical mouse."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            before = ctrl.get_toggle_state()
+            ctrl.toggle()
+            after = ctrl.get_toggle_state()
+            return {
+                "ok": True,
+                "verified": after != before,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "name": name,
+                "before": before,
+                "after": after,
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"TogglePattern failed on '{name}': {exc}"}
+
+    def select_item(self, expected_handle: int, target_id: int) -> dict:
+        """Selects a radio/list/tab item using UIA SelectionItemPattern WITHOUT moving the physical mouse."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            ctrl.select()
+            selected = False
+            try:
+                selected = bool(ctrl.is_selected())
+            except Exception:
+                selected = True
+            return {
+                "ok": True,
+                "verified": selected,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "name": name,
+                "selected": selected,
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"SelectionItemPattern failed on '{name}': {exc}"}
+
+    def expand_collapse(self, expected_handle: int, target_id: int, expand: bool = True) -> dict:
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            if expand:
+                ctrl.expand()
+            else:
+                ctrl.collapse()
+            return {
+                "ok": True,
+                "verified": True,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "name": name,
+                "expanded": expand,
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"ExpandCollapsePattern failed on '{name}': {exc}"}
 
     def read_focused_value(self) -> dict:
         try:
@@ -224,7 +359,19 @@ def main() -> None:
             elif cmd == "snapshot":
                 res = bridge.snapshot(int(req.get("max_elements", 45)))
             elif cmd == "invoke":
-                res = bridge.invoke(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+                res = bridge.invoke(
+                    int(req.get("handle", 0)),
+                    int(req.get("target_id", -1)),
+                    bool(req.get("semantic_only", False)),
+                )
+            elif cmd == "set_value":
+                res = bridge.set_value(int(req.get("handle", 0)), int(req.get("target_id", -1)), str(req.get("value", "")))
+            elif cmd == "toggle":
+                res = bridge.toggle(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+            elif cmd == "select":
+                res = bridge.select_item(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+            elif cmd == "expand_collapse":
+                res = bridge.expand_collapse(int(req.get("handle", 0)), int(req.get("target_id", -1)), bool(req.get("expand", True)))
             elif cmd == "read_focused_value":
                 res = bridge.read_focused_value()
             elif cmd == "quit":

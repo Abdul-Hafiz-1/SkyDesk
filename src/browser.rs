@@ -65,3 +65,11 @@ pub fn click(selector: Option<&str>, text: Option<&str>) -> Result<Value, String
 pub fn fill(selector: &str, value: &str) -> Result<Value, String> {
     call(json!({"cmd": "fill", "selector": selector, "value": value}))
 }
+
+pub fn inspect_form() -> Result<Value, String> {
+    call(json!({"cmd": "inspect_form"}))
+}
+
+pub fn fill_form(fields: Value) -> Result<Value, String> {
+    call(json!({"cmd": "fill_form", "fields": fields}))
+}

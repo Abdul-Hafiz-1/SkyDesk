@@ -26,22 +26,40 @@ pub struct ToolResult {
     pub name: String,
     pub ok: bool,
     pub verified: bool,
+    /// Interaction dispatcher tier: `browser_semantic` | `windows_uia` | `shared_pointer` | `local`.
+    #[serde(default = "default_tier")]
+    pub tier: String,
+    /// Honest indicator: `false` for Tier 1/2 semantic calls, `true` only when physical mouse moves.
+    #[serde(default)]
+    pub moved_physical_cursor: bool,
     pub output: String,
     #[serde(default)]
     pub items: Vec<String>,
     pub elapsed_ms: u64,
 }
 
+fn default_tier() -> String {
+    "local".to_string()
+}
+
 /// Compact tool schema text injected into the AI system prompt so every provider
 /// shares one normalized tool contract.
 pub fn tool_catalog_prompt() -> &'static str {
     r##"Available tools (invoke one or more sequentially as JSON):
-Desktop & Perception:
+Task Planning (ALWAYS plan multi-step instructions first and keep progress accurate):
+- plan_task {"steps": [{"description": "...", "expected": "...", "risky": false}]}
+- update_step {"step_id": 1, "status": "completed|failed|blocked", "observation": "...", "verified": true}
+
+Desktop & Semantic UI Automation (NO physical mouse movement when pattern supported):
 - get_active_window {} -> title of focused window
 - get_open_windows {} -> list of visible window titles
 - get_desktop_state {} -> active window + open windows summary
 - uia_snapshot {"max_elements": 35} -> numbered interactive controls in active window
-- uia_invoke {"handle": 123, "target_id": 1} -> click/invoke validated UIA control
+- uia_invoke {"handle": 123, "target_id": 1} -> invoke semantically (no mouse move!)
+- uia_set_value {"handle": 123, "target_id": 1, "value": "..."} -> UIA ValuePattern + readback
+- uia_toggle {"handle": 123, "target_id": 1} -> UIA TogglePattern + readback
+- uia_select {"handle": 123, "target_id": 1} -> UIA SelectionItemPattern + readback
+- uia_expand_collapse {"handle": 123, "target_id": 1, "expand": true}
 - capture_screen {} -> capture primary display PNG
 
 Input (full virtual-desktop coordinates, multi-monitor & DPI safe):
@@ -64,11 +82,13 @@ Applications:
 - open_url {"url": "https://..."}
 - tile_windows {"app": "chrome", "count": 4}
 
-Browser (CDP when debug port reachable — falls back to UIA/Win32):
+Browser (Tier 1 CDP semantic — NO physical mouse movement; falls back to UIA/Win32):
 - browser_status {} -> detect Edge/Chrome CDP tabs on port 9222
 - browser_navigate {"url": "https://..."} -> navigate & verify URL/title
 - browser_inspect {} -> read URL, title, text preview & interactive DOM elements
-- browser_click {"selector": "#btn"} OR {"text": "Submit"} -> click & verify
+- browser_inspect_form {} -> enumerate ALL form fields (incl. below fold), labels, options, required flags & validation errors
+- browser_fill_form {"fields": [{"selector": "#name", "value": "Ada"}]} -> batch fill + readback verification + conditional field detection
+- browser_click {"selector": "#btn"} OR {"text": "Submit"} -> click & verify (consequential actions require approval!)
 - browser_fill {"selector": "#name", "value": "..."} -> fill & verify value
 
 Information (real zero-cost tools — NEVER guess live facts!):
@@ -92,6 +112,23 @@ When done (or answering directly):
 pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
     match call.name.as_str() {
         "close_application" => PermissionLevel::ConfirmRequired,
+        "browser_click" => {
+            let txt = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let sel = call.arguments.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            if security::is_consequential_action(txt) || security::is_consequential_action(sel) {
+                PermissionLevel::ConfirmRequired
+            } else {
+                PermissionLevel::LowRisk
+            }
+        }
+        "click" => {
+            let lbl = call.arguments.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            if !lbl.is_empty() && security::is_consequential_action(lbl) {
+                PermissionLevel::ConfirmRequired
+            } else {
+                PermissionLevel::LowRisk
+            }
+        }
         "type_text" => {
             let txt = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(txt)
@@ -101,6 +138,34 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
             security::classify_command_risk(app)
         }
         _ => PermissionLevel::LowRisk,
+    }
+}
+
+fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
+    use crate::agent::ledger::InteractionTier;
+    match call.name.as_str() {
+        "browser_status"
+        | "browser_navigate"
+        | "browser_inspect"
+        | "browser_inspect_form"
+        | "browser_fill_form"
+        | "browser_click"
+        | "browser_fill" => InteractionTier::BrowserSemantic,
+        "uia_snapshot"
+        | "uia_invoke"
+        | "uia_set_value"
+        | "uia_toggle"
+        | "uia_select"
+        | "uia_expand_collapse" => InteractionTier::WindowsUia,
+        "move_mouse" | "double_click" | "right_click" | "drag" | "scroll" => InteractionTier::SharedPointer,
+        "click" => {
+            if call.arguments.get("label").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                InteractionTier::WindowsUia
+            } else {
+                InteractionTier::SharedPointer
+            }
+        }
+        _ => InteractionTier::Local,
     }
 }
 
@@ -136,11 +201,14 @@ pub fn execute_tool(
     allow_risky: bool,
 ) -> ToolResult {
     let start = Instant::now();
+    let tier = infer_tier(call);
     let fail = |msg: String| ToolResult {
         call_id: call.id.clone(),
         name: call.name.clone(),
         ok: false,
         verified: false,
+        tier: tier.as_str().to_string(),
+        moved_physical_cursor: false,
         output: security::redact_secrets(&msg),
         items: vec![],
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -188,7 +256,7 @@ pub fn execute_tool(
         }
         "uia_snapshot" => {
             let max_el = args.get("max_elements").and_then(|v| v.as_u64()).unwrap_or(35).min(60) as usize;
-            engine::uia_snapshot(max_el).map(|s| (s, true, vec![]))
+            engine::uia_snapshot(max_el).map(|s| (security::fence_untrusted_data("uia_tree", &s), true, vec![]))
         }
         "uia_invoke" => {
             let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -196,9 +264,59 @@ pub fn execute_tool(
             if handle == 0 || target_id <= 0 {
                 Err("uia_invoke requires valid positive `handle` and `target_id`.".to_string())
             } else {
-                let _ = check_cancelled(cancel)?;
-                engine::uia_invoke(handle, target_id).map(|s| (s, true, vec![]))
+                check_cancelled(cancel)?;
+                crate::uia_worker::invoke_semantic(handle, target_id).map(|s| (s, true, vec![]))
             }
+        }
+        "uia_set_value" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if handle == 0 || target_id <= 0 {
+                Err("uia_set_value requires valid positive `handle` and `target_id`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                crate::uia_worker::set_value(handle, target_id, val).and_then(|v| {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                    if ok { Ok((s, ver, vec![])) } else { Err(s) }
+                })
+            }
+        }
+        "uia_toggle" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            check_cancelled(cancel)?;
+            crate::uia_worker::toggle(handle, target_id).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_select" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            check_cancelled(cancel)?;
+            crate::uia_worker::select_item(handle, target_id).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_expand_collapse" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let expand = args.get("expand").and_then(|v| v.as_bool()).unwrap_or(true);
+            check_cancelled(cancel)?;
+            crate::uia_worker::expand_collapse(handle, target_id, expand).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
         }
         "capture_screen" => engine::take_screenshot()
             .map(|(p, sz)| (format!("Captured {} ({} KB)", p.display(), (sz / 1024).max(1)), true, vec![])),
@@ -408,7 +526,7 @@ pub fn execute_tool(
         }
         "fetch_page" => {
             let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            info_tools::fetch_page_text(u).map(|s| (s, true, vec![]))
+            info_tools::fetch_page_text(u).map(|s| (security::fence_untrusted_data("webpage", &s), true, vec![]))
         }
         "browser_status" => crate::browser::detect().and_then(|v| {
             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -428,8 +546,23 @@ pub fn execute_tool(
         "browser_inspect" => crate::browser::inspect().and_then(|v| {
             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
             let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
-            if ok { Ok((s, true, vec![])) } else { Err(s) }
+            if ok { Ok((security::fence_untrusted_data("browser_dom", &s), true, vec![])) } else { Err(s) }
         }),
+        "browser_inspect_form" => crate::browser::inspect_form().and_then(|v| {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            if ok { Ok((security::fence_untrusted_data("browser_form", &s), true, vec![])) } else { Err(s) }
+        }),
+        "browser_fill_form" => {
+            let fields = args.get("fields").cloned().unwrap_or_else(|| json!([]));
+            check_cancelled(cancel)?;
+            crate::browser::fill_form(fields).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
         "browser_click" => {
             let sel = args.get("selector").and_then(|v| v.as_str());
             let txt = args.get("text").and_then(|v| v.as_str());
@@ -467,7 +600,7 @@ pub fn execute_tool(
         }
         "read_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            info_tools::read_file_preview(p).map(|s| (s, true, vec![]))
+            info_tools::read_file_preview(p).map(|s| (security::fence_untrusted_data("local_file", &s), true, vec![]))
         }
         other => Err(format!("Unknown tool `{other}`.")),
     })();
@@ -478,6 +611,8 @@ pub fn execute_tool(
             name: call.name.clone(),
             ok: true,
             verified,
+            tier: tier.as_str().to_string(),
+            moved_physical_cursor: tier.moves_physical_cursor(),
             output,
             items,
             elapsed_ms: start.elapsed().as_millis() as u64,

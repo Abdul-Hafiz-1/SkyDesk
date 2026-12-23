@@ -195,6 +195,186 @@ def run_cmd(req: dict) -> dict:
         res["tab_id"] = chosen_tab_id
         return res
 
+    if cmd == "inspect_form":
+        # Enumerates ALL form controls (including below-the-fold), labels, options, required status,
+        # current values, checked states, and validation messages — ZERO physical mouse movement.
+        js = """(() => {
+            function findLabel(el) {
+                if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').trim();
+                const lby = el.getAttribute('aria-labelledby');
+                if (lby) {
+                    const node = document.getElementById(lby);
+                    if (node && node.innerText) return node.innerText.trim();
+                }
+                if (el.id) {
+                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (lbl && lbl.innerText) return lbl.innerText.trim();
+                }
+                const wrap = el.closest('label');
+                if (wrap && wrap.innerText) return wrap.innerText.trim();
+                return (el.placeholder || el.name || el.id || '').trim();
+            }
+            function selectorFor(el) {
+                if (el.id) return '#' + CSS.escape(el.id);
+                if (el.name) {
+                    const tag = el.tagName.toLowerCase();
+                    if (el.type === 'radio' && el.value) {
+                        return `${tag}[name="${CSS.escape(el.name)}"][value="${CSS.escape(el.value)}"]`;
+                    }
+                    return `${tag}[name="${CSS.escape(el.name)}"]`;
+                }
+                return '';
+            }
+            const nodes = Array.from(document.querySelectorAll('input,select,textarea'));
+            const fields = [];
+            const errors = [];
+            for (const el of nodes) {
+                const type = (el.type || el.tagName).toLowerCase();
+                if (type === 'hidden') continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || el.offsetParent === null) continue;
+                const rect = el.getBoundingClientRect();
+                const entry = {
+                    selector: selectorFor(el),
+                    tag: el.tagName.toLowerCase(),
+                    type: type,
+                    id: el.id || '',
+                    name: el.name || '',
+                    label: findLabel(el).slice(0, 100),
+                    required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+                    disabled: !!el.disabled,
+                    value: (typeof el.value === 'string' ? el.value.slice(0, 160) : ''),
+                    checked: (type === 'checkbox' || type === 'radio') ? !!el.checked : undefined,
+                    below_fold: rect.top > window.innerHeight || rect.bottom < 0,
+                    invalid: !el.checkValidity() || el.getAttribute('aria-invalid') === 'true',
+                    validation_message: (el.validationMessage || '').slice(0, 160),
+                };
+                if (el.tagName.toLowerCase() === 'select') {
+                    entry.options = Array.from(el.options).slice(0, 30).map(o => ({value: o.value, text: (o.text || '').trim()}));
+                }
+                if (entry.invalid && entry.validation_message) {
+                    errors.push(`${entry.label || entry.selector}: ${entry.validation_message}`);
+                }
+                fields.push(entry);
+            }
+            const customErrors = Array.from(document.querySelectorAll('[role="alert"],.error,.validation-error,.invalid-feedback'))
+                .map(n => (n.innerText || '').trim())
+                .filter(Boolean)
+                .slice(0, 10);
+            const missingRequired = fields
+                .filter(f => f.required && ((f.type === 'checkbox') ? !f.checked : !String(f.value || '').trim()))
+                .map(f => f.label || f.selector);
+            return {
+                url: location.href,
+                title: document.title,
+                field_count: fields.length,
+                fields: fields.slice(0, 60),
+                missing_required: missingRequired,
+                validation_errors: errors.concat(customErrors),
+            };
+        })()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        return {"ok": True, "method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, "verified": True, "form": val}
+
+    if cmd == "fill_form":
+        # Semantic batch form filler: handles text, textarea, date, select (by value or label),
+        # checkbox/radio (bool), scrolls off-screen fields into view, detects conditional fields,
+        # and reads back EVERY field for verification — ZERO physical mouse movement.
+        fields = req.get("fields") or []
+        if not isinstance(fields, list) or not fields:
+            return {"ok": False, "method": "cdp", "error": "fill_form requires non-empty `fields` list."}
+        js = f"""(async () => {{
+            const items = {json.dumps(fields)};
+            const isVis = (el) => {{
+                const st = window.getComputedStyle(el);
+                return el.type !== 'hidden' && st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+            }};
+            const countVisible = () => Array.from(document.querySelectorAll('input,select,textarea')).filter(isVis).length;
+            const beforeCount = countVisible();
+            const results = [];
+            for (const item of items) {{
+                const sel = item.selector || '';
+                const el = sel ? document.querySelector(sel) : null;
+                if (!el) {{
+                    results.push({{selector: sel, ok: false, error: 'Field not found'}});
+                    continue;
+                }}
+                el.scrollIntoView({{block: 'center'}});
+                const type = (el.type || el.tagName).toLowerCase();
+                let verified = false;
+                let actual = null;
+                if (type === 'checkbox') {{
+                    const want = !!item.value;
+                    if (el.checked !== want) el.click();
+                    el.checked = want;
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    actual = !!el.checked;
+                    verified = (actual === want);
+                }} else if (type === 'radio') {{
+                    el.checked = true;
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    actual = !!el.checked;
+                    verified = actual === true;
+                }} else if (el.tagName.toLowerCase() === 'select') {{
+                    const want = String(item.value ?? '').trim();
+                    const opts = Array.from(el.options);
+                    const match = opts.find(o => o.value === want)
+                        || opts.find(o => (o.text || '').trim().toLowerCase() === want.toLowerCase())
+                        || opts.find(o => (o.text || '').trim().toLowerCase().includes(want.toLowerCase()));
+                    if (!match) {{
+                        results.push({{selector: sel, ok: false, error: `Option '${{want}}' not found`}});
+                        continue;
+                    }}
+                    el.value = match.value;
+                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    actual = el.value;
+                    verified = (actual === match.value);
+                }} else {{
+                    const want = String(item.value ?? '');
+                    el.focus();
+                    el.value = want;
+                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                    actual = el.value;
+                    verified = (actual === want);
+                }}
+                results.push({{
+                    selector: sel,
+                    ok: true,
+                    verified: verified,
+                    actual: actual,
+                    invalid: !el.checkValidity(),
+                    validation_message: el.validationMessage || ''
+                }});
+            }}
+            await new Promise(r => setTimeout(r, 80));
+            const afterCount = countVisible();
+            const missingRequired = Array.from(document.querySelectorAll('input,select,textarea'))
+                .filter(el => isVis(el) && !!(el.required || el.getAttribute('aria-required') === 'true'))
+                .filter(el => (el.type === 'checkbox') ? !el.checked : !String(el.value || '').trim())
+                .map(el => el.id || el.name || el.type);
+            const validationErrors = Array.from(document.querySelectorAll('input,select,textarea'))
+                .filter(el => isVis(el) && !el.checkValidity())
+                .map(el => `${{el.id || el.name}}: ${{el.validationMessage}}`);
+            return {{
+                ok: results.every(r => r.ok),
+                verified: results.every(r => r.ok && r.verified) && validationErrors.length === 0,
+                results,
+                before_field_count: beforeCount,
+                after_field_count: afterCount,
+                conditional_fields_added: Math.max(0, afterCount - beforeCount),
+                missing_required: missingRequired,
+                validation_errors: validationErrors,
+            }};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js, timeout=10.0))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "fill_form returned unexpected result."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
     if cmd == "inspect":
         js = """(() => {
             const els = [];

@@ -3,7 +3,24 @@
 ## Automated Unit Tests (`cargo test`)
 Executed on Windows 11 (`rustc` / `cargo 1.100.1`, Intel Core i7-1185G7, 24 GB RAM).
 
-Result: **37 passed, 0 failed, 0 ignored**, 0 warnings (`1.64 s`).
+Result: **41 passed, 0 failed, 0 ignored**, 0 warnings (`1.72 s`).
+
+Additional agent-upgrade tests:
+- `agent::ledger::tests` (3): verification gate (`ok=true, verified=false` stays pending), JSON persistence round-trip, `LoopGuard` blocks repeated failures, `InteractionTier` honestly reports `moved_physical_cursor`.
+- `security::tests` (1): `fence_untrusted_data` isolation & `is_consequential_action` approval flagging.
+
+## Real Browser Form Acceptance (`scripts/run_form_acceptance.py`)
+Executed locally against `tests/fixtures/form_acceptance.html` on headless Microsoft Edge (`Edg/159.0.4402.78`, isolated temp profile, zero API quota):
+- `FORM_EXIT=0` — **PASS**:
+  - `below_fold_detected`: `true` (`#notes` below 950 px spacer)
+  - `conditional_fields_added`: `1` (`#company-name` dynamically revealed on selecting `"Company"`)
+  - `validation_error_caught_and_recovered`: `true` (`not-an-email` flagged invalid → `verified: false` → fixed with `ada@example.com` → `verified: true`)
+  - `missing_required_caught`: `true` (`company-name`)
+  - `physical_cursor_unmoved`: `true` (`GetCursorPos` identical before/after, `moved_physical_cursor: false`)
+  - `auto_submit_prevented`: `true` (`document.title != "SUBMITTED"`)
+
+## Core Local Acceptance (`scripts/run_acceptance.py`)
+- `CORE_EXIT=0` — `persistent_uia` **PASS** (PID `21364`, warm ping `0.1 ms`), `tts_protocol` **PASS**, `cdp_browser_fixture` **PASS**.
 
 Suites include:
 - `agent::tools::tests` (3): structured tool-call & final-reply parsing, immediate cancellation, invalid-tool rejection & confirmation gate on `close_application`.

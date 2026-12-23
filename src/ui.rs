@@ -95,6 +95,7 @@ enum EngineMsg {
     Failed { task_id: u64, error: String, restore: bool },
     AiReply { task_id: u64, reply: String, command: String },
     AgentFinished { task_id: u64, reply: String, provider: String, items: Vec<String> },
+    LedgerUpdated(agent::ledger::TaskLedger),
     Cancelled { task_id: u64, message: String },
     SpeedTest(Result<u128, String>),
 }
@@ -128,6 +129,8 @@ pub struct SkyDeskApp {
     working: Option<u64>,
     working_since: Option<Instant>,
     active_cancel: Option<Arc<AtomicBool>>,
+    active_pause: Option<Arc<AtomicBool>>,
+    task_ledger: agent::ledger::TaskLedger,
     live_caption: Option<String>,
     live_caption_sender: String,
     subtitle_dark_theme: bool,
@@ -224,6 +227,8 @@ impl SkyDeskApp {
             working: None,
             working_since: None,
             active_cancel: None,
+            active_pause: None,
+            task_ledger: if is_shot { agent::ledger::TaskLedger::default() } else { agent::ledger::TaskLedger::load().unwrap_or_default() },
             live_caption: None,
             live_caption_sender: "SkyDesk".to_string(),
             subtitle_dark_theme: true,
@@ -551,12 +556,16 @@ impl SkyDeskApp {
                     }
                     self.save_tasks();
                 }
+                EngineMsg::LedgerUpdated(ledger) => {
+                    self.task_ledger = ledger;
+                }
                 EngineMsg::Cancelled { task_id, message } => {
                     let is_current = self.working == Some(task_id);
                     if is_current {
                         self.working = None;
                         self.working_since = None;
                         self.active_cancel = None;
+                        self.active_pause = None;
                     }
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                         task.status = TaskStatus::Stopped;
@@ -832,6 +841,9 @@ impl SkyDeskApp {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(pause) = self.active_pause.take() {
+            pause.store(false, Ordering::Relaxed);
+        }
         if let Some(id) = self.working.take() {
             self.working_since = None;
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -854,6 +866,9 @@ impl SkyDeskApp {
         self.stop_voice_internal();
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(pause) = self.active_pause.take() {
+            pause.store(false, Ordering::Relaxed);
         }
         if let Some(id) = self.working.take() {
             self.working_since = None;
@@ -1033,22 +1048,28 @@ impl SkyDeskApp {
                         let cfg = self.settings.clone();
                         let prompt_text = original.clone();
                         let cancel = Arc::new(AtomicBool::new(false));
+                        let pause = Arc::new(AtomicBool::new(false));
                         self.active_cancel = Some(cancel.clone());
+                        self.active_pause = Some(pause.clone());
                         self.working = Some(id);
                         self.working_since = Some(Instant::now());
                         self.set_activity(ActivityKind::Info, format!("Thinking via {}…", cfg.ai_provider));
                         self.save_tasks();
                         thread::spawn(move || {
-                            agent::runtime::run_turn(
+                            agent::runtime::run_turn_controlled(
                                 turn_id,
                                 &prompt_text,
                                 &history,
                                 &cfg,
                                 &cancel,
+                                &pause,
                                 &mut |ev| {
                                     match ev {
                                         agent::runtime::AgentEvent::Status(s) => {
                                             let _ = tx.send(EngineMsg::Log { task_id: id, line: s });
+                                        }
+                                        agent::runtime::AgentEvent::LedgerUpdated(ledger) => {
+                                            let _ = tx.send(EngineMsg::LedgerUpdated(ledger));
                                         }
                                         agent::runtime::AgentEvent::ToolStarted { name, args } => {
                                             let _ = tx.send(EngineMsg::Log {
@@ -2080,6 +2101,9 @@ impl SkyDeskApp {
                         if ui.selectable_value(&mut self.notes_dir, "Notes".to_string(), "Notes").clicked() {
                             ui.close_menu();
                         }
+                        if ui.selectable_value(&mut self.notes_dir, "Plan".to_string(), "Plan").clicked() {
+                            ui.close_menu();
+                        }
                         if ui.selectable_value(&mut self.notes_dir, "Chat".to_string(), "Chat").clicked() {
                             ui.close_menu();
                         }
@@ -2103,6 +2127,22 @@ impl SkyDeskApp {
                                 }
                             }
                         });
+                } else if self.notes_dir == "Plan" {
+                    let status_txt = format!(
+                        "{}/{} verified",
+                        self.task_ledger.completed_count(),
+                        self.task_ledger.steps.len()
+                    );
+                    ui.label(RichText::new(status_txt).size(11.0).color(TEXT_SECONDARY));
+                    if let Some(pause) = self.active_pause.clone() {
+                        let is_paused = pause.load(Ordering::Relaxed);
+                        if soft_button(ui, "plan_pause_btn", if is_paused { "Resume" } else { "Pause" }, false, 68.0) {
+                            pause.store(!is_paused, Ordering::Relaxed);
+                        }
+                    }
+                    if self.working.is_some() && soft_button(ui, "plan_stop_btn", "Stop", false, 54.0) {
+                        self.stop_all(ctx, "Stopped by user.");
+                    }
                 } else if self.notes_dir == "Chat" {
                     let conv_title = truncate_chars(&self.conversations.active().title, 26);
                     ui.label(RichText::new(conv_title).size(11.5).color(TEXT_SECONDARY));
@@ -2177,6 +2217,9 @@ impl SkyDeskApp {
     }
 
     fn notes_content(&self) -> String {
+        if self.notes_dir == "Plan" {
+            return self.task_ledger.format_for_ui();
+        }
         if self.notes_dir == "Diagnostics" {
             return format!(
                 "DIAGNOSTICS (last 40 events, secrets redacted)\n────────────────────────────────────────────\n{}",
