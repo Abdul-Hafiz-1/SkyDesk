@@ -104,6 +104,22 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
     }
 }
 
+fn resolve_point(args: &Value, nx_key: &str, ny_key: &str, x_key: &str, y_key: &str) -> Result<(i32, i32), String> {
+    if let (Some(nx), Some(ny)) = (args.get(nx_key).and_then(|v| v.as_f64()), args.get(ny_key).and_then(|v| v.as_f64())) {
+        let monitors = crate::screen_perception::list_monitors();
+        let mon = monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())
+            .ok_or_else(|| "No monitor available for coordinate conversion.".to_string())?;
+        return crate::screen_perception::frame_norm_to_desktop(nx, ny, mon);
+    }
+    if let (Some(x), Some(y)) = (args.get(x_key).and_then(|v| v.as_i64()), args.get(y_key).and_then(|v| v.as_i64())) {
+        return Ok((x as i32, y as i32));
+    }
+    Err(format!("Provide `{nx_key}`,`{ny_key}` (0..1000 normalized) or `{x_key}`,`{y_key}` (pixels)."))
+}
+
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) || security::is_killed() {
         Err("Cancelled by user / emergency stop.".to_string())
@@ -230,33 +246,31 @@ pub fn execute_tool(
                         }
                     }
                 }
-            } else if let (Some(x), Some(y)) = (args.get("x").and_then(|v| v.as_i64()), args.get("y").and_then(|v| v.as_i64())) {
+            } else if args.get("norm_x").is_some() || args.get("x").is_some() {
+                let (px, py) = resolve_point(args, "norm_x", "norm_y", "x", "y")?;
                 check_cancelled(cancel)?;
-                win::click_with_virtual_cursor(x as i32, y as i32, button, count, speed_px, true)
-                    .map(|msg| (msg, false, vec![])) // coordinate click alone isn't UI-verified
+                win::click_with_virtual_cursor(px, py, button, count, speed_px, true)
+                    .map(|msg| (format!("{msg} (at desktop {px},{py})"), false, vec![]))
             } else {
-                Err("click requires either `label` or both `x` and `y` integers.".to_string())
+                Err("click requires `label`, or `norm_x`/`norm_y` (0..1000), or `x`/`y`.".to_string())
             }
         }
         "move_mouse" => {
-            let (Some(x), Some(y)) = (args.get("x").and_then(|v| v.as_i64()), args.get("y").and_then(|v| v.as_i64())) else {
-                return Err("move_mouse requires integer `x` and `y`.".to_string());
-            };
+            let (px, py) = resolve_point(args, "norm_x", "norm_y", "x", "y")?;
             check_cancelled(cancel)?;
-            win::mouse_move_abs(x as i32, y as i32)
-                .map(|_| (format!("Moved mouse to {x},{y}."), true, vec![]))
+            crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::MoveTo {
+                x: px,
+                y: py,
+                px_per_sec: speed_px,
+            });
+            win::mouse_move_abs(px, py)
+                .map(|_| (format!("Moved mouse to desktop {px},{py}."), true, vec![]))
         }
         "drag" => {
-            let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
-                args.get("start_x").and_then(|v| v.as_i64()),
-                args.get("start_y").and_then(|v| v.as_i64()),
-                args.get("end_x").and_then(|v| v.as_i64()),
-                args.get("end_y").and_then(|v| v.as_i64()),
-            ) else {
-                return Err("drag requires integer `start_x`, `start_y`, `end_x`, `end_y`.".to_string());
-            };
+            let (sx, sy) = resolve_point(args, "start_norm_x", "start_norm_y", "start_x", "start_y")?;
+            let (ex, ey) = resolve_point(args, "end_norm_x", "end_norm_y", "end_x", "end_y")?;
             check_cancelled(cancel)?;
-            win::drag_cancellable(sx as i32, sy as i32, ex as i32, ey as i32, cancel)
+            win::drag_cancellable(sx, sy, ex, ey, cancel)
                 .map(|m| (m, false, vec![])) // pair with verify_screen_change for visual verification
         }
         "verify_screen_change" => {

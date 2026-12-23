@@ -69,9 +69,9 @@ SYSTEM_INSTRUCTION = (
     "Use the provided tools for real desktop actions, current weather, web search, "
     "webpage reading, browser control, and file inspection. "
     "For buttons and UI controls, always prefer `click(label=...)` or `uia_snapshot` + `uia_invoke` first. "
-    "When passing pixel coordinates to `click`/`move_mouse`/`drag` from a `[Screen snapshot]`, "
-    "ALWAYS use the FULL `desktop` pixel range stated in that snapshot (e.g. 0..1919 x 0..1079 plus offset), "
-    "NEVER the resized 768px preview image dimensions. "
+    "When targeting by position from a `[Screen snapshot]`, ALWAYS pass normalized coordinates "
+    "`norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
+    "SkyDesk converts them accurately to physical multi-monitor DPI pixels. "
     "Never guess live data and never claim an action succeeded unless the tool result "
     "returns ok=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
     "for confirmation before retrying."
@@ -121,55 +121,64 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "move_mouse",
-        "description": "Move mouse pointer to virtual-desktop coordinates (supports multi-monitor offsets).",
+        "description": "Move mouse pointer to normalized 0..1000 coordinates in the latest screen snapshot (0=left/top, 500=center, 1000=right/bottom).",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
-            "required": ["x", "y"],
+            "properties": {
+                "norm_x": {"type": "NUMBER", "description": "0 (left) to 1000 (right)"},
+                "norm_y": {"type": "NUMBER", "description": "0 (top) to 1000 (bottom)"},
+            },
+            "required": ["norm_x", "norm_y"],
         },
     },
     {
         "name": "click",
-        "description": "Click a named UI control (`label`) or virtual-desktop coordinates (`x`,`y`).",
+        "description": "Click a named UI control (`label`) OR normalized 0..1000 position (`norm_x`,`norm_y`) in the latest screen snapshot.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "label": {"type": "STRING"},
-                "x": {"type": "INTEGER"},
-                "y": {"type": "INTEGER"},
+                "norm_x": {"type": "NUMBER", "description": "0 (left) to 1000 (right)"},
+                "norm_y": {"type": "NUMBER", "description": "0 (top) to 1000 (bottom)"},
             },
         },
     },
     {
         "name": "double_click",
-        "description": "Double-click at virtual-desktop coordinates (`x`,`y`).",
+        "description": "Double-click at normalized 0..1000 position (`norm_x`,`norm_y`) in the latest screen snapshot.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
-            "required": ["x", "y"],
+            "properties": {
+                "norm_x": {"type": "NUMBER"},
+                "norm_y": {"type": "NUMBER"},
+            },
+            "required": ["norm_x", "norm_y"],
         },
     },
     {
         "name": "right_click",
-        "description": "Right-click at virtual-desktop coordinates (`x`,`y`).",
+        "description": "Right-click at normalized 0..1000 position (`norm_x`,`norm_y`) in the latest screen snapshot.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
-            "required": ["x", "y"],
+            "properties": {
+                "norm_x": {"type": "NUMBER"},
+                "norm_y": {"type": "NUMBER"},
+            },
+            "required": ["norm_x", "norm_y"],
         },
     },
     {
         "name": "drag",
-        "description": "Drag from (start_x, start_y) to (end_x, end_y) in virtual-desktop coordinates.",
+        "description": "Drag from (start_norm_x, start_norm_y) to (end_norm_x, end_norm_y) using normalized 0..1000 coordinates.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "start_x": {"type": "INTEGER"},
-                "start_y": {"type": "INTEGER"},
-                "end_x": {"type": "INTEGER"},
-                "end_y": {"type": "INTEGER"},
+                "start_norm_x": {"type": "NUMBER"},
+                "start_norm_y": {"type": "NUMBER"},
+                "end_norm_x": {"type": "NUMBER"},
+                "end_norm_y": {"type": "NUMBER"},
             },
-            "required": ["start_x", "start_y", "end_x", "end_y"],
+            "required": ["start_norm_x", "start_norm_y", "end_norm_x", "end_norm_y"],
         },
     },
     {
@@ -670,7 +679,7 @@ class GeminiLiveWorker:
         if desktop_w > 0 and desktop_h > 0:
             parts_meta.append(
                 f"desktop: {desktop_w}x{desktop_h} at offset {desktop_x},{desktop_y} "
-                f"(use desktop pixels {desktop_x}..{desktop_x + desktop_w - 1} x {desktop_y}..{desktop_y + desktop_h - 1})"
+                f"(ALWAYS pass norm_x 0..1000, norm_y 0..1000 — Rust maps to exact physical pixels)"
             )
         note = f"[Screen snapshot | {' | '.join(parts_meta)}]" if parts_meta else "[Screen snapshot]"
         msg = {
