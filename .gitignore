@@ -1,0 +1,12 @@
+/target/
+/shots/
+/scripts/__pycache__/
+*.pyc
+*.log
+.env
+settings.json
+notes.json
+*.onnx
+*.bin
+Thumbs.db
+.DS_Store

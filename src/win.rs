@@ -1,0 +1,997 @@
+//! Small, dependency-free Win32 input layer for real desktop control.
+#![allow(dead_code)]
+
+use std::mem::size_of;
+use std::thread;
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// Recovered pointer-move mechanics (Skydive.exe; see MECHANICS.md §2.9).
+//
+// `FUN_14076e2d0` (async move state machine) computes, for an ordinary local move:
+//   d = hypot(dx, dy) / coordinateScale            (coordinateScale falls back to 1.0)
+//   d = log1p(d / 100.0) * 600.0 / ln(7.0)         constants 0x140a74188, 0x140a9cb30, 0x140b1a4d0
+//   duration = ceil(d / speed * 1000.0) * 1e6 ns   FUN_1407f36a0(x) = ceil(1e6 * x) ns
+// Moves are immediate when the preset is "fast" (0 pt/s) or the rate exceeds 5200 pt/s
+// (`0x140b1a4c8`) on an ordinary move with zero state. The default curve is
+//   ease(p) = (1 - exp(-7p) * (7p + 1)) / (1 - 8 * exp(-7))
+// (`0x140ac95e0` = 7.0, `0x140b1a4d8` = 0.9927049442755639); tracked/alternate modes use
+// smoothstep `(3 - 2p) * p * p` (`0x140a72f00`, `0x140a73048`).
+
+/// Maximum timed rate in desktop points per second; faster ordinary moves jump immediately.
+pub const CURSOR_MAX_RATE_PT_PER_S: f64 = 5200.0;
+/// Logarithmic timing calibration distance: 600 points at the preset rate, scale 100 points.
+pub const CURSOR_LOG_SCALE: f64 = 100.0;
+pub const CURSOR_LOG_CALIBRATION: f64 = 600.0;
+/// Exponential curve sharpness (k = 7) and its normaliser 1 - 8·e^-7.
+pub const CURSOR_EASE_K: f64 = 7.0;
+pub const CURSOR_EASE_DENOM: f64 = 0.9927049442755639;
+/// Rebuild-only frame sampling interval for `SetCursorPos` interpolation steps.
+pub const CURSOR_SAMPLE_MS: u64 = 8;
+
+/// Distance after the original's logarithmic calibration: `ln(1 + d/100) * 600 / ln(7)`.
+/// At `d = 600` this returns exactly `600.0`, so the presets' points-per-second rates are
+/// calibrated at 600 desktop points.
+pub fn cursor_effective_distance(desktop_points: f64) -> f64 {
+    let d = desktop_points.max(0.0);
+    (1.0 + d / CURSOR_LOG_SCALE).ln() * CURSOR_LOG_CALIBRATION / CURSOR_EASE_K.ln()
+}
+
+/// Timed move duration in nanoseconds, rounded up to a whole nanosecond as `FUN_1407f36a0` does.
+/// Returns 0 (move immediately) for the "fast" preset (`speed <= 0`), non-finite rates, or any
+/// rate above 5200 pt/s.
+pub fn cursor_move_duration_ns(desktop_points: f64, speed_pt_per_s: f64) -> u64 {
+    if !speed_pt_per_s.is_finite()
+        || !desktop_points.is_finite()
+        || speed_pt_per_s < 1.0
+        || speed_pt_per_s > CURSOR_MAX_RATE_PT_PER_S
+    {
+        return 0;
+    }
+    let secs = cursor_effective_distance(desktop_points) / speed_pt_per_s;
+    (secs * 1_000_000_000.0).ceil().max(0.0) as u64
+}
+
+/// Default curve for ordinary local moves.
+pub fn cursor_ease_exponential(p: f64) -> f64 {
+    let p = p.clamp(0.0, 1.0);
+    let q = p * CURSOR_EASE_K;
+    (1.0 - (-q).exp() * (q + 1.0)) / CURSOR_EASE_DENOM
+}
+
+/// Alternate curve used by tracked / non-ordinary moves (`state+0x9e != 0`).
+pub fn cursor_ease_smoothstep(p: f64) -> f64 {
+    let p = p.clamp(0.0, 1.0);
+    (3.0 - 2.0 * p) * p * p
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorEasing {
+    Exponential,
+    Smoothstep,
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+
+    pub const VK_CONTROL: i32 = 0x11;
+    pub const VK_MENU: i32 = 0x12;
+    pub const VK_SHIFT: i32 = 0x10;
+    pub const VK_SPACE: i32 = 0x20;
+    pub const VK_ESCAPE: i32 = 0x1B;
+    pub const VK_LWIN: u8 = 0x5B;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KEYBDINPUT {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MOUSEINPUT {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union INPUTUNION {
+        ki: KEYBDINPUT,
+        mi: MOUSEINPUT,
+        _pad: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct INPUT {
+        r#type: u32,
+        data: INPUTUNION,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn GetCursorPos(pt: *mut POINT) -> i32;
+        fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+
+    pub fn key_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn cursor_pos() -> (i32, i32) {
+        let mut p = POINT::default();
+        unsafe {
+            GetCursorPos(&mut p);
+        }
+        (p.x, p.y)
+    }
+
+    pub fn screen_size() -> (i32, i32) {
+        unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) }
+    }
+
+    fn send_unicode_unit(unit: u16, key_up: bool) {
+        let flags = KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 };
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            data: INPUTUNION {
+                ki: KEYBDINPUT {
+                    w_vk: 0,
+                    w_scan: unit,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn key_tap(vk: u8, extended: bool) -> bool {
+        let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        unsafe {
+            keybd_event(vk, 0, ext, 0);
+            thread::sleep(Duration::from_millis(14));
+            keybd_event(vk, 0, ext | KEYEVENTF_KEYUP, 0);
+        }
+        true
+    }
+
+    /// Types literal Unicode text into the currently focused window.
+    pub fn type_text(text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Err("Nothing to type.".to_string());
+        }
+        // Small lead-in lets the previously focused window become active.
+        thread::sleep(Duration::from_millis(80));
+        for ch in text.chars() {
+            match ch {
+                '\n' => {
+                    key_tap(0x0D, false);
+                }
+                '\t' => {
+                    key_tap(0x09, false);
+                }
+                _ => {
+                    let mut buf = [0u16; 2];
+                    let units = ch.encode_utf16(&mut buf);
+                    for unit in units.iter() {
+                        send_unicode_unit(*unit, false);
+                        send_unicode_unit(*unit, true);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+        Ok(())
+    }
+
+    fn parse_key_token(raw: &str) -> Option<(u8, bool)> {
+        let t = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+        let t = t.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let single_letter = t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric();
+        if single_letter {
+            return Some((t.as_bytes()[0].to_ascii_uppercase(), false));
+        }
+        let named: Option<(u8, bool)> = match t {
+            "ctrl" | "control" | "ctl" => Some((0x11, false)),
+            "shift" => Some((0x10, false)),
+            "alt" | "option" | "menu" => Some((0x12, false)),
+            "win" | "windows" | "window" | "super" | "meta" | "cmd" | "command" => {
+                Some((0x5B, true))
+            }
+            "enter" | "return" => Some((0x0D, false)),
+            "esc" | "escape" => Some((0x1B, false)),
+            "tab" => Some((0x09, false)),
+            "space" | "spacebar" => Some((0x20, false)),
+            "backspace" | "back" => Some((0x08, false)),
+            "delete" | "del" => Some((0x2E, true)),
+            "insert" | "ins" => Some((0x2D, true)),
+            "home" => Some((0x24, true)),
+            "end" => Some((0x23, true)),
+            "pageup" | "pgup" | "prior" => Some((0x21, true)),
+            "pagedown" | "pgdn" | "next" => Some((0x22, true)),
+            "up" | "uparrow" => Some((0x26, true)),
+            "down" | "downarrow" => Some((0x28, true)),
+            "left" | "leftarrow" => Some((0x25, true)),
+            "right" | "rightarrow" => Some((0x27, true)),
+            "printscreen" | "print" | "prtsc" => Some((0x2C, true)),
+            "capslock" | "caps" => Some((0x14, false)),
+            "tabkey" => Some((0x09, false)),
+            "comma" => Some((0xBC, false)),
+            "period" | "dot" => Some((0xBE, false)),
+            "slash" => Some((0xBF, false)),
+            "semicolon" => Some((0xBA, false)),
+            "equals" | "equal" => Some((0xBB, false)),
+            "volumeup" | "volup" => Some((0xAF, true)),
+            "volumedown" | "voldown" => Some((0xAE, true)),
+            "volumemute" | "volmute" => Some((0xAD, true)),
+            "playpause" | "play" => Some((0xB3, true)),
+            "nexttrack" | "media_next" => Some((0xB0, true)),
+            "previoustrack" | "previous" | "media_prev" => Some((0xB1, true)),
+            "media_play_pause" => Some((0xB3, true)),
+            _ => None,
+        };
+        if named.is_some() {
+            return named;
+        }
+        if let Some(rest) = t.strip_prefix('f') {
+            if let Ok(n) = rest.parse::<u8>() {
+                if (1..=24).contains(&n) {
+                    return Some((0x70 + n - 1, false));
+                }
+            }
+        }
+        // A single punctuation character can be sent through VkKeyScan-like mapping.
+        match t {
+            "plus" => Some((0xBB, false)),
+            "minus" | "dash" => Some((0xBD, false)),
+            "=" => Some((0xBB, false)),
+            "," => Some((0xBC, false)),
+            "." => Some((0xBE, false)),
+            "/" => Some((0xBF, false)),
+            ";" => Some((0xBA, false)),
+            "`" => Some((0xC0, false)),
+            "[" => Some((0xDB, false)),
+            "]" => Some((0xDD, false)),
+            "\\" => Some((0xDC, false)),
+            _ => None,
+        }
+    }
+
+    /// Presses a chord such as "ctrl+shift+esc" or "enter".
+    pub fn press_keys(spec: &str) -> Result<String, String> {
+        let cleaned = spec
+            .to_ascii_lowercase()
+            .replace("control", "ctrl")
+            .replace("command", "ctrl")
+            .replace("windows", "win")
+            .replace(" plus ", "+");
+        let tokens: Vec<&str> = cleaned
+            .split(|c: char| c == '+' || c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Err("Tell me which keys to press, for example: press ctrl+l.".to_string());
+        }
+        let mut keys = Vec::new();
+        for tok in &tokens {
+            match parse_key_token(tok) {
+                Some(k) => keys.push(k),
+                None => {
+                    return Err(format!(
+                        "I don't know the key \"{}\". Try letters, numbers, F1–F12, Enter, Tab, Esc, arrows, or modifiers like Ctrl, Alt, Shift, Win.",
+                        tok
+                    ))
+                }
+            }
+        }
+        // Hold modifiers, tap the main key(s), release modifiers.
+        let is_modifier = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B);
+        let mut held: Vec<(u8, bool)> = Vec::new();
+        for (vk, ext) in keys.iter().copied() {
+            if is_modifier(vk) {
+                let flags = if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                unsafe {
+                    keybd_event(vk, 0, flags, 0);
+                }
+                held.push((vk, ext));
+            } else {
+                let ext = ext;
+                let flags = if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                unsafe {
+                    keybd_event(vk, 0, flags, 0);
+                    thread::sleep(Duration::from_millis(18));
+                    keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0);
+                }
+                thread::sleep(Duration::from_millis(18));
+            }
+        }
+        for (vk, ext) in held.into_iter().rev() {
+            let flags = if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
+            unsafe {
+                keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0);
+            }
+        }
+        Ok(format!("Pressed {}.", tokens.join(" + ")))
+    }
+
+    pub fn mouse_move_abs(x: i32, y: i32) -> Result<(), String> {
+        let (sw, sh) = screen_size();
+        if sw <= 0 || sh <= 0 {
+            return Err("The screen size is unavailable.".to_string());
+        }
+        if x < 0 || y < 0 || x >= sw || y >= sh {
+            return Err(format!(
+                "Point {},{} is outside the primary screen ({}×{}).",
+                x, y, sw, sh
+            ));
+        }
+        unsafe {
+            SetCursorPos(x, y);
+        }
+        Ok(())
+    }
+
+    /// Moves the pointer to an absolute screen coordinate using the recovered ordinary-move
+    /// timing (logarithmic distance calibration, exponential curve). `px_per_sec <= 0` or a rate
+    /// above 5200 pt/s moves immediately.
+    pub fn mouse_move_smooth(x: i32, y: i32, px_per_sec: f64) -> Result<(), String> {
+        mouse_move_to(x, y, px_per_sec, CursorEasing::Exponential)
+    }
+
+    /// Moves the pointer to an absolute screen coordinate with an explicit curve.
+    pub fn mouse_move_to(x: i32, y: i32, px_per_sec: f64, easing: CursorEasing) -> Result<(), String> {
+        let (sw, sh) = screen_size();
+        if sw <= 0 || sh <= 0 {
+            return Err("The screen size is unavailable.".to_string());
+        }
+        if x < 0 || y < 0 || x >= sw || y >= sh {
+            return Err(format!(
+                "Point {},{} is outside the primary screen ({}×{}).",
+                x, y, sw, sh
+            ));
+        }
+        let (sx, sy) = cursor_pos();
+        let dx = (x - sx) as f64;
+        let dy = (y - sy) as f64;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let duration_ns = super::cursor_move_duration_ns(dist, px_per_sec);
+        if duration_ns == 0 || dist == 0.0 {
+            unsafe {
+                SetCursorPos(x, y);
+            }
+            return Ok(());
+        }
+        let total = Duration::from_nanos(duration_ns);
+        let start = std::time::Instant::now();
+        let mut last = (sx, sy);
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= total {
+                break;
+            }
+            let p = elapsed.as_secs_f64() / total.as_secs_f64();
+            let eased = match easing {
+                CursorEasing::Exponential => super::cursor_ease_exponential(p),
+                CursorEasing::Smoothstep => super::cursor_ease_smoothstep(p),
+            };
+            let px = (sx as f64 + dx * eased).round() as i32;
+            let py = (sy as f64 + dy * eased).round() as i32;
+            let px = px.clamp(0, sw - 1);
+            let py = py.clamp(0, sh - 1);
+            if (px, py) != last {
+                unsafe {
+                    SetCursorPos(px, py);
+                }
+                last = (px, py);
+            }
+            let remaining = total.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(super::CURSOR_SAMPLE_MS)));
+        }
+        unsafe {
+            SetCursorPos(x, y);
+        }
+        Ok(())
+    }
+
+    pub fn mouse_move_rel(dx: i32, dy: i32) -> Result<(), String> {
+        unsafe {
+            mouse_event(MOUSEEVENTF_MOVE, dx as u32, dy as u32, 0, 0);
+        }
+        Ok(())
+    }
+
+    pub fn mouse_move_rel_smooth(dx: i32, dy: i32, px_per_sec: f64) -> Result<(), String> {
+        let (sw, sh) = screen_size();
+        if sw <= 0 || sh <= 0 {
+            return mouse_move_rel(dx, dy);
+        }
+        let (sx, sy) = cursor_pos();
+        let tx = (sx + dx).clamp(0, sw - 1);
+        let ty = (sy + dy).clamp(0, sh - 1);
+        // Relative/tracked moves take the alternate smoothstep path in the original state
+        // machine (state+0x9e != 0); ordinary absolute moves use the exponential default.
+        mouse_move_to(tx, ty, px_per_sec, CursorEasing::Smoothstep)
+    }
+
+    pub fn click(button: &str, count: u8) -> Result<String, String> {
+        let (down, up) = match button {
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        let n = count.clamp(1, 3);
+        for i in 0..n {
+            unsafe {
+                mouse_event(down, 0, 0, 0, 0);
+                thread::sleep(Duration::from_millis(32));
+                mouse_event(up, 0, 0, 0, 0);
+            }
+            if i + 1 < n {
+                thread::sleep(Duration::from_millis(85));
+            }
+        }
+        let (x, y) = cursor_pos();
+        Ok(format!(
+            "{} click ×{} at {},{}.",
+            match button {
+                "right" => "Right",
+                "middle" => "Middle",
+                _ => "Left",
+            },
+            n,
+            x,
+            y
+        ))
+    }
+
+    pub fn scroll(vertical_notches: i32, horizontal_notches: i32) -> Result<String, String> {
+        let v = vertical_notches.clamp(-60, 60);
+        let h = horizontal_notches.clamp(-60, 60);
+        if v == 0 && h == 0 {
+            return Err("Say scroll up, down, left, or right.".to_string());
+        }
+        unsafe {
+            if v != 0 {
+                mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (v * 120) as u32, 0);
+            }
+            if h != 0 {
+                mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, (h * 120) as u32, 0);
+            }
+        }
+        let mut parts = Vec::new();
+        if v != 0 {
+            parts.push(format!("{} {} notch{}", v.abs(), if v > 0 { "up" } else { "down" }, if v.abs() == 1 { "" } else { "es" }));
+        }
+        if h != 0 {
+            parts.push(format!("{} {} notch{}", h.abs(), if h > 0 { "right" } else { "left" }, if h.abs() == 1 { "" } else { "es" }));
+        }
+        Ok(format!("Scrolled {}.", parts.join(" and ")))
+    }
+
+    pub fn volume(action: &str) -> Result<String, String> {
+        match action {
+            "up" => {
+                for _ in 0..6 {
+                    key_tap(0xAF, true);
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Ok("Turned the volume up.".to_string())
+            }
+            "down" => {
+                for _ in 0..6 {
+                    key_tap(0xAE, true);
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Ok("Turned the volume down.".to_string())
+            }
+            "mute" | "unmute" | "toggle" => {
+                key_tap(0xAD, true);
+                Ok("Toggled mute.".to_string())
+            }
+            _ => Err("Use volume up, volume down, or mute.".to_string()),
+        }
+    }
+
+    // --------------------------------------------------------- native speed upgrades
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const u8, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+    }
+
+    /// Synthesizes a tiny gentle WAV chime in memory and plays it asynchronously
+    /// via winmm.dll — zero PowerShell spawn, zero external audio files.
+    pub fn play_chime(kind: &str) {
+        let notes: &[(f32, f32)] = match kind {
+            "start" => &[(587.3, 0.065), (880.0, 0.09)],
+            "done" => &[(659.3, 0.055), (987.8, 0.085)],
+            "stop" => &[(392.0, 0.075)],
+            _ => return,
+        };
+        let sr = 22_050u32;
+        let mut samples: Vec<i16> = Vec::with_capacity(6000);
+        for &(freq, dur) in notes {
+            let n = (sr as f32 * dur) as usize;
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let env = (1.0 - (i as f32 / n as f32)).powf(1.6) * (i as f32 / 80.0).min(1.0);
+                let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 0.22;
+                samples.push((s * i16::MAX as f32) as i16);
+            }
+        }
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        thread::spawn(move || {
+            const SND_MEMORY: u32 = 0x0004;
+            const SND_SYNC: u32 = 0x0000;
+            const SND_NODEFAULT: u32 = 0x0002;
+            unsafe {
+                PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+            }
+        });
+    }
+
+    #[repr(C)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_ppm: i32,
+        y_ppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    type Hwnd = *mut std::ffi::c_void;
+    type Hdc = *mut std::ffi::c_void;
+    type Hbitmap = *mut std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: Hwnd) -> Hdc;
+        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn EnumChildWindows(parent: Hwnd, cb: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut RECT) -> i32;
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut std::ffi::c_void, win_ini: u32) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> i32;
+        fn CreateCompatibleBitmap(hdc: Hdc, w: i32, h: i32) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, obj: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn DeleteObject(obj: *mut std::ffi::c_void) -> i32;
+        fn BitBlt(hdc: Hdc, x: i32, y: i32, cx: i32, cy: i32, src: Hdc, sx: i32, sy: i32, rop: u32) -> i32;
+        fn GetDIBits(
+            hdc: Hdc,
+            bmp: Hbitmap,
+            start: u32,
+            lines: u32,
+            bits: *mut std::ffi::c_void,
+            bmi: *mut BITMAPINFOHEADER,
+            usage: u32,
+        ) -> i32;
+    }
+
+    /// Ultra-fast native Win32 GDI primary-screen capture to PNG (~30–60 ms vs ~900 ms PowerShell).
+    pub fn capture_screen_png(path: &std::path::Path) -> Result<u64, String> {
+        let (w, h) = screen_size();
+        if w <= 0 || h <= 0 {
+            return Err("No primary screen is available.".to_string());
+        }
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp);
+            const SRCCOPY: u32 = 0x00CC_0020;
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+            if ok != 0 {
+                let mut bi = BITMAPINFOHEADER {
+                    size: size_of::<BITMAPINFOHEADER>() as u32,
+                    width: w,
+                    height: -h, // top-down
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: 0,
+                    x_ppm: 0,
+                    y_ppm: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                };
+                GetDIBits(mem_dc, bmp, 0, h as u32, rgba.as_mut_ptr() as *mut std::ffi::c_void, &mut bi, 0);
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            if ok == 0 {
+                return Err("GDI BitBlt screen capture failed.".to_string());
+            }
+        }
+        // Convert BGRA -> RGB/RGBA in place.
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+            .ok_or_else(|| "Failed to construct captured image buffer.".to_string())?;
+        img.save(path).map_err(|e| format!("Failed to save screenshot PNG: {e}"))?;
+        Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+    }
+
+    /// Clicks at `(x, y)` using SkyDesk's dedicated virtual cursor overlay, while saving and
+    /// immediately restoring the user's physical laptop cursor back where they left it.
+    pub fn click_with_virtual_cursor(
+        x: i32,
+        y: i32,
+        button: &str,
+        count: u8,
+        px_per_sec: f64,
+        restore_physical: bool,
+    ) -> Result<String, String> {
+        let (sw, sh) = screen_size();
+        if sw <= 0 || sh <= 0 || x < 0 || y < 0 || x >= sw || y >= sh {
+            return Err(format!("Point {},{} is outside the primary screen ({sw}×{sh}).", x, y));
+        }
+        let (orig_x, orig_y) = cursor_pos();
+        crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::MoveTo { x, y, px_per_sec });
+        let dist = (((x - orig_x) as f64).powi(2) + ((y - orig_y) as f64).powi(2)).sqrt();
+        let wait_ns = super::cursor_move_duration_ns(dist, px_per_sec).min(450_000_000);
+        if wait_ns > 0 {
+            thread::sleep(Duration::from_nanos(wait_ns));
+        }
+        crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::Click { x, y });
+        unsafe {
+            SetCursorPos(x, y);
+        }
+        let res = click(button, count)?;
+        if restore_physical {
+            unsafe {
+                SetCursorPos(orig_x, orig_y);
+            }
+        }
+        Ok(res)
+    }
+
+    fn window_title(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+        }
+    }
+
+    /// Instant Win32 child-control lookup on the foreground window ("click Save", "click OK", etc.).
+    pub fn find_control_by_name(query: &str) -> Option<(i32, i32, String)> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        struct Ctx {
+            needle: String,
+            found: Option<(i32, i32, String)>,
+        }
+        extern "system" fn cb(hwnd: Hwnd, lparam: isize) -> i32 {
+            let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() {
+                return 1;
+            }
+            let low = title.to_lowercase().replace('&', "");
+            if low == ctx.needle || low.contains(&ctx.needle) {
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if unsafe { GetWindowRect(hwnd, &mut r) } != 0 && r.right > r.left && r.bottom > r.top {
+                    ctx.found = Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2, title));
+                    return 0;
+                }
+            }
+            1
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return None;
+        }
+        let mut ctx = Ctx { needle, found: None };
+        unsafe {
+            EnumChildWindows(fg, cb, &mut ctx as *mut Ctx as isize);
+        }
+        ctx.found
+    }
+
+    /// Finds visible top-level windows matching `needle` (case-insensitive substring)
+    /// and tiles up to `max_count` of them neatly across the monitor work area.
+    pub fn tile_windows_matching(needle: &str, max_count: usize) -> Result<usize, String> {
+        let needle_low = needle.trim().to_lowercase();
+        struct Ctx {
+            needle: String,
+            wins: Vec<Hwnd>,
+        }
+        extern "system" fn cb(hwnd: Hwnd, lparam: isize) -> i32 {
+            let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() || title == "SkyDesk" || title == "SkyDesk Cursor" {
+                return 1;
+            }
+            if title.to_lowercase().contains(&ctx.needle) {
+                ctx.wins.push(hwnd);
+            }
+            1
+        }
+        let mut ctx = Ctx { needle: needle_low, wins: Vec::new() };
+        unsafe {
+            EnumWindows(cb, &mut ctx as *mut Ctx as isize);
+        }
+        if ctx.wins.is_empty() {
+            return Ok(0);
+        }
+        let take = ctx.wins.len().min(max_count.max(1));
+        let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+        const SPI_GETWORKAREA: u32 = 0x0030;
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut std::ffi::c_void, 0);
+        }
+        let area_w = (work.right - work.left).max(400);
+        let area_h = (work.bottom - work.top).max(300);
+        let cols = if take == 1 { 1 } else { 2 };
+        let rows = ((take + cols - 1) / cols).max(1);
+        let cell_w = area_w / cols as i32;
+        let cell_h = area_h / rows as i32;
+        const SW_RESTORE: i32 = 9;
+        const SWP_NOZORDER: u32 = 0x0004;
+        for (idx, &hwnd) in ctx.wins.iter().take(take).enumerate() {
+            let col = (idx % cols) as i32;
+            let row = (idx / cols) as i32;
+            let x = work.left + col * cell_w;
+            let y = work.top + row * cell_h;
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, cell_w, cell_h, SWP_NOZORDER);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        Ok(take)
+    }
+
+    pub fn foreground_window_title() -> String {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            String::new()
+        } else {
+            window_title(fg)
+        }
+    }
+
+    static VIRTUAL_CURSOR_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    pub fn set_virtual_cursor_enabled(enabled: bool) {
+        VIRTUAL_CURSOR_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn virtual_cursor_enabled() -> bool {
+        VIRTUAL_CURSOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns `(left, top, width, height)` of the multi-monitor virtual desktop.
+    pub fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let x = GetSystemMetrics(76); // SM_XVIRTUALSCREEN
+            let y = GetSystemMetrics(77); // SM_YVIRTUALSCREEN
+            let w = GetSystemMetrics(78); // SM_CXVIRTUALSCREEN
+            let h = GetSystemMetrics(79); // SM_CYVIRTUALSCREEN
+            if w > 0 && h > 0 {
+                (x, y, w, h)
+            } else {
+                let (sw, sh) = screen_size();
+                (0, 0, sw.max(1280), sh.max(720))
+            }
+        }
+    }
+
+    /// Converts validated normalized `0..=1000` Tier 2 vision coordinates to physical
+    /// primary-screen coordinates. Rejects out-of-range values or low confidence (< 0.35).
+    pub fn norm_to_screen(nx: f64, ny: f64, confidence: Option<f64>) -> Result<(i32, i32), String> {
+        if !nx.is_finite() || !ny.is_finite() || !(0.0..=1000.0).contains(&nx) || !(0.0..=1000.0).contains(&ny) {
+            return Err("Rejected out-of-range visual click coordinate.".to_string());
+        }
+        if let Some(c) = confidence {
+            if !c.is_finite() || c < 0.35 {
+                return Err(format!("Visual target confidence too low ({c:.2}); click cancelled for safety."));
+            }
+        }
+        let (sw, sh) = screen_size();
+        if sw <= 0 || sh <= 0 {
+            return Err("Primary screen size unavailable.".to_string());
+        }
+        let x = ((nx / 1000.0) * (sw - 1) as f64).round() as i32;
+        let y = ((ny / 1000.0) * (sh - 1) as f64).round() as i32;
+        Ok((x.clamp(0, sw - 1), y.clamp(0, sh - 1)))
+    }
+
+    /// Samples perceived luminance `L = 0.299R + 0.587G + 0.114B` directly beneath a screen rect
+    /// using native GDI `BitBlt` (~2–5 ms on small subtitle rects).
+    pub fn sample_rect_luminance(x: i32, y: i32, w: i32, h: i32) -> Option<f32> {
+        let w = w.clamp(8, 600);
+        let h = h.clamp(8, 160);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp);
+            const SRCCOPY: u32 = 0x00CC_0020;
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+            if ok != 0 {
+                let mut bi = BITMAPINFOHEADER {
+                    size: size_of::<BITMAPINFOHEADER>() as u32,
+                    width: w,
+                    height: -h,
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: 0,
+                    x_ppm: 0,
+                    y_ppm: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                };
+                GetDIBits(mem_dc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bi, 0);
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            if ok == 0 {
+                return None;
+            }
+        }
+        // Sample every 4th pixel for speed & median stability.
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        for px in buf.chunks_exact(16) {
+            let b = px[0] as f64;
+            let g = px[1] as f64;
+            let r = px[2] as f64;
+            sum += 0.299 * r + 0.587 * g + 0.114 * b;
+            count += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            Some((sum / count as f64) as f32)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::*;
+
+#[cfg(not(windows))]
+mod fallback {
+    pub fn type_text(_text: &str) -> Result<(), String> {
+        Err("Desktop typing is only available on Windows.".into())
+    }
+    pub fn press_keys(_spec: &str) -> Result<String, String> {
+        Err("Key presses are only available on Windows.".into())
+    }
+    pub fn mouse_move_abs(_x: i32, _y: i32) -> Result<(), String> {
+        Err("Mouse control is only available on Windows.".into())
+    }
+    pub fn mouse_move_smooth(_x: i32, _y: i32, _px_per_sec: f64) -> Result<(), String> {
+        Err("Mouse control is only available on Windows.".into())
+    }
+    pub fn mouse_move_rel(_dx: i32, _dy: i32) -> Result<(), String> {
+        Err("Mouse control is only available on Windows.".into())
+    }
+    pub fn mouse_move_rel_smooth(_dx: i32, _dy: i32, _px_per_sec: f64) -> Result<(), String> {
+        Err("Mouse control is only available on Windows.".into())
+    }
+    pub fn click(_button: &str, _count: u8) -> Result<(), String> {
+        Err("Mouse clicks are only available on Windows.".into())
+    }
+    pub fn scroll(_v: i32, _h: i32) -> Result<String, String> {
+        Err("Scrolling is only available on Windows.".into())
+    }
+    pub fn volume(_action: &str) -> Result<String, String> {
+        Err("Volume control is only available on Windows.".into())
+    }
+    pub fn cursor_pos() -> (i32, i32) {
+        (0, 0)
+    }
+    pub fn key_down(_vk: i32) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub use fallback::*;

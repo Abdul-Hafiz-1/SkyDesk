@@ -1,0 +1,1706 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "PILL_FONT",
+      "group": "pill",
+      "value": 11.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_HEIGHT",
+      "group": "pill",
+      "value": 28.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_RADIUS",
+      "group": "pill",
+      "value": 14.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_BUTTON",
+      "group": "pill",
+      "value": 24.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_SYMBOL",
+      "group": "pill",
+      "value": 14.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_LABEL_INSET",
+      "group": "pill",
+      "value": 6.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_STOP_INSET",
+      "group": "pill",
+      "value": 2.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "PILL_STOP_WIDTH",
+      "group": "pill",
+      "value": 26.0,
+      "unit": "logical_px",
+      "source": "Skydive.exe PILL table @ 0x140c11930 (ev_b9e44e81e1cfbecc8d41c9f75ea3275a974400f912401c0a9d38a15b46c70c3f; bytes ev_fd7ae236144fed8e990b9938c76c738f5591cabb9670cb1b5b97ac3255eaa5f8)"
+    },
+    {
+      "name": "pill_stop_corner_radius",
+      "group": "pill",
+      "value": 12,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskPill.xaml"
+    },
+    {
+      "name": "pill_stop_glyph_size",
+      "group": "pill",
+      "value": 6.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskPill.xaml"
+    },
+    {
+      "name": "pill_stop_glyph_radius",
+      "group": "pill",
+      "value": 1.333333,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskPill.xaml"
+    },
+    {
+      "name": "pill_title_trim",
+      "group": "pill",
+      "value": "CharacterEllipsis",
+      "unit": "text",
+      "source": "original resources/skydive/TaskPill.xaml"
+    },
+    {
+      "name": "pill_expand_name",
+      "group": "pill",
+      "value": "Expand voice input",
+      "unit": "text",
+      "source": "original resources/skydive/TaskPill.xaml"
+    },
+    {
+      "name": "pill_stop_name",
+      "group": "pill",
+      "value": "Stop Skydive",
+      "unit": "text",
+      "source": "original resources/skydive/TaskPill.xaml; Skydive.exe/.dll strings (read-only extraction)"
+    },
+    {
+      "name": "shimmer_cycle_s",
+      "group": "working_title",
+      "value": 3.6,
+      "unit": "s",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_move_s",
+      "group": "working_title",
+      "value": 2.4,
+      "unit": "s",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_rest_s",
+      "group": "working_title",
+      "value": 1.2,
+      "unit": "s",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_leading_keyframes",
+      "group": "working_title",
+      "value": "1@0s, 0.42@0.533s, 1@1.067s",
+      "unit": "opacity_keyframes",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_middle_keyframes",
+      "group": "working_title",
+      "value": "1@0.667s, 0.42@1.2s, 1@1.733s",
+      "unit": "opacity_keyframes",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_trailing_keyframes",
+      "group": "working_title",
+      "value": "1@1.333s, 0.42@1.867s, 1@2.4s",
+      "unit": "opacity_keyframes",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "working_title_ink",
+      "group": "working_title",
+      "value": "#D8FFFFFF",
+      "unit": "argb_hex",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "working_title_blend",
+      "group": "working_title",
+      "value": "#9CFFFFFF",
+      "unit": "argb_hex",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "working_title_clear",
+      "group": "working_title",
+      "value": "#00FFFFFF",
+      "unit": "argb_hex",
+      "source": "original resources/skydive/TaskWorkingTitle.xaml"
+    },
+    {
+      "name": "shimmer_rebuild_band_width_ratio",
+      "group": "working_title",
+      "value": 0.36,
+      "unit": "fraction_of_text_width",
+      "estimated": true
+    },
+    {
+      "name": "shimmer_rebuild_band_min_width",
+      "group": "working_title",
+      "value": 44.0,
+      "unit": "logical_px",
+      "estimated": true
+    },
+    {
+      "name": "composer_radius",
+      "group": "composer",
+      "value": 18,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hover_radius",
+      "group": "composer",
+      "value": 17,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hover_overlay",
+      "group": "composer",
+      "value": "#06FFFFFF",
+      "unit": "argb_hex",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_focus_radius",
+      "group": "composer",
+      "value": 18,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_focus_thickness",
+      "group": "composer",
+      "value": 2.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_focus_opacity",
+      "group": "composer",
+      "value": 0.8,
+      "unit": "fraction",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_rest_margin",
+      "group": "composer",
+      "value": "8,8,8,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_text_font_size",
+      "group": "composer",
+      "value": 13.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_text_height",
+      "group": "composer",
+      "value": 24.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_text_margin",
+      "group": "composer",
+      "value": "12,8,0,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_text_padding",
+      "group": "composer",
+      "value": "2,0,2,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hint_text",
+      "group": "composer",
+      "value": "Control computer",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hint_margin",
+      "group": "composer",
+      "value": "15,0,40,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hint_font_size",
+      "group": "composer",
+      "value": 13.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_hint_font_weight",
+      "group": "composer",
+      "value": "Medium",
+      "unit": "font_weight",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_margin",
+      "group": "composer",
+      "value": "14,0,40,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_spacing",
+      "group": "composer",
+      "value": 4.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_key_font_size",
+      "group": "composer",
+      "value": 10.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_key_text",
+      "group": "composer",
+      "value": "Esc",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_action_text",
+      "group": "composer",
+      "value": "to stop",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_action_font_size",
+      "group": "composer",
+      "value": 13.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_stop_hint_key_radius",
+      "group": "composer",
+      "value": 3,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_width",
+      "group": "composer",
+      "value": 120.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_height",
+      "group": "composer",
+      "value": 2.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_bottom_margin",
+      "group": "composer",
+      "value": 1.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_radius",
+      "group": "composer",
+      "value": 1,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_opacity_transition_s",
+      "group": "composer",
+      "value": 0.16,
+      "unit": "s",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "submission_glow_gradient",
+      "group": "composer",
+      "value": "#00FFFFFF@0, #94FFFFFF@0.5, #00FFFFFF@1",
+      "unit": "linear_gradient_ltr",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "toolbar_margin",
+      "group": "composer",
+      "value": "0,0,6,6",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "toolbar_height",
+      "group": "composer",
+      "value": 24.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "mic_button_size",
+      "group": "composer",
+      "value": 24.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "mic_button_radius",
+      "group": "composer",
+      "value": 12,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "mic_glyph_box",
+      "group": "composer",
+      "value": 16.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "mic_tooltip",
+      "group": "composer",
+      "value": "Speak to Skydive, Share your screen",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_button_size",
+      "group": "composer",
+      "value": 24.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_button_radius",
+      "group": "composer",
+      "value": 12,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_button_margin",
+      "group": "composer",
+      "value": "6,0,0,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_glyph_size",
+      "group": "composer",
+      "value": 9.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_glyph_radius",
+      "group": "composer",
+      "value": 1.75,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "stop_tooltip",
+      "group": "composer",
+      "value": "Stop Skydive",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "starting_voice_box",
+      "group": "composer",
+      "value": 12.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "starting_voice_scale",
+      "group": "composer",
+      "value": 1.125,
+      "unit": "scale",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "starting_voice_ring_opacity",
+      "group": "composer",
+      "value": 0.21,
+      "unit": "fraction",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "starting_voice_arc_opacity",
+      "group": "composer",
+      "value": 0.7,
+      "unit": "fraction",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "starting_voice_stroke",
+      "group": "composer",
+      "value": 1.25,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "spinner_artwork_dip",
+      "group": "composer",
+      "value": 56.0,
+      "unit": "dip",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "spinner_display_dip",
+      "group": "composer",
+      "value": 28.0,
+      "unit": "dip",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_size",
+      "group": "composer",
+      "value": 20.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_radius",
+      "group": "composer",
+      "value": 10,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_margin",
+      "group": "composer",
+      "value": "0,-6,-6,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_glyph_stroke",
+      "group": "composer",
+      "value": 1.5,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_glyph_opacity",
+      "group": "composer",
+      "value": 0.85,
+      "unit": "fraction",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "close_tooltip",
+      "group": "composer",
+      "value": "Stop and hide composer",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_context_menu",
+      "group": "composer",
+      "value": "Reasoning…; Model Speed…; Settings… (Ctrl+,); Submit Feedback…; Quit Skydive",
+      "unit": "text_list",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "composer_help_text",
+      "group": "composer",
+      "value": "Enter to share your screen and send. Shift + Enter for a new line. Ctrl + Enter to send and reopen on completion. Escape clears the draft. With an empty draft, Escape leaves the editor.",
+      "unit": "text",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "spinner_stroke_thickness",
+      "group": "composer",
+      "value": 2.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "blossom_stroke_thickness",
+      "group": "composer",
+      "value": 1.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "waveform_bars",
+      "group": "waveform",
+      "value": 4,
+      "unit": "count",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_bar_width",
+      "group": "waveform",
+      "value": 1.5,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_bar_height",
+      "group": "waveform",
+      "value": 16.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_bar_radius",
+      "group": "waveform",
+      "value": 0.75,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_bar_spacing",
+      "group": "waveform",
+      "value": 2.5,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_rest_scale_y",
+      "group": "waveform",
+      "value": 0.1875,
+      "unit": "scale",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_pivot_y",
+      "group": "waveform",
+      "value": 8.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_box",
+      "group": "waveform",
+      "value": 16.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "waveform_rebuild_phase_speed",
+      "group": "waveform",
+      "value": 7.2,
+      "unit": "rad_per_s",
+      "estimated": true
+    },
+    {
+      "name": "waveform_rebuild_amp_floor",
+      "group": "waveform",
+      "value": 0.35,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "waveform_rebuild_amp_gain",
+      "group": "waveform",
+      "value": 0.65,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "spinner_rebuild_arc_fraction",
+      "group": "waveform",
+      "value": 0.72,
+      "unit": "fraction_of_turn",
+      "estimated": true
+    },
+    {
+      "name": "spinner_rebuild_speed",
+      "group": "waveform",
+      "value": 4.2,
+      "unit": "rad_per_s",
+      "estimated": true
+    },
+    {
+      "name": "orb_size",
+      "group": "orb",
+      "value": 56,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_margin",
+      "group": "orb",
+      "value": "0,0,-56,-56",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_rotation_center",
+      "group": "orb",
+      "value": "28,28",
+      "unit": "logical_px_xy",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_globe_size",
+      "group": "orb",
+      "value": 68,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_globe_margin",
+      "group": "orb",
+      "value": -6,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_base_fill",
+      "group": "orb",
+      "value": "#DDE4EE",
+      "unit": "rgb_hex",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_pigment_gradient",
+      "group": "orb",
+      "value": "#C8DEF1@0, #A9CBE1@0.18, #98BBD4@0.32, #88A7CB@0.5, #7A96C2@0.68, #93ADD3@0.85, #B4C6DE@1",
+      "unit": "linear_gradient_ttb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_energy_gradient",
+      "group": "orb",
+      "value": "#9BE3FB@0, #63D3FB@0.18, #4ECAFB@0.32, #37A7FB@0.5, #2681F5@0.68, #4B9EF8@0.85, #81BCF8@1",
+      "unit": "linear_gradient_ttb",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_edge_light",
+      "group": "orb",
+      "value": "#00FFFFFF@0.54, #58FFFFFF@1",
+      "unit": "radial_gradient",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_inner_light",
+      "group": "orb",
+      "value": "stroke 5 #30FFFFFF, scale 0.9, round joins",
+      "unit": "stroke",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_outer_light",
+      "group": "orb",
+      "value": "stroke 2.5 #34FFFFFF, scale 0.95, round joins",
+      "unit": "stroke",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_pigment_transition_s",
+      "group": "orb",
+      "value": 0.15,
+      "unit": "s",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_energy_transition_s",
+      "group": "orb",
+      "value": 0.1,
+      "unit": "s",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_ice_fill",
+      "group": "orb",
+      "value": "#051A38",
+      "unit": "rgb_hex",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_ice_fill_opacity",
+      "group": "orb",
+      "value": 0.91,
+      "unit": "fraction",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_ice_stroke",
+      "group": "orb",
+      "value": "#E3FCFF",
+      "unit": "rgb_hex",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_ice_stroke_width",
+      "group": "orb",
+      "value": 0.75,
+      "unit": "logical_px",
+      "source": "original resources/skydive/Skydive.xaml"
+    },
+    {
+      "name": "orb_rebuild_rest_energy",
+      "group": "orb",
+      "value": 0.06,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_starting_energy",
+      "group": "orb",
+      "value": 0.45,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_listening_energy_min",
+      "group": "orb",
+      "value": 0.65,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_listening_energy_max",
+      "group": "orb",
+      "value": 0.9,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_working_energy_min",
+      "group": "orb",
+      "value": 0.82,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_working_energy_max",
+      "group": "orb",
+      "value": 1.0,
+      "unit": "fraction",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_rest_spin",
+      "group": "orb",
+      "value": 0.06,
+      "unit": "rad_per_s",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_active_spin_floor",
+      "group": "orb",
+      "value": 0.35,
+      "unit": "rad_per_s",
+      "estimated": true
+    },
+    {
+      "name": "orb_rebuild_active_spin_gain",
+      "group": "orb",
+      "value": 0.45,
+      "unit": "rad_per_s",
+      "estimated": true
+    },
+    {
+      "name": "notes_padding",
+      "group": "notes",
+      "value": "16,6,16,16",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_row_spacing",
+      "group": "notes",
+      "value": 6.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_pin_width",
+      "group": "notes",
+      "value": 32.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_pin_height",
+      "group": "notes",
+      "value": 30.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_pin_glyph_size",
+      "group": "notes",
+      "value": 14.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_pin_glyph",
+      "group": "notes",
+      "value": "E718",
+      "unit": "segoe_mdl2_codepoint",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_pin_tooltip",
+      "group": "notes",
+      "value": "Keep on top",
+      "unit": "text",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_inner_row_spacing",
+      "group": "notes",
+      "value": 8.0,
+      "unit": "logical_px",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_file_placeholder",
+      "group": "notes",
+      "value": "No files",
+      "unit": "text",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_contents_font",
+      "group": "notes",
+      "value": "Consolas",
+      "unit": "font_family",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_contents_wrap",
+      "group": "notes",
+      "value": true,
+      "unit": "bool",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_contents_margin",
+      "group": "notes",
+      "value": "0,0,14,0",
+      "unit": "logical_px_ltrb",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "notes_a11y_names",
+      "group": "notes",
+      "value": "Directory; File; File contents",
+      "unit": "text_list",
+      "source": "original resources/skydive/TaskNotes.xaml"
+    },
+    {
+      "name": "dark_composer_field_fill",
+      "group": "palette_dark",
+      "value": "Transparent",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_hover",
+      "group": "palette_dark",
+      "value": "#06FFFFFF",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_caret",
+      "group": "palette_dark",
+      "value": "#FFFFFF",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_selection",
+      "group": "palette_dark",
+      "value": "#3F638B",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_action_fill",
+      "group": "palette_dark",
+      "value": "#92C7F9",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_action_hover",
+      "group": "palette_dark",
+      "value": "#A9D4FB",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_action_pressed",
+      "group": "palette_dark",
+      "value": "#76B5EE",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_action_text",
+      "group": "palette_dark",
+      "value": "#102436",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_stop_fill",
+      "group": "palette_dark",
+      "value": "#ECECEE",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_stop_hover",
+      "group": "palette_dark",
+      "value": "#D4D4D8",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_stop_pressed",
+      "group": "palette_dark",
+      "value": "#BEBEC4",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_stop_glyph",
+      "group": "palette_dark",
+      "value": "#202022",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_composer_close_glyph",
+      "group": "palette_dark",
+      "value": "#FFFFFF",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "dark_close_face_fill",
+      "group": "palette_dark",
+      "value": "#D92C2C2C",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_field_fill",
+      "group": "palette_light",
+      "value": "#C0FCFCFC",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_hover",
+      "group": "palette_light",
+      "value": "#06000000",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_caret",
+      "group": "palette_light",
+      "value": "#83000000",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_selection",
+      "group": "palette_light",
+      "value": "#416B9B",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_action_fill",
+      "group": "palette_light",
+      "value": "#2967A5",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_action_hover",
+      "group": "palette_light",
+      "value": "#1C568F",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_action_pressed",
+      "group": "palette_light",
+      "value": "#154779",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_action_text",
+      "group": "palette_light",
+      "value": "#FFFFFF",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_stop_fill",
+      "group": "palette_light",
+      "value": "#3B3B3D",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_stop_hover",
+      "group": "palette_light",
+      "value": "#565659",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_stop_pressed",
+      "group": "palette_light",
+      "value": "#6C6C70",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "light_composer_stop_glyph",
+      "group": "palette_light",
+      "value": "#FFFFFF",
+      "unit": "color",
+      "source": "original resources/skydive/ComposerMaterial.xaml"
+    },
+    {
+      "name": "settings_reasoning_levels",
+      "group": "settings",
+      "value": "none; xlow; low; medium; high; xhigh; 2xhigh; 3xhigh; max",
+      "unit": "option_keys",
+      "source": "Skydive.exe reasoning key table @ 0x140a97048 (9 Swift keys) and discriminator table 0x140a97090, selected by FUN_1402c9110; English captions are service-supplied and rebuilt (None; Extra low; Low; Medium; High; Extra high; 2x high; 3x high; Max)"
+    },
+    {
+      "name": "settings_model_speed_levels",
+      "group": "settings",
+      "value": "fast (Default, fallback); instant; low; medium; high; extra-high; pro; max",
+      "unit": "option_values",
+      "source": "fast fallback recovered from FUN_14034f780 (string 0x140aac980) and FUN_1400f5a50 (ev_cd72fab727f4f99e426dcb64b29a57fdcb9c1593acc4470f5a445f9cc665dfc4); cached startupModels in com.openai.skydive.windows.plist; remaining list is the earlier rebuilt option set from strings (ev_4f7a402177835960f1086226073bec976f0cd5ba4a1277d3b82178167166aae6)"
+    },
+    {
+      "name": "settings_cursor_speed_options",
+      "group": "settings",
+      "value": "deliberate (2600 pt/s); balanced (5200 pt/s); fast (0 pt/s, immediate)",
+      "unit": "option_values",
+      "source": "Skydive.exe DesktopControl.CursorSpeed table @ 0x140b1dc90 (+0x00 2600.0, +0x08 5200.0, +0x10 0.0); keys 'deliberate'/'balanced'/'fast' at 0x140b1f618/0x140b1f623/0x140b1f62c; selected via 0x1407cd7be in sub_1407ccb40 (ev_9f35b0898a4c7ac7743e6fcbd289e3e6a293da0a8283d7b22c7ee1ad0dae9cec)"
+    },
+    {
+      "name": "settings_launcher_shortcut_options",
+      "group": "settings",
+      "value": "ControlSpace -> Ctrl + Space; ControlShiftSpace -> Ctrl + Shift + Space; ControlAltSpace -> Ctrl + Alt + Space",
+      "unit": "option_values",
+      "source": "Skydive.exe launcher option table built by FUN_1402dbca0 (0x1402dbca0-0x1402dbddb); captions at 0x140a978a0/0x140a978c0/0x140a978e0; options array DAT_140c3f7f0 stride 0x38"
+    },
+    {
+      "name": "settings_key_names",
+      "group": "settings",
+      "value": "skydive.prompt; skydive.virtualKeyboardInput; skydive.reasoning; skydive.showReasoningEffort; skydive.cursorSpeed; skydive.modelSpeed; skydive.recording; skydive.defaultReplacesSpeed; skydive.replacementSpeed; skydive.launcherShortcut; skydive.launcherInput; skydive.launcherHistory; skydive.startupModels",
+      "unit": "userdefaults_keys",
+      "source": "UserDefaults keys read by FUN_1400f9260 (ev_4f7a402177835960f1086226073bec976f0cd5ba4a1277d3b82178167166aae6) from literal block 0x140a86230-0x140a86356 (ev_6183df9dbbff1e88908a6d4d4551c8b0d315f0f4125a2f1077fa08b1ec43e9f9); replacement-speed keys via FUN_1400f5a50/FUN_1400f5d40/FUN_1400f5be0 (ev_23bea55c54fa088f77842b4a74168d04730a2c6f574d9381bf2d4ad66f0b311d); other skydive.* keys in .rdata"
+    },
+    {
+      "name": "default_keep_focus",
+      "group": "settings",
+      "value": false,
+      "unit": "bool",
+      "estimated": true,
+      "source": "estimated rebuild fallback; FUN_1400f9260 has no static fallback for this key (absent UserDefaults key yields nil/empty)"
+    },
+    {
+      "name": "default_type_while_controlling",
+      "group": "settings",
+      "value": true,
+      "unit": "bool",
+      "estimated": true,
+      "source": "estimated rebuild fallback; FUN_1400f9260 reads skydive.virtualKeyboardInput with no static fallback"
+    },
+    {
+      "name": "default_save_recordings",
+      "group": "settings",
+      "value": false,
+      "unit": "bool",
+      "estimated": true,
+      "source": "estimated rebuild fallback; FUN_1400f61a0 gates recording on settings+0x198/FUN_1400f6030, first-run choice not decoded"
+    },
+    {
+      "name": "default_recording_mic",
+      "group": "settings",
+      "value": true,
+      "unit": "bool",
+      "estimated": true,
+      "source": "estimated rebuild fallback; FUN_1400f61a0 uses settings+0x1b0 microphone flag, first-run choice not decoded"
+    },
+    {
+      "name": "default_reasoning",
+      "group": "settings",
+      "value": "medium",
+      "unit": "option_value",
+      "estimated": true,
+      "source": "estimated rebuild fallback; FUN_1400f9260 reads skydive.reasoning with no static fallback (nine keys recovered at 0x140a97048)"
+    },
+    {
+      "name": "default_model_speed",
+      "group": "settings",
+      "value": "fast",
+      "unit": "option_value",
+      "source": "Skydive.exe FUN_14034f780 returns Swift string 'fast' at 0x140aac980; FUN_1400f5a50 (ev_cd72fab727f4f99e426dcb64b29a57fdcb9c1593acc4470f5a445f9cc665dfc4) falls back to it when skydive.replacementSpeed is absent or skydive.defaultReplacesSpeed is absent/equal to settings.modelSpeed; cached startupModels default 'fast'/'sd-fast' in com.openai.skydive.windows.plist"
+    },
+    {
+      "name": "default_cursor_speed",
+      "group": "settings",
+      "value": "balanced",
+      "unit": "option_value",
+      "estimated": true,
+      "source": "estimated rebuild fallback; preset table at 0x140b1dc90 is recovered but FUN_1400f9260 yields nil when skydive.cursorSpeed is absent, so the UI/service fallback is unknown"
+    },
+    {
+      "name": "default_launcher_shortcut",
+      "group": "settings",
+      "value": "ControlSpace",
+      "unit": "option_value",
+      "estimated": true,
+      "source": "estimated rebuild fallback (first entry of FUN_1402dbca0 table); no static default for skydive.launcherShortcut recovered"
+    },
+    {
+      "name": "window_default_width",
+      "group": "behavior",
+      "value": 600.0,
+      "unit": "logical_px",
+      "estimated": true,
+      "source": "estimated rebuild value; no top-level Width/Height in Skydive.xaml or other original XAML and no window-frame key in the plist"
+    },
+    {
+      "name": "window_default_height",
+      "group": "behavior",
+      "value": 460.0,
+      "unit": "logical_px",
+      "estimated": true,
+      "source": "estimated rebuild value; no top-level Width/Height in original XAML and no window-frame key in the plist"
+    },
+    {
+      "name": "window_min_width",
+      "group": "behavior",
+      "value": 560.0,
+      "unit": "logical_px",
+      "estimated": true,
+      "source": "estimated rebuild value; no MinWidth/MinHeight in original XAML"
+    },
+    {
+      "name": "window_min_height",
+      "group": "behavior",
+      "value": 430.0,
+      "unit": "logical_px",
+      "estimated": true,
+      "source": "estimated rebuild value; no MinWidth/MinHeight in original XAML"
+    },
+    {
+      "name": "action_lead_in_ms",
+      "group": "behavior",
+      "value": 360,
+      "unit": "ms",
+      "estimated": true
+    },
+    {
+      "name": "double_esc_window_ms",
+      "group": "behavior",
+      "value": 420,
+      "unit": "ms",
+      "estimated": true,
+      "source": "estimated rebuild choice; Skydive.exe has hint text FUN_140343730, EscapeTransition enum at 0x140ac4190 (DoubleEscape 0x140ac41c0, Press 0x140ac4218) and reflection field 'firstEscape' at 0x140cbdb12, but the interval constant and detector handler were not located"
+    },
+    {
+      "name": "screenshot_request_frame",
+      "group": "behavior",
+      "value": 112,
+      "unit": "frame",
+      "source": "rebuilt app (src/ui.rs, src/voice.rs); not taken from the original"
+    },
+    {
+      "name": "screenshot_hard_stop_frame",
+      "group": "behavior",
+      "value": 200,
+      "unit": "frame",
+      "source": "rebuilt app (src/ui.rs, src/voice.rs); not taken from the original"
+    },
+    {
+      "name": "screenshot_position",
+      "group": "behavior",
+      "value": "18,6",
+      "unit": "logical_px_xy",
+      "source": "rebuilt app (src/ui.rs, src/voice.rs); not taken from the original"
+    },
+    {
+      "name": "voice_recognize_timeout_s",
+      "group": "behavior",
+      "value": 2.0,
+      "unit": "s",
+      "source": "rebuilt app (src/ui.rs, src/voice.rs); not taken from the original"
+    },
+    {
+      "name": "task_history_limit",
+      "group": "behavior",
+      "value": 40,
+      "unit": "count",
+      "source": "rebuilt app (src/ui.rs, src/voice.rs); not taken from the original"
+    },
+    {
+      "name": "esc_hint_duration_ms",
+      "group": "behavior",
+      "value": 1600,
+      "unit": "ms",
+      "source": "estimated rebuild choice; not taken from the original (hint text from FUN_140343730 is recovered)",
+      "estimated": true
+    },
+    {
+      "name": "realtime_endpoint",
+      "group": "backend",
+      "value": "https+skydive-v1://chatgpt.com/realtime/sd",
+      "unit": "uri",
+      "source": "Skydive.exe/.dll strings (read-only extraction)"
+    },
+    {
+      "name": "usage_endpoint",
+      "group": "backend",
+      "value": "https://chatgpt.com/backend-api/wham/usage",
+      "unit": "uri",
+      "source": "Skydive.exe/.dll strings (read-only extraction)"
+    },
+    {
+      "name": "ai_provider_options",
+      "group": "ai",
+      "value": "off,ollama,groq,gemini,openrouter",
+      "unit": "option_list",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_default_model_ollama",
+      "group": "ai",
+      "value": "qwen2.5:1.5b",
+      "unit": "model_name",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_default_model_gemini",
+      "group": "ai",
+      "value": "gemini-2.5-flash",
+      "unit": "model_name",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_default_model_groq",
+      "group": "ai",
+      "value": "llama-3.1-8b-instant",
+      "unit": "model_name",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_default_model_openrouter",
+      "group": "ai",
+      "value": "meta-llama/llama-3.3-70b-instruct:free",
+      "unit": "model_name",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_default_ollama_endpoint",
+      "group": "ai",
+      "value": "http://localhost:11434/api/chat",
+      "unit": "uri",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_groq_endpoint",
+      "group": "ai",
+      "value": "https://api.groq.com/openai/v1/chat/completions",
+      "unit": "uri",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_openrouter_endpoint",
+      "group": "ai",
+      "value": "https://openrouter.ai/api/v1/chat/completions",
+      "unit": "uri",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_gemini_endpoint_template",
+      "group": "ai",
+      "value": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+      "unit": "uri_template",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_request_timeout_s",
+      "group": "ai",
+      "value": 20,
+      "unit": "s",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_instant",
+      "group": "ai",
+      "value": 140,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_low",
+      "group": "ai",
+      "value": 180,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_medium",
+      "group": "ai",
+      "value": 240,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_high",
+      "group": "ai",
+      "value": 360,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_extra_high",
+      "group": "ai",
+      "value": 520,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_pro",
+      "group": "ai",
+      "value": 700,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_max_tokens_max",
+      "group": "ai",
+      "value": 1024,
+      "unit": "tokens",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_temperature_medium",
+      "group": "ai",
+      "value": 0.25,
+      "unit": "temperature",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_temperature_high",
+      "group": "ai",
+      "value": 0.15,
+      "unit": "temperature",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "ai_temperature_xhigh",
+      "group": "ai",
+      "value": 0.1,
+      "unit": "temperature",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "keep_on_top_default",
+      "group": "settings",
+      "value": true,
+      "unit": "boolean",
+      "estimated": true,
+      "source": "estimated rebuild value; TaskNotes.xaml pin toggle exists but the persisted pin-state default was not located"
+    },
+    {
+      "name": "cursor_deliberate_px_per_s",
+      "group": "behavior",
+      "value": 2600.0,
+      "unit": "px/s",
+      "source": "Skydive.exe DesktopControl.CursorSpeed table @ 0x140b1dc90 (+0x00 = 2600.0); key 'deliberate' at 0x140b1f618; FUN_1407fb560 description text; FUN_14076e2d0 timing"
+    },
+    {
+      "name": "cursor_balanced_px_per_s",
+      "group": "behavior",
+      "value": 5200.0,
+      "unit": "px/s",
+      "source": "Skydive.exe DesktopControl.CursorSpeed table @ 0x140b1dc90 (+0x08 = 5200.0); key 'balanced' at 0x140b1f623; FUN_1407fb560 description text; FUN_14076e2d0 timing"
+    },
+    {
+      "name": "cursor_fast_px_per_s",
+      "group": "behavior",
+      "value": 0.0,
+      "unit": "px/s",
+      "source": "replaces removed 0.08 s clamp; the original has no duration clamp. This entry now carries cursor_fast_px_per_s: Skydive.exe CursorSpeed table @ 0x140b1dc90 (+0x10 = 0.0), key 'fast' at 0x140b1f62c; immediate per FUN_14076e0d0 and FUN_1407fb560"
+    },
+    {
+      "name": "cursor_log_calibration_points",
+      "group": "behavior",
+      "value": 600.0,
+      "unit": "desktop points",
+      "source": "replaces removed 1.4 s clamp. Now carries cursor_log_calibration_points: FUN_14076e2d0 computes d = log1p(dist/100.0) * 600.0 / ln(7.0); 600.0 at 0x140a9cb30; calibration returns 600 at 600 points per FUN_1407fb560"
+    },
+    {
+      "name": "cursor_step_ms",
+      "group": "behavior",
+      "value": 8,
+      "unit": "ms",
+      "source": "rebuilt app (src/win.rs CURSOR_SAMPLE_MS): SetCursorPos interpolation sampling interval; the original frame scheduler cadence was not recovered"
+    },
+    {
+      "name": "chain_step_delay_ms",
+      "group": "behavior",
+      "value": 450,
+      "unit": "ms",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "caption_banner_height",
+      "group": "behavior",
+      "value": 46.0,
+      "unit": "logical_px",
+      "source": "rebuilt app (src/ai.rs, src/ui.rs, src/engine.rs, src/win.rs); not in the original"
+    },
+    {
+      "name": "cue_start",
+      "group": "behavior",
+      "value": "660 Hz for 55 ms",
+      "unit": "tone",
+      "source": "rebuilt app synthesized [console]::Beep; not the original audio (original ships WAV assets startUpdated.wav/endUpdated.wav)"
+    },
+    {
+      "name": "cue_done",
+      "group": "behavior",
+      "value": "880 Hz for 70 ms",
+      "unit": "tone",
+      "source": "rebuilt app synthesized [console]::Beep; not the original audio (original ships WAV assets startUpdated.wav/endUpdated.wav)"
+    },
+    {
+      "name": "cue_stop",
+      "group": "behavior",
+      "value": "390 Hz for 80 ms",
+      "unit": "tone",
+      "source": "rebuilt app synthesized [console]::Beep; not the original audio (original ships WAV assets startUpdated.wav/endUpdated.wav)"
+    },
+    {
+      "name": "cursor_log_scale_points",
+      "group": "behavior",
+      "value": 100.0,
+      "unit": "desktop points",
+      "source": "Skydive.exe FUN_14076e2d0: log1p(dist / 100.0); constant 100.0 at 0x140a74188"
+    },
+    {
+      "name": "cursor_log_divisor_ln7",
+      "group": "behavior",
+      "value": 1.9459101490553132,
+      "unit": "ratio",
+      "source": "Skydive.exe constant at 0x140b1a4d0 (bits 0x3fff2272ae325a57 = ln(7)); divides the 600-point calibration in FUN_14076e2d0"
+    },
+    {
+      "name": "cursor_max_timed_rate_px_per_s",
+      "group": "behavior",
+      "value": 5200.0,
+      "unit": "px/s",
+      "source": "Skydive.exe constant at 0x140b1a4c8; FUN_14076e0d0 returns 0.0 (immediate) above 5200.0 pt/s on ordinary moves; also documented in FUN_1407fb560 description text"
+    },
+    {
+      "name": "cursor_min_explicit_speed",
+      "group": "behavior",
+      "value": 1.0,
+      "unit": "px/s",
+      "source": "Skydive.exe FUN_1407fb560 description text: explicit SPEED must be a finite rate of at least 1 desktop point per second; below 1 the rebuild also moves immediately"
+    },
+    {
+      "name": "cursor_ease_exponential_k",
+      "group": "behavior",
+      "value": 7.0,
+      "unit": "ratio",
+      "source": "Skydive.exe FUN_14076e2d0 exponential ease q = p * 7.0; constant 7.0 at 0x140ac95e0"
+    },
+    {
+      "name": "cursor_ease_exponential_denominator",
+      "group": "behavior",
+      "value": 0.9927049442755639,
+      "unit": "ratio",
+      "source": "Skydive.exe FUN_14076e2d0: ease = (1 - exp(-q) * (q + 1)) / 0.9927049442755639; constant at 0x140b1a4d8 equals 1 - 8*e^-7"
+    },
+    {
+      "name": "cursor_smoothstep_constants",
+      "group": "behavior",
+      "value": "3.0 and 1.0",
+      "unit": "constants",
+      "source": "Skydive.exe FUN_14076e2d0 smoothstep ease = (3.0 - 2p) * p * p; constants 3.0 at 0x140a72f00 and 1.0 at 0x140a73048; used when state+0x9e == 0"
+    },
+    {
+      "name": "cursor_alt_smoothstep_distance_factor",
+      "group": "behavior",
+      "value": 64.0,
+      "unit": "multiplier",
+      "source": "Skydive.exe FUN_1407fafb0: t = min(1.0, hypot(dx,dy) / (scale * 64.0)) then t^2 * (3 - 2t); constant 64.0 at 0x140a8af08"
+    },
+    {
+      "name": "cursor_ns_rounding_rule",
+      "group": "behavior",
+      "value": "ceil(1e6 * x) ns",
+      "unit": "formula",
+      "source": "Skydive.exe FUN_1407f36a0 rounds duration d / speed * 1000.0 up to whole nanoseconds; total = ceil(d_eff / speed * 1e9) ns"
+    },
+    {
+      "name": "settings_struct_size_bytes",
+      "group": "settings",
+      "value": 465,
+      "unit": "bytes",
+      "source": "Skydive.exe FUN_1400f9260 writes a 0x1d1-byte (465) settings struct (ev_4f7a402177835960f1086226073bec976f0cd5ba4a1277d3b82178167166aae6)"
+    },
+    {
+      "name": "recording_duration_max_minutes",
+      "group": "behavior",
+      "value": 1440.0,
+      "unit": "minutes",
+      "source": "Skydive.exe FUN_1405f1f00 (ev_c273d21b3a4b44a926daae49e8d6ae33534491f6c6c24bfc07abdf8a09f0ada1): first double clamped to max 1440.0 at 0x140aded80, then multiplied by 60.0 at 0x140a771d8 (range 60-86400 s when flag param_6 != 1)"
+    },
+    {
+      "name": "recording_duration_scale_seconds",
+      "group": "behavior",
+      "value": 60.0,
+      "unit": "seconds",
+      "source": "Skydive.exe constant 60.0 at 0x140a771d8 used by FUN_1405f1f00 to scale the first recording double; same constant caps the second normalized double"
+    },
+    {
+      "name": "recording_duration_nonfinite_seconds",
+      "group": "behavior",
+      "value": 300.0,
+      "unit": "seconds",
+      "source": "Skydive.exe FUN_1405f1f00: non-finite first double becomes 300.0; value below 1.0 becomes 60.0 (ev_c273d21b3a4b44a926daae49e8d6ae33534491f6c6c24bfc07abdf8a09f0ada1)"
+    },
+    {
+      "name": "recording_second_param_default",
+      "group": "behavior",
+      "value": 0.5,
+      "unit": "ratio",
+      "source": "Skydive.exe FUN_1405f1f00: second double defaults to 0.5 (constant at 0x140a78b30) when non-finite or when settings+0x1d0 == 1 (FUN_1400f61a0); finite values use abs(value) capped at 60.0"
+    },
+    {
+      "name": "recording_folder_fallback",
+      "group": "behavior",
+      "value": "Videos",
+      "unit": "folder_name",
+      "source": "Skydive.exe FUN_1400f61a0 (ev_6d54678ece24118db96684c3f7005bcfc466c1d56018f6f330b591285eea207d): when stored recording folder string is empty, appends small string 'Videos' (0x736f65646956) to FileManager default URL"
+    },
+    {
+      "name": "original_audio_cue_start",
+      "group": "behavior",
+      "value": "startUpdated.wav",
+      "unit": "asset_name",
+      "source": "Original Skydive resources folder resources\\skydive\\startUpdated.wav (read directly from installed package; content not decoded, rebuild uses a synthesized beep)"
+    },
+    {
+      "name": "original_audio_cue_end",
+      "group": "behavior",
+      "value": "endUpdated.wav",
+      "unit": "asset_name",
+      "source": "Original Skydive resources folder resources\\skydive\\endUpdated.wav (read directly from installed package; content not decoded, rebuild uses a synthesized beep)"
+    },
+    {
+      "name": "escape_transition_enum_cases",
+      "group": "behavior",
+      "value": "DoubleEscape; Press",
+      "unit": "enum_cases",
+      "source": "Skydive.exe .rdata: Swift enum EscapeTransition in module SkydiveSessions at 0x140ac4190; case names DoubleEscape at 0x140ac41c0 and Press at 0x140ac4218"
+    },
+    {
+      "name": "escape_detector_state_fields",
+      "group": "behavior",
+      "value": "installedAt; firstEscape",
+      "unit": "field_names",
+      "source": "Skydive.exe Swift reflection field-name blob at 0x140cbdb12 ('11installedAtACSg11firstEscapetSg'); timing/handler not located"
+    },
+    {
+      "name": "escape_hint_text",
+      "group": "behavior",
+      "value": "double-tap Esc outside Skydive’s text box to stop Skydive from taking actions, listening, and seeing your screen.",
+      "unit": "text",
+      "source": "Skydive.exe FUN_140343730 hint builder (literal headers 0x140a9c430 and 0x140a9c460); with a configured key it says 'press <key> to stop Skydive from taking actions, listening, and seeing your screen.'"
+    },
+    {
+      "name": "keyboard_hook_entry",
+      "group": "behavior",
+      "value": "SetWindowsHookExW(WH_KEYBOARD_LL=13, FUN_1406acc60)",
+      "unit": "win32_call",
+      "source": "Skydive.exe FUN_1406aa520 installs a low-level keyboard hook in its own message thread, probes five keys via GetAsyncKeyState, and dispatches through FUN_1406aaac0; appears to be remote-control key forwarding, not the double-Esc timer"
+    },
+    {
+      "name": "recordings_ui_strings",
+      "group": "behavior",
+      "value": "Save task recordings; Include microphone in recordings; Save recordings to; Choose folder; Open recordings folder; Open in File Explorer",
+      "unit": "ui_labels",
+      "source": "Skydive.exe recording settings UI FUN_1402c9c80 (string addresses 0x140a97200, 0x140a97220, 0x140a97250, 0x140a97270, 0x140a97290)"
+    },
+    {
+      "name": "settings_controller_struct",
+      "group": "settings",
+      "value": "0x1d1 bytes; +0x40 prompt, +0x50 virtualKeyboardInput, +0x60 reasoning, +0x70 showReasoningEffort, +0x78 cursorSpeed, +0x88 modelSpeed, +0x198 recording payload, +0x1c8 double, +0x1d0 byte",
+      "unit": "offsets",
+      "source": "Skydive.exe FUN_1400f9260 (ev_4f7a402177835960f1086226073bec976f0cd5ba4a1277d3b82178167166aae6); fixed bytes +0x71=0x0202, +0x98=2; no register(defaults:) import"
+    }
+  ]
+}

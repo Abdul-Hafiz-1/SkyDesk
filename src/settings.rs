@@ -1,0 +1,225 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Mirrors the original "Keep focus in Skydive" setting.
+    pub keep_focus: bool,
+    /// Mirrors "Type to Skydive while it controls your apps".
+    pub type_while_controlling: bool,
+    /// Mirrors "Save task recordings".
+    pub save_recordings: bool,
+    /// Mirrors "Include microphone in recordings".
+    pub recording_mic: bool,
+    /// Mirrors "Save recordings to".
+    pub recordings_dir: String,
+    /// One of the nine recovered keys: none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh, max.
+    pub reasoning: String,
+    /// Model speed key; the original falls back to "fast" (FUN_14034f780 / FUN_1400f5a50).
+    pub model_speed: String,
+    /// One of: deliberate (2600 pt/s), balanced (5200 pt/s), fast (immediate).
+    pub cursor_speed: String,
+    /// One of: ControlSpace, ControlShiftSpace, ControlAltSpace.
+    pub launcher_shortcut: String,
+    /// Mirrors the custom instructions field; applied to the next new task.
+    pub custom_instructions: String,
+    /// Keep SkyDesk floating above other windows (always on screen).
+    pub keep_on_top: bool,
+    /// Optional AI brain: off | groq | gemini | openrouter | ollama (strict free-tier only; grok/cerebras excluded).
+    pub ai_provider: String,
+    /// Optional model override for the selected AI provider.
+    pub ai_model: String,
+    /// API key for active free-tier provider (stored encrypted via Windows DPAPI).
+    pub ai_api_key: String,
+    /// Optional separate free Google AI Studio key for Gemini Live / Vision.
+    pub gemini_api_key: String,
+    /// Optional custom endpoint override (e.g. Ollama URL).
+    pub ai_endpoint: String,
+    /// Enforce strict free-tier-only allowlist (cannot be bypassed to paid tiers).
+    pub free_tier_only: bool,
+    /// Daily per-provider request cap (0 = no local cap beyond provider free limit).
+    pub max_daily_requests: u64,
+    /// Default false = Light Frosted Glass matching Skydive reference screenshots.
+    pub dark_mode: bool,
+    /// Show SkyDesk's dedicated virtual cursor overlay and restore the physical mouse after clicks.
+    pub virtual_cursor: bool,
+    /// Pause/yield automatically when you physically move your mouse or type.
+    pub human_yield: bool,
+    /// Speech-to-text engine: "parakeet" (NVIDIA Parakeet TDT 0.6B INT8 local CPU) | "sapi" (Windows Speech).
+    pub voice_engine: String,
+    /// Optional microphone device index (None = system default).
+    pub mic_device: Option<i32>,
+    /// Offline local TTS enabled (Piper TTS).
+    pub tts_enabled: bool,
+    /// Require confirmation before higher-risk / destructive commands.
+    pub confirm_risky_actions: bool,
+    /// Local-only mode (never make any cloud network call).
+    pub local_only_mode: bool,
+    /// Quiet-period ms before resuming after physical user input.
+    pub pointer_quiet_ms: u64,
+    pub keyboard_quiet_ms: u64,
+    pub click_quiet_ms: u64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let recordings_dir = dirs_pictures()
+            .map(|p| p.join("SkyDesk Recordings").to_string_lossy().to_string())
+            .unwrap_or_else(|| "Recordings".to_string());
+        Self {
+            keep_focus: false,
+            type_while_controlling: true,
+            save_recordings: false,
+            recording_mic: true,
+            recordings_dir,
+            reasoning: "medium".to_string(),
+            model_speed: "fast".to_string(),
+            cursor_speed: "balanced".to_string(),
+            launcher_shortcut: "ControlSpace".to_string(),
+            custom_instructions: String::new(),
+            keep_on_top: true,
+            ai_provider: "off".to_string(),
+            ai_model: String::new(),
+            ai_api_key: String::new(),
+            gemini_api_key: String::new(),
+            ai_endpoint: String::new(),
+            free_tier_only: true,
+            max_daily_requests: 500,
+            dark_mode: false,
+            virtual_cursor: true,
+            human_yield: true,
+            voice_engine: "parakeet".to_string(),
+            mic_device: None,
+            tts_enabled: false,
+            confirm_risky_actions: true,
+            local_only_mode: false,
+            pointer_quiet_ms: 1200,
+            keyboard_quiet_ms: 800,
+            click_quiet_ms: 1000,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn shortcut_label(&self) -> &'static str {
+        match self.launcher_shortcut.as_str() {
+            "ControlShiftSpace" => "Ctrl + Shift + Space",
+            "ControlAltSpace" => "Ctrl + Alt + Space",
+            _ => "Ctrl + Space",
+        }
+    }
+
+    /// Display labels for the nine reasoning keys recovered from the original table at
+    /// `0x140a97048` (`none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh, max`). The keys are
+    /// recovered; these English captions are rebuilt because the labels arrive from the service.
+    pub fn reasoning_label(&self) -> &'static str {
+        match self.reasoning.as_str() {
+            "none" => "None",
+            "xlow" => "Extra low",
+            "low" => "Low",
+            "high" => "High",
+            "xhigh" => "Extra high",
+            "2xhigh" => "2× high",
+            "3xhigh" => "3× high",
+            "max" => "Max",
+            _ => "Medium",
+        }
+    }
+
+    pub fn model_speed_label(&self) -> &'static str {
+        match self.model_speed.as_str() {
+            "fast" => "Default",
+            "instant" => "Instant",
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
+            "extra-high" => "Extra high",
+            "pro" => "Pro",
+            "max" => "Max",
+            _ => "Default",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cursor_speed_label(&self) -> &'static str {
+        match self.cursor_speed.as_str() {
+            "deliberate" => "Deliberate",
+            "fast" => "Fast",
+            _ => "Balanced",
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("SkyDesk");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn pictures_dir() -> PathBuf {
+    dirs_pictures().unwrap_or_else(|| data_dir().join("Pictures"))
+}
+
+pub fn dirs_pictures() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let mut p = PathBuf::from(profile);
+    p.push("Pictures");
+    Some(p)
+}
+
+pub fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+pub fn notes_path() -> PathBuf {
+    data_dir().join("notes.json")
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        let mut s: Self = match fs::read_to_string(settings_path()) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        };
+        let had_plain = (!s.ai_api_key.is_empty() && !s.ai_api_key.starts_with("dpapi:"))
+            || (!s.gemini_api_key.is_empty() && !s.gemini_api_key.starts_with("dpapi:"));
+        s.ai_api_key = crate::security::unprotect_secret(&s.ai_api_key);
+        s.gemini_api_key = crate::security::unprotect_secret(&s.gemini_api_key);
+        // Migrate legacy plaintext API key to Windows DPAPI automatically.
+        if had_plain {
+            s.save();
+        }
+        // Optional .env fallback (never written back to settings.json).
+        if s.ai_api_key.is_empty() && s.ai_provider == "groq" {
+            if let Ok(k) = std::env::var("GROQ_API_KEY") {
+                s.ai_api_key = k;
+            }
+        }
+        if s.gemini_api_key.is_empty() {
+            if let Ok(k) = std::env::var("GOOGLE_API_KEY") {
+                s.gemini_api_key = k;
+            }
+        }
+        // Enforce free-tier-only guard: never allow excluded paid/trial providers.
+        s.free_tier_only = true;
+        if s.ai_provider == "grok" || s.ai_provider == "cerebras" {
+            s.ai_provider = "off".to_string();
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let mut copy = self.clone();
+        copy.ai_api_key = crate::security::protect_secret(&self.ai_api_key);
+        copy.gemini_api_key = crate::security::protect_secret(&self.gemini_api_key);
+        if let Ok(text) = serde_json::to_string_pretty(&copy) {
+            let _ = fs::write(settings_path(), text);
+        }
+    }
+}
