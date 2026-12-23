@@ -417,7 +417,6 @@ class AudioPlayer:
         self.active = False
 
     def start(self) -> None:
-        import numpy as np
         import sounddevice as sd
 
         def callback(outdata, frames, _time_info, _status):
@@ -433,9 +432,9 @@ class AudioPlayer:
                 self.active = len(self._buf) > 0
             if take < need:
                 chunk += b"\x00" * (need - take)
-            outdata[:] = np.frombuffer(chunk, dtype=np.int16).reshape(frames, 1)
+            outdata[:] = chunk
 
-        self._stream = sd.OutputStream(
+        self._stream = sd.RawOutputStream(
             samplerate=self.sample_rate,
             channels=1,
             dtype="int16",
@@ -606,6 +605,7 @@ class GeminiLiveWorker:
         self.session_started_at = time.monotonic()
         self.warned_limit = False
 
+        self.set_state("connecting", f"Opening audio & {PINNED_MODEL}…")
         try:
             self._start_audio_io()
         except Exception as exc:
