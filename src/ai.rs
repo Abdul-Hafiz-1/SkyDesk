@@ -90,10 +90,12 @@ pub fn is_enabled(settings: &AppSettings) -> bool {
 }
 
 fn gemini_key(settings: &AppSettings) -> &str {
-    if !settings.gemini_api_key.trim().is_empty() {
-        settings.gemini_api_key.trim()
-    } else if settings.ai_provider == "gemini" {
+    // When Gemini is selected as the main provider, prefer the visible `ai_api_key` field
+    // so pasting a new key there is NEVER shadowed by a stale hidden `gemini_api_key`.
+    if settings.ai_provider == "gemini" && !settings.ai_api_key.trim().is_empty() {
         settings.ai_api_key.trim()
+    } else if !settings.gemini_api_key.trim().is_empty() {
+        settings.gemini_api_key.trim()
     } else {
         ""
     }

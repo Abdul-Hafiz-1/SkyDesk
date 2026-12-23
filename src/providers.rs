@@ -212,6 +212,20 @@ pub fn check_budget(provider: &str, max_daily_requests: u64) -> bool {
         .unwrap_or(true)
 }
 
+pub fn clear_cooldown(provider: &str) {
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.stats.get_mut(provider) {
+        entry.cooldown_until = None;
+    }
+}
+
+pub fn clear_all_cooldowns() {
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    for entry in guard.stats.values_mut() {
+        entry.cooldown_until = None;
+    }
+}
+
 pub fn record_success(provider: &str, est_tokens: u64) {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.stats.entry(provider.to_string()).or_default();

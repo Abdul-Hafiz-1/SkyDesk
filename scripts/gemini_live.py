@@ -608,9 +608,13 @@ def load_gemini_api_key() -> tuple[str, str]:
         try:
             with open(settings_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            raw = (cfg.get("gemini_api_key") or "").strip()
-            if not raw and cfg.get("ai_provider") == "gemini":
+            # When Gemini is selected as the main provider, prefer the visible `ai_api_key` field
+            # so pasting a new key in Settings is never shadowed by a stale hidden `gemini_api_key`.
+            raw = ""
+            if cfg.get("ai_provider") == "gemini":
                 raw = (cfg.get("ai_api_key") or "").strip()
+            if not raw:
+                raw = (cfg.get("gemini_api_key") or "").strip()
             if raw:
                 return _dpapi_unprotect(raw).strip(), "dpapi:settings.json"
         except Exception as exc:

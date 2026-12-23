@@ -800,27 +800,6 @@ impl SkyDeskApp {
             return;
         }
         if self.settings.voice_engine == "gemini_live" {
-            // If Gemini Live recently hit its Free-tier quota cap, fall back cleanly to local
-            // Parakeet STT (zero-cost) instead of hammering Google's endpoint.
-            if self
-                .live_quota_exhausted_until
-                .is_some_and(|until| Instant::now() < until)
-            {
-                self.set_activity(
-                    ActivityKind::Info,
-                    "Gemini Live quota cooling down — listening locally with Parakeet STT (free).",
-                );
-                self.voice_state = VoiceState::Starting;
-                self.voice_started_at = None;
-                match voice::spawn(ctx.clone(), "parakeet", self.settings.mic_device) {
-                    Ok(proc) => self.voice = Some(proc),
-                    Err(err) => {
-                        self.voice_state = VoiceState::Unavailable;
-                        self.set_activity(ActivityKind::Error, format!("Local Parakeet fallback unavailable — {err}"));
-                    }
-                }
-                return;
-            }
             if self.settings.local_only_mode {
                 self.voice_state = VoiceState::Unavailable;
                 self.set_activity(
@@ -829,6 +808,9 @@ impl SkyDeskApp {
                 );
                 return;
             }
+            // Clear any prior transient/quota latch when the user explicitly clicks Mic again
+            // so a newly pasted API key is always tested directly (no silent fallback!).
+            self.live_quota_exhausted_until = None;
             self.voice_state = VoiceState::Starting;
             self.voice_started_at = None;
             self.screen_sched.reset();
@@ -2529,7 +2511,7 @@ impl SkyDeskApp {
                             );
                         } else {
                             ui.label(RichText::new("Free-tier API key (Windows DPAPI encrypted)").font(font_prop(10.5)).color(TEXT_SECONDARY));
-                            ui.add(
+                            let key_resp = ui.add(
                                 TextEdit::singleline(&mut s.ai_api_key)
                                     .password(true)
                                     .hint_text(RichText::new("Paste your free API key here").size(11.5).color(TEXT_TERTIARY))
@@ -2537,10 +2519,15 @@ impl SkyDeskApp {
                                     .font(font_prop(12.0))
                                     .margin(Margin::symmetric(8, 5)),
                             );
+                            if key_resp.changed() {
+                                providers::clear_all_cooldowns();
+                                self.live_quota_exhausted_until = None;
+                                self.screen_sched.paused_quota = false;
+                            }
                         }
                         if s.ai_provider != "gemini" && !s.local_only_mode {
                             ui.label(RichText::new("Optional Gemini free key (for Tier 2 screen vision)").font(font_prop(10.5)).color(TEXT_SECONDARY));
-                            ui.add(
+                            let gkey_resp = ui.add(
                                 TextEdit::singleline(&mut s.gemini_api_key)
                                     .password(true)
                                     .hint_text(RichText::new("GOOGLE_API_KEY (optional)").size(11.5).color(TEXT_TERTIARY))
@@ -2548,6 +2535,11 @@ impl SkyDeskApp {
                                     .font(font_prop(12.0))
                                     .margin(Margin::symmetric(8, 5)),
                             );
+                            if gkey_resp.changed() {
+                                providers::clear_cooldown("gemini");
+                                self.live_quota_exhausted_until = None;
+                                self.screen_sched.paused_quota = false;
+                            }
                         }
                         let (req_n, tok_n, rl_n, on_cd) = providers::usage_summary(&s.ai_provider);
                         let usage_line = format!(
@@ -3180,14 +3172,14 @@ impl SkyDeskApp {
                         self.conversations.save();
                     }
                     let msg = format!(
-                        "Gemini Live free-tier quota reached — stopped Live voice & screen uploads (zero-cost guard). Press Mic to continue with free local Parakeet voice + AI. {detail}"
+                        "Gemini Live rejected/quota hit (no silent fallback) — {detail}"
                     );
                     diagnostics::record(0, "live_quota_exhausted", false, &msg);
                     self.live = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
-                    self.live_caption = Some("Gemini Live free-tier quota reached — tap Mic to switch to local Parakeet voice.".to_string());
-                    self.live_caption_sender = "Quota Guard".to_string();
+                    self.live_caption = Some(format!("Gemini Live stopped: {detail}"));
+                    self.live_caption_sender = "Gemini Live Error".to_string();
                     self.set_activity(ActivityKind::Warn, msg);
                 }
                 LiveEvent::FrameAck { frames_sent, mime } => {
