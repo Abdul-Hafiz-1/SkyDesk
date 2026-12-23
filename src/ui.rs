@@ -4,6 +4,7 @@ use crate::conversation::{self, ConversationStore};
 use crate::cursor_overlay;
 use crate::diagnostics;
 use crate::engine::{self, Action};
+use crate::gemini_live::{GeminiLiveProcess, LiveEvent};
 use crate::input_monitor;
 use crate::providers;
 use crate::router::{self, IntentCategory};
@@ -115,6 +116,9 @@ pub struct SkyDeskApp {
     notes_dir: String,
 
     voice: Option<VoiceProcess>,
+    live: Option<GeminiLiveProcess>,
+    live_tool_tx: Sender<(String, String, serde_json::Value)>,
+    live_tool_rx: Receiver<(String, String, serde_json::Value)>,
     voice_state: VoiceState,
     voice_started_at: Option<Instant>,
 
@@ -180,6 +184,7 @@ impl SkyDeskApp {
         }
 
         let (engine_tx, engine_rx) = mpsc::channel();
+        let (live_tool_tx, live_tool_rx) = mpsc::channel();
         let screenshot = screenshot_path.map(|path| {
             let log_path = path.with_extension("log");
             ScreenshotCfg { path, log_path, frames: 0, requested: false, started: Instant::now() }
@@ -206,6 +211,9 @@ impl SkyDeskApp {
             selected_task,
             notes_dir: "Tasks".to_string(),
             voice: None,
+            live: None,
+            live_tool_tx,
+            live_tool_rx,
             voice_state: VoiceState::Off,
             voice_started_at: None,
             working: None,
@@ -748,10 +756,38 @@ impl SkyDeskApp {
     // ------------------------------------------------------------- command actions
 
     fn start_voice(&mut self, ctx: &Context) {
-        if self.voice.is_some() || self.voice_state == VoiceState::Starting || self.voice_state == VoiceState::Listening {
+        if self.voice.is_some()
+            || self.live.is_some()
+            || self.voice_state == VoiceState::Starting
+            || self.voice_state == VoiceState::Listening
+        {
             return;
         }
         if self.is_screenshot_mode() {
+            return;
+        }
+        if self.settings.voice_engine == "gemini_live" {
+            if self.settings.local_only_mode {
+                self.voice_state = VoiceState::Unavailable;
+                self.set_activity(
+                    ActivityKind::Warn,
+                    "Gemini Live is disabled in Local-Only mode. Switch to Parakeet or Windows Speech.",
+                );
+                return;
+            }
+            self.voice_state = VoiceState::Starting;
+            self.voice_started_at = None;
+            security::reset_kill_switch();
+            self.set_activity(ActivityKind::Info, "Connecting Gemini Live (models/gemini-live-1, free-tier)…");
+            match GeminiLiveProcess::spawn(ctx.clone(), self.settings.mic_device, self.settings.gemini_live_max_minutes) {
+                Ok(proc) => {
+                    self.live = Some(proc);
+                }
+                Err(err) => {
+                    self.voice_state = VoiceState::Unavailable;
+                    self.set_activity(ActivityKind::Error, format!("Gemini Live unavailable — {err}"));
+                }
+            }
             return;
         }
         self.voice_state = VoiceState::Starting;
@@ -771,6 +807,9 @@ impl SkyDeskApp {
     fn stop_voice_internal(&mut self) {
         if let Some(mut proc) = self.voice.take() {
             proc.stop();
+        }
+        if let Some(mut live) = self.live.take() {
+            live.shutdown();
         }
         self.voice_state = VoiceState::Off;
         self.voice_started_at = None;
@@ -2236,9 +2275,13 @@ impl SkyDeskApp {
                     ui.add_space(4.0);
                     section_label(ui, "VOICE ENGINE & FREE AI BRAIN");
                     combo_row(ui, "Speech-to-text", "set_voice_engine", &mut s.voice_engine, &[
-                        ("parakeet", "Parakeet TDT 0.6B v2 (local CPU, fast & accurate)"),
+                        ("parakeet", "Parakeet TDT 0.6B v2 (local CPU, default)"),
                         ("sapi", "Windows Speech (built-in, zero download)"),
+                        ("gemini_live", "Gemini Live (gemini-live-1, real-time audio, free-tier)"),
                     ]);
+                    if s.voice_engine == "gemini_live" {
+                        ui.label(RichText::new("Uses GOOGLE_API_KEY env var or DPAPI Gemini key below. Never enables billing or switches to paid models; stops gracefully on quota exhaustion. Max session: 60 min.").font(font_prop(10.0)).color(TEXT_TERTIARY));
+                    }
                     combo_row(ui, "AI provider", "set_ai_provider", &mut s.ai_provider, &[
                         ("off", "Off (local commands only)"),
                         ("groq", "Groq Free Tier (openai/gpt-oss-20b)"),
@@ -2599,6 +2642,159 @@ impl SkyDeskApp {
         }
     }
 
+    fn poll_live(&mut self, ctx: &Context) {
+        // Send completed async Rust tool results back to Gemini Live.
+        while let Ok((call_id, name, result)) = self.live_tool_rx.try_recv() {
+            if let Some(live) = self.live.as_mut() {
+                if let Err(e) = live.send_tool_result(&call_id, &name, result) {
+                    diagnostics::record(0, "live_tool_send_err", false, &e);
+                }
+            }
+        }
+
+        let mut events = Vec::new();
+        if let Some(live) = self.live.as_ref() {
+            while let Ok(ev) = live.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        for ev in events {
+            match ev {
+                LiveEvent::Ready { model } => {
+                    diagnostics::record(0, "live_ready", true, format!("model={model}"));
+                }
+                LiveEvent::State { state, detail } => {
+                    diagnostics::record(0, "live_state", state != "error", format!("{state}: {detail}"));
+                    if let Some(live) = self.live.as_mut() {
+                        live.state = state.clone();
+                    }
+                    match state.as_str() {
+                        "listening" => {
+                            if self.voice_state != VoiceState::Listening {
+                                self.voice_started_at = Some(Instant::now());
+                                engine::play_cue("start");
+                            }
+                            self.voice_state = VoiceState::Listening;
+                            self.set_activity(ActivityKind::Info, "Gemini Live listening — speak naturally.");
+                        }
+                        "speaking" => {
+                            self.voice_state = VoiceState::Listening;
+                            self.set_activity(ActivityKind::Info, "Gemini Live speaking…");
+                        }
+                        "connecting" | "reconnecting" => {
+                            self.voice_state = VoiceState::Starting;
+                            self.set_activity(ActivityKind::Info, format!("Gemini Live {state}…"));
+                        }
+                        "stopped" => {
+                            self.voice_state = VoiceState::Off;
+                            self.voice_started_at = None;
+                        }
+                        "error" => {
+                            self.voice_state = VoiceState::Unavailable;
+                            self.set_activity(ActivityKind::Error, format!("Gemini Live error: {detail}"));
+                        }
+                        _ => {}
+                    }
+                }
+                LiveEvent::InputTranscript(text) => {
+                    self.live_caption = Some(text.clone());
+                    self.live_caption_sender = "You (Live)".to_string();
+                    self.conversations.record_user(&text, None);
+                    self.conversations.save();
+                }
+                LiveEvent::OutputTranscript(text) => {
+                    self.live_caption = Some(text.clone());
+                    self.live_caption_sender = "Gemini Live".to_string();
+                    self.conversations.record_assistant(&text, None);
+                    self.conversations.save();
+                }
+                LiveEvent::Interrupted => {
+                    diagnostics::record(0, "live_interrupted", true, "Playback cleared");
+                    self.set_activity(ActivityKind::Info, "Interrupted — listening.");
+                }
+                LiveEvent::ToolCall { call_id, name, args } => {
+                    diagnostics::record(0, "live_tool_call", true, format!("{name} id={call_id}"));
+                    let call = agent::tools::ToolCall {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: args,
+                    };
+                    let cursor_speed = self.settings.cursor_speed.clone();
+                    let allow_risky = !self.settings.confirm_risky_actions;
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let tx = self.live_tool_tx.clone();
+                    let ctx2 = ctx.clone();
+                    thread::spawn(move || {
+                        let res = agent::tools::execute_tool(&call, &cursor_speed, &cancel, allow_risky);
+                        diagnostics::record(
+                            0,
+                            "live_tool_result",
+                            res.ok,
+                            format!("{} ok={} verified={} {}ms", res.name, res.ok, res.verified, res.elapsed_ms),
+                        );
+                        let payload = serde_json::json!({
+                            "ok": res.ok,
+                            "verified": res.verified,
+                            "output": res.output,
+                            "items": res.items,
+                            "elapsed_ms": res.elapsed_ms,
+                        });
+                        let _ = tx.send((call_id, name, payload));
+                        ctx2.request_repaint();
+                    });
+                }
+                LiveEvent::SessionWarning { remaining_secs } => {
+                    let msg = format!("Gemini Live session limit in {} min.", (remaining_secs + 59) / 60);
+                    diagnostics::record(0, "live_warning", true, &msg);
+                    self.set_activity(ActivityKind::Warn, msg);
+                }
+                LiveEvent::SessionLimitReached { elapsed_secs } => {
+                    let msg = format!("Gemini Live reached max session limit ({} min). Stopping gracefully.", elapsed_secs / 60);
+                    diagnostics::record(0, "live_limit", true, &msg);
+                    self.live = None;
+                    self.voice_state = VoiceState::Off;
+                    self.voice_started_at = None;
+                    self.set_activity(ActivityKind::Warn, msg);
+                }
+                LiveEvent::QuotaExhausted(detail) => {
+                    let msg = format!("Gemini Live free-tier quota exhausted — stopping gracefully (Parakeet/SAPI remain available). {detail}");
+                    diagnostics::record(0, "live_quota_exhausted", false, &msg);
+                    self.live = None;
+                    self.voice_state = VoiceState::Unavailable;
+                    self.voice_started_at = None;
+                    self.set_activity(ActivityKind::Warn, msg);
+                }
+                LiveEvent::AuthError(detail) => {
+                    let msg = format!("Gemini Live authentication error — {detail}");
+                    diagnostics::record(0, "live_auth_error", false, &msg);
+                    self.live = None;
+                    self.voice_state = VoiceState::Unavailable;
+                    self.voice_started_at = None;
+                    self.set_activity(ActivityKind::Error, msg);
+                }
+                LiveEvent::Error(detail) => {
+                    diagnostics::record(0, "live_error", false, &detail);
+                    self.set_activity(ActivityKind::Error, format!("Gemini Live: {detail}"));
+                }
+                LiveEvent::Ack { ok, detail, .. } if !ok && !detail.is_empty() => {
+                    diagnostics::record(0, "live_ack_err", false, &detail);
+                }
+                LiveEvent::Exited => {
+                    if self.live.is_some() {
+                        diagnostics::record(0, "live_exited", false, "Gemini Live worker exited");
+                        self.live = None;
+                        if matches!(self.voice_state, VoiceState::Starting | VoiceState::Listening) {
+                            self.voice_state = VoiceState::Off;
+                            self.voice_started_at = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn poll_tts(&mut self) {
         let mut events = Vec::new();
         if let Some(tts) = self.tts.as_mut() {
@@ -2643,6 +2839,7 @@ impl eframe::App for SkyDeskApp {
         let t = self.now_t();
         self.poll_engine(ctx);
         self.poll_voice(ctx);
+        self.poll_live(ctx);
         self.poll_tts();
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);

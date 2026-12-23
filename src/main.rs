@@ -7,6 +7,7 @@ mod conversation;
 mod cursor_overlay;
 mod diagnostics;
 mod engine;
+mod gemini_live;
 mod http;
 mod info_tools;
 mod input_monitor;

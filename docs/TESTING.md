@@ -34,6 +34,19 @@ Executed locally with **zero internet calls, zero API quota usage, and zero disr
 
 *(Earlier acceptance run #1 on PID `12592` also measured cold ping `1,191.3 ms`, warm ping `0.2 ms`, snap #1 `487.0 ms`, snap #2 `393.2 ms`.)*
 
+## Gemini Live Verification (`scripts/test_gemini_live.py`)
+Executed against `models/gemini-live-1` using the user's DPAPI-stored Google AI Studio key (key never printed or committed):
+
+`LIVE_TEST_EXIT=0` — **3/3 PASS**
+
+| Suite | Result | Details |
+| --- | --- | --- |
+| `unit_helpers` | **PASS** | `26` SkyDesk tool declarations, strictly pinned `models/gemini-live-1`, `3600 s` (60 min) cap, quota/auth error classifier, secret redaction |
+| `ipc_lifecycle` | **PASS** | `ready`, `ping`, `status` (`dpapi:settings.json`), malformed JSON recovery, `set_muted`, `interrupt`, graceful `quit` exit `0` |
+| `live_connect_and_tool_call` | **PASS** | Headless `--no-audio` live WebSocket connect → `get_current_time` `tool_call` → `tool_result` → `turn_complete` (7 events) |
+
+*(Note: physical two-way mic/speaker audio, acoustic barge-in, live quota exhaustion, and confirming no Cloud Billing account is attached in Google AI Studio console cannot be verified in headless mode and remain for manual interactive verification.)*
+
 ## Python Compile Check & Release Build
 - `python -m py_compile scripts\parakeet_stt.py scripts\tts_worker.py scripts\uia_bridge.py scripts\cdp_bridge.py scripts\run_acceptance.py`: **exit 0**.
 - `cargo build --release`: **succeeded, 0 warnings** (`1m 29s`).

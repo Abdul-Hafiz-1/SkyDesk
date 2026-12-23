@@ -73,6 +73,7 @@ pub fn is_free_model_allowed(provider: &str, model: &str) -> bool {
             m.starts_with("gemini-2.5-flash")
                 || m.starts_with("gemini-2.0-flash")
                 || m.starts_with("gemini-3.5-flash")
+                || m == "gemini-live-1"
                 || m.starts_with("gemini-live-")
         }
         "openrouter" => m.ends_with(":free"),
@@ -276,6 +277,7 @@ mod tests {
         assert!(is_free_model_allowed("groq", "qwen/qwen3.8-27b"));
         assert!(!is_free_model_allowed("groq", "llama-3.1-8b-instant")); // transitioned off free tier
         assert!(is_free_model_allowed("gemini", "gemini-2.5-flash"));
+        assert!(is_free_model_allowed("gemini", "gemini-live-1"));
         assert!(!is_free_model_allowed("gemini", "gemini-pro-paid"));
         assert!(!is_free_model_allowed("cerebras", "gpt-oss-120b")); // excluded: requires card / trial only
         assert!(!is_free_model_allowed("grok", "grok-3-mini")); // excluded: credit-based

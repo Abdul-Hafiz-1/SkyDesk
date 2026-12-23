@@ -33,7 +33,8 @@ Target hardware: **Intel Core i7-1185G7 (4C/8T), 24 GB RAM, Intel Iris Xe, no de
 | `src/diagnostics.rs` | Secret-redacted 300-event ring buffer with per-turn IDs and `format_recent` |
 
 ## Python Workers (`scripts/`) & Local Acceptance Suite
-- `scripts/parakeet_stt.py` — Local NVIDIA Parakeet TDT 0.6B v2 INT8 ONNX STT (CPU).
+- `scripts/parakeet_stt.py` — Local NVIDIA Parakeet TDT 0.6B v2 INT8 ONNX STT (CPU, default preserved).
+- `scripts/gemini_live.py` — Optional persistent async Gemini Live WebSocket worker (`models/gemini-live-1`, 16 kHz PCM in / 24 kHz PCM out, session resumption, 60-min max cap, stops immediately on quota/auth errors; routes all 26 tool calls through Rust permissions).
 - `scripts/uia_bridge.py` — Persistent JSON-Lines UIA worker (`ping`, `snapshot`, `invoke`, `read_focused_value`, `quit`).
 - `scripts/tts_worker.py` — Request-ID TTS worker (Piper auto-detection + Windows SAPI offline fallback).
 - `scripts/cdp_bridge.py` — Lightweight CDP browser adapter over stdlib + `websockets`.

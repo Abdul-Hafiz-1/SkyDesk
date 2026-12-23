@@ -1,0 +1,918 @@
+"""
+Persistent asynchronous Gemini Live voice worker for SkyDesk.
+Model strictly pinned to `models/gemini-live-1` on Google AI Studio Free-tier.
+
+Security & Zero-Cost Policy:
+- API key is read from GOOGLE_API_KEY / GEMINI_API_KEY env var OR decrypted via
+  Windows DPAPI from %LOCALAPPDATA%\\SkyDesk\\settings.json. NEVER logged or echoed.
+- Never switches to paid models or enables billing.
+- Stops immediately on quota exhaustion (429 / RESOURCE_EXHAUSTED / billing errors).
+- NEVER executes OS/desktop tools directly: every tool call is forwarded over IPC
+  to Rust so SkyDesk's permission checks, kill switch, and verifiers always apply.
+
+Structured stdout IPC (JSON Lines only; diagnostics go to stderr):
+  IN  commands (stdin):
+    {"id":1,"cmd":"ping"}
+    {"id":2,"cmd":"status"}
+    {"id":3,"cmd":"connect","max_session_minutes":60}
+    {"id":4,"cmd":"disconnect"}
+    {"id":5,"cmd":"send_text","text":"hello"}
+    {"id":6,"cmd":"set_muted","muted":true}
+    {"id":7,"cmd":"interrupt"}
+    {"id":8,"cmd":"tool_result","call_id":"...","name":"...","result":{...}}
+    {"id":9,"cmd":"quit"}
+
+  OUT events (stdout):
+    {"event":"ready","model":"models/gemini-live-1","audio_in_hz":16000,"audio_out_hz":24000}
+    {"event":"ack","id":1,"ok":true,...}
+    {"event":"state","state":"connecting|connected|listening|speaking|reconnecting|stopped|error","detail":"..."}
+    {"event":"input_transcript","text":"..."}
+    {"event":"output_transcript","text":"..."}
+    {"event":"turn_complete"}
+    {"event":"interrupted"}
+    {"event":"tool_call","call_id":"...","name":"...","args":{...}}
+    {"event":"session_warning","remaining_secs":300}
+    {"event":"session_limit_reached","elapsed_secs":3600}
+    {"event":"quota_exhausted","detail":"..."}
+    {"event":"auth_error","detail":"..."}
+    {"event":"resumption_updated","resumable":true}
+    {"event":"error","detail":"..."}
+"""
+
+import argparse
+import asyncio
+import base64
+import collections
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import re
+import sys
+import threading
+import time
+
+PINNED_MODEL = "models/gemini-live-1"
+INPUT_SAMPLE_RATE = 16000
+OUTPUT_SAMPLE_RATE = 24000
+CHUNK_FRAMES = 1600  # 100 ms @ 16 kHz
+DEFAULT_MAX_SESSION_MINUTES = 60
+MAX_RECONNECT_ATTEMPTS = 3
+
+WS_ENDPOINT = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+SYSTEM_INSTRUCTION = (
+    "You are SkyDesk, a concise, helpful, honest Windows desktop voice assistant. "
+    "Use the provided tools for real desktop actions, current weather, web search, "
+    "webpage reading, browser control, and file inspection. "
+    "Never guess live data and never claim an action succeeded unless the tool result "
+    "returns ok=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
+    "for confirmation before retrying."
+)
+
+# OpenAPI-subset function declarations mapped directly to SkyDesk's Rust tool executor.
+SKYDESK_TOOL_DECLARATIONS = [
+    {
+        "name": "get_active_window",
+        "description": "Return the title of the currently focused desktop window.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "get_open_windows",
+        "description": "List titles of visible open desktop windows.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "get_desktop_state",
+        "description": "Return active window and summary of open desktop windows.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "uia_snapshot",
+        "description": "Capture interactive UI Automation controls in the active window.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"max_elements": {"type": "INTEGER", "description": "Max controls (1-60)"}},
+        },
+    },
+    {
+        "name": "uia_invoke",
+        "description": "Invoke a validated UI Automation element returned by uia_snapshot.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+            },
+            "required": ["handle", "target_id"],
+        },
+    },
+    {
+        "name": "capture_screen",
+        "description": "Capture a screenshot of the primary display to disk.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "click",
+        "description": "Click a named UI control (`label`) or screen coordinates (`x`,`y`).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "label": {"type": "STRING"},
+                "x": {"type": "INTEGER"},
+                "y": {"type": "INTEGER"},
+            },
+        },
+    },
+    {
+        "name": "type_text",
+        "description": "Type text into the currently focused control.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"text": {"type": "STRING"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "press_keys",
+        "description": "Press a keyboard chord such as ctrl+s, alt+tab, enter.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"keys": {"type": "STRING"}},
+            "required": ["keys"],
+        },
+    },
+    {
+        "name": "scroll",
+        "description": "Scroll up, down, left, or right.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING"},
+                "amount": {"type": "INTEGER"},
+            },
+        },
+    },
+    {
+        "name": "open_application",
+        "description": "Launch a desktop application (e.g. notepad, calculator, chrome, settings).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"app": {"type": "STRING"}},
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "switch_application",
+        "description": "Switch focus to an open window matching title.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING"}},
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "close_application",
+        "description": "Request closing a window matching title (requires user confirmation).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING"}},
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "open_url",
+        "description": "Open an http or https URL in the default browser.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"url": {"type": "STRING"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "get_weather",
+        "description": "Fetch live weather via Open-Meteo (day_offset: 0=today, 1=tomorrow).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "location": {"type": "STRING"},
+                "day_offset": {"type": "INTEGER"},
+            },
+            "required": ["location"],
+        },
+    },
+    {
+        "name": "search_web",
+        "description": "Search free DuckDuckGo Instant Answer + Wikipedia snippets.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fetch_page",
+        "description": "Fetch readable text from a public http/https webpage.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"url": {"type": "STRING"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "get_current_time",
+        "description": "Return the current local date and time.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "list_directory",
+        "description": "List entries in a user directory (e.g. Downloads, Documents).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "search_files",
+        "description": "Search filenames inside a user folder.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "path": {"type": "STRING"},
+                "query": {"type": "STRING"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read a safe text file preview (blocks credentials and .env).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "browser_status",
+        "description": "Check if a browser exposes CDP remote debugging on port 9222.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_navigate",
+        "description": "Navigate the CDP-connected browser tab to an http/https URL.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"url": {"type": "STRING"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "browser_inspect",
+        "description": "Inspect URL, title, text preview, and interactive DOM elements.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_click",
+        "description": "Click an element by CSS selector or visible text via CDP.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "text": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "browser_fill",
+        "description": "Fill an input field via CDP and verify the resulting value.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "value": {"type": "STRING"},
+            },
+            "required": ["selector", "value"],
+        },
+    },
+]
+
+_SECRET_PATTERNS = [
+    re.compile(r"AIza[0-9A-Za-z_\-]{12,}"),
+    re.compile(r"key=[^&\s\"']+"),
+]
+
+
+def redact(text: str) -> str:
+    out = str(text)
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+_stdout_lock = threading.Lock()
+
+
+def emit(payload: dict) -> None:
+    line = json.dumps(payload, ensure_ascii=False)
+    with _stdout_lock:
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
+def log_err(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[gemini_live] {redact(msg)}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _dpapi_unprotect(value: str) -> str:
+    if not value or not value.startswith("dpapi:"):
+        return value
+    raw = base64.b64decode(value[6:])
+    in_buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), in_buf)
+    out_blob = _DATA_BLOB()
+    ok = ctypes.windll.crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+    )
+    if not ok:
+        raise RuntimeError("Windows DPAPI decryption failed for stored Gemini key.")
+    try:
+        data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return data.decode("utf-8")
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+
+def load_gemini_api_key() -> tuple[str, str]:
+    """Returns (api_key, source_label). Never logs or returns key in error messages."""
+    for env_name in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, f"env:{env_name}"
+    local = os.environ.get("LOCALAPPDATA", "")
+    settings_path = os.path.join(local, "SkyDesk", "settings.json")
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            raw = (cfg.get("gemini_api_key") or "").strip()
+            if not raw and cfg.get("ai_provider") == "gemini":
+                raw = (cfg.get("ai_api_key") or "").strip()
+            if raw:
+                return _dpapi_unprotect(raw).strip(), "dpapi:settings.json"
+        except Exception as exc:
+            log_err(f"Could not read Gemini key from settings.json: {exc}")
+    return "", "none"
+
+
+def classify_ws_error(msg: str) -> str:
+    low = msg.lower()
+    if any(k in low for k in ("429", "quota", "resource_exhausted", "rate limit", "billing", "exceeded")):
+        return "quota"
+    if any(k in low for k in ("401", "403", "api_key_invalid", "permission_denied", "unauthenticated", "invalid key")):
+        return "auth"
+    return "transient"
+
+
+def build_setup_payload(resume_handle: str | None = None) -> dict:
+    setup: dict = {
+        "model": PINNED_MODEL,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+        },
+        "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "sessionResumption": {"handle": resume_handle} if resume_handle else {},
+        "tools": [{"functionDeclarations": SKYDESK_TOOL_DECLARATIONS}],
+    }
+    return {"setup": setup}
+
+
+class AudioPlayer:
+    """Thread-safe 24 kHz mono int16 PCM output ring buffer with instant interrupt clear."""
+
+    def __init__(self, sample_rate: int = OUTPUT_SAMPLE_RATE) -> None:
+        self.sample_rate = sample_rate
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._stream = None
+        self.active = False
+
+    def start(self) -> None:
+        import numpy as np
+        import sounddevice as sd
+
+        def callback(outdata, frames, _time_info, _status):
+            need = frames * 2  # int16 mono
+            with self._lock:
+                avail = len(self._buf)
+                take = min(need, avail)
+                if take:
+                    chunk = bytes(self._buf[:take])
+                    del self._buf[:take]
+                else:
+                    chunk = b""
+                self.active = len(self._buf) > 0
+            if take < need:
+                chunk += b"\x00" * (need - take)
+            outdata[:] = np.frombuffer(chunk, dtype=np.int16).reshape(frames, 1)
+
+        self._stream = sd.OutputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="int16",
+            blocksize=1200,
+            callback=callback,
+        )
+        self._stream.start()
+
+    def push(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        with self._lock:
+            self._buf.extend(pcm_bytes)
+            self.active = True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buf.clear()
+            self.active = False
+
+    def close(self) -> None:
+        self.clear()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+
+class GeminiLiveWorker:
+    def __init__(self, max_session_minutes: int = DEFAULT_MAX_SESSION_MINUTES, mic_device: int | None = None, no_audio: bool = False) -> None:
+        self.max_session_secs = max(60, min(int(max_session_minutes), 60) * 60)
+        self.mic_device = mic_device
+        self.no_audio = no_audio
+        self.muted = False
+        self.state = "idle"
+        self.resume_handle: str | None = None
+        self.session_started_at: float | None = None
+        self.warned_limit = False
+        self.ws = None
+        self.stop_event = asyncio.Event()
+        self.quit_requested = False
+        self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        self.player = AudioPlayer()
+        self._mic_stream = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._session_task: asyncio.Task | None = None
+
+    def set_state(self, state: str, detail: str = "") -> None:
+        self.state = state
+        emit({"event": "state", "state": state, "detail": redact(detail)})
+
+    def _start_mic(self) -> None:
+        if self.no_audio:
+            return
+        import sounddevice as sd
+
+        loop = self._loop
+
+        def callback(indata, _frames, _time_info, status):
+            if status:
+                log_err(f"mic status: {status}")
+            if self.muted or loop is None:
+                return
+            raw = bytes(indata)
+
+            def _put():
+                try:
+                    self.audio_in_queue.put_nowait(raw)
+                except asyncio.QueueFull:
+                    try:
+                        self.audio_in_queue.get_nowait()
+                    except Exception:
+                        pass
+                    try:
+                        self.audio_in_queue.put_nowait(raw)
+                    except Exception:
+                        pass
+
+            loop.call_soon_threadsafe(_put)
+
+        self._mic_stream = sd.RawInputStream(
+            samplerate=INPUT_SAMPLE_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=CHUNK_FRAMES,
+            device=self.mic_device,
+            callback=callback,
+        )
+        self._mic_stream.start()
+
+    def _stop_mic(self) -> None:
+        if self._mic_stream is not None:
+            try:
+                self._mic_stream.stop()
+                self._mic_stream.close()
+            except Exception:
+                pass
+            self._mic_stream = None
+
+    def _start_audio_io(self) -> None:
+        if self.no_audio:
+            return
+        try:
+            self.player.start()
+        except Exception as exc:
+            raise RuntimeError(f"Audio output device failed: {exc}") from exc
+        try:
+            self._start_mic()
+        except Exception as exc:
+            self.player.close()
+            raise RuntimeError(f"Microphone device failed: {exc}") from exc
+
+    def _stop_audio_io(self) -> None:
+        self._stop_mic()
+        self.player.close()
+
+    async def send_tool_response(self, call_id: str, name: str, result: dict) -> None:
+        if self.ws is None:
+            emit({"event": "error", "detail": f"Cannot return tool_result for {name}: WebSocket not connected."})
+            return
+        msg = {
+            "toolResponse": {
+                "functionResponses": [
+                    {
+                        "id": call_id,
+                        "name": name,
+                        "response": {"output": result},
+                    }
+                ]
+            }
+        }
+        await self.ws.send(json.dumps(msg))
+
+    async def send_text(self, text: str) -> None:
+        if self.ws is None:
+            raise RuntimeError("Not connected to Gemini Live.")
+        msg = {
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": text}]}],
+                "turnComplete": True,
+            }
+        }
+        await self.ws.send(json.dumps(msg))
+
+    def interrupt(self) -> None:
+        self.player.clear()
+        emit({"event": "interrupted"})
+        if self.state == "speaking":
+            self.set_state("listening", "Interrupted")
+
+    async def run_session(self) -> None:
+        import websockets
+
+        api_key, key_source = load_gemini_api_key()
+        if not api_key:
+            self.set_state("error", "No Gemini API key found.")
+            emit({
+                "event": "auth_error",
+                "detail": "Set GOOGLE_API_KEY/GEMINI_API_KEY or save your free Google AI Studio key in Settings.",
+            })
+            return
+
+        log_err(f"starting session model={PINNED_MODEL} key_source={key_source} max_secs={self.max_session_secs}")
+        self.stop_event.clear()
+        self.session_started_at = time.monotonic()
+        self.warned_limit = False
+
+        try:
+            self._start_audio_io()
+        except Exception as exc:
+            self.set_state("error", str(exc))
+            emit({"event": "error", "detail": str(exc)})
+            return
+
+        url = f"{WS_ENDPOINT}?key={api_key}"
+        attempts = 0
+        try:
+            while not self.stop_event.is_set() and not self.quit_requested:
+                elapsed = time.monotonic() - (self.session_started_at or time.monotonic())
+                if elapsed >= self.max_session_secs:
+                    emit({"event": "session_limit_reached", "elapsed_secs": int(elapsed)})
+                    self.set_state("stopped", "Reached max session duration.")
+                    break
+
+                self.set_state("connecting" if attempts == 0 else "reconnecting", f"model={PINNED_MODEL}")
+                try:
+                    async with websockets.connect(url, open_timeout=10, close_timeout=2, max_size=8 * 1024 * 1024) as ws:
+                        self.ws = ws
+                        await ws.send(json.dumps(build_setup_payload(self.resume_handle)))
+                        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+                        if "setupComplete" not in first:
+                            err_txt = redact(json.dumps(first)[:300])
+                            kind = classify_ws_error(err_txt)
+                            if kind == "quota":
+                                emit({"event": "quota_exhausted", "detail": err_txt})
+                                self.set_state("stopped", "Free-tier quota exhausted.")
+                                return
+                            if kind == "auth":
+                                emit({"event": "auth_error", "detail": err_txt})
+                                self.set_state("error", err_txt)
+                                return
+                            raise RuntimeError(f"Unexpected setup response: {err_txt}")
+
+                        attempts = 0
+                        self.set_state("listening", "Gemini Live ready (free-tier key)")
+                        await self._pump_loops(ws)
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    err_txt = redact(str(exc))
+                    kind = classify_ws_error(err_txt)
+                    log_err(f"ws error ({kind}): {err_txt}")
+                    if kind == "quota":
+                        emit({"event": "quota_exhausted", "detail": err_txt})
+                        self.set_state("stopped", "Free-tier quota exhausted; stopping gracefully.")
+                        return
+                    if kind == "auth":
+                        emit({"event": "auth_error", "detail": err_txt})
+                        self.set_state("error", err_txt)
+                        return
+                    attempts += 1
+                    if attempts > MAX_RECONNECT_ATTEMPTS or self.stop_event.is_set() or self.quit_requested:
+                        emit({"event": "error", "detail": f"Disconnected after {attempts} attempt(s): {err_txt}"})
+                        self.set_state("error", err_txt)
+                        return
+                    backoff = min(2 ** (attempts - 1), 8)
+                    emit({"event": "error", "detail": f"Transient drop ({err_txt}); reconnecting in {backoff}s…"})
+                    await asyncio.sleep(backoff)
+                finally:
+                    self.ws = None
+        finally:
+            self._stop_audio_io()
+            if self.state not in ("error", "stopped"):
+                self.set_state("stopped", "Session ended")
+
+    async def _pump_loops(self, ws) -> None:
+        async def send_audio():
+            while not self.stop_event.is_set():
+                try:
+                    chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    continue
+                if self.muted:
+                    continue
+                msg = {
+                    "realtimeInput": {
+                        "mediaChunks": [
+                            {
+                                "mimeType": f"audio/pcm;rate={INPUT_SAMPLE_RATE}",
+                                "data": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        ]
+                    }
+                }
+                await ws.send(json.dumps(msg))
+
+        async def recv_server():
+            async for raw in ws:
+                if self.stop_event.is_set():
+                    break
+                msg = json.loads(raw)
+
+                if "goAway" in msg:
+                    log_err("server sent goAway; will reconnect with resumption handle")
+                    break
+
+                if "sessionResumptionUpdate" in msg:
+                    upd = msg["sessionResumptionUpdate"]
+                    if upd.get("resumable") and upd.get("newHandle"):
+                        self.resume_handle = upd["newHandle"]
+                        emit({"event": "resumption_updated", "resumable": True})
+
+                if "toolCall" in msg:
+                    for fc in msg["toolCall"].get("functionCalls", []):
+                        emit({
+                            "event": "tool_call",
+                            "call_id": fc.get("id", ""),
+                            "name": fc.get("name", ""),
+                            "args": fc.get("args", {}),
+                        })
+
+                if "serverContent" in msg:
+                    sc = msg["serverContent"]
+                    if sc.get("interrupted"):
+                        self.interrupt()
+                    if "inputTranscription" in sc:
+                        t = (sc["inputTranscription"].get("text") or "").strip()
+                        if t:
+                            emit({"event": "input_transcript", "text": t})
+                    if "outputTranscription" in sc:
+                        t = (sc["outputTranscription"].get("text") or "").strip()
+                        if t:
+                            emit({"event": "output_transcript", "text": t})
+                    if "modelTurn" in sc:
+                        for part in sc["modelTurn"].get("parts", []):
+                            inline = part.get("inlineData") or {}
+                            mime = (inline.get("mimeType") or "").lower()
+                            data_b64 = inline.get("data")
+                            if data_b64 and "audio/pcm" in mime:
+                                self.player.push(base64.b64decode(data_b64))
+                                if self.state != "speaking":
+                                    self.set_state("speaking", "Gemini Live speaking")
+                            elif "text" in part and part["text"]:
+                                emit({"event": "output_transcript", "text": part["text"]})
+                    if sc.get("turnComplete"):
+                        emit({"event": "turn_complete"})
+                        if not self.player.active and self.state == "speaking":
+                            self.set_state("listening", "Ready")
+
+                if "usageMetadata" in msg:
+                    um = msg["usageMetadata"]
+                    emit({
+                        "event": "usage",
+                        "total_tokens": um.get("totalTokenCount", 0),
+                    })
+
+        async def watchdog():
+            while not self.stop_event.is_set():
+                await asyncio.sleep(1.0)
+                elapsed = time.monotonic() - (self.session_started_at or time.monotonic())
+                rem = self.max_session_secs - elapsed
+                if rem <= 300 and not self.warned_limit and rem > 0:
+                    self.warned_limit = True
+                    emit({"event": "session_warning", "remaining_secs": int(rem)})
+                if rem <= 0:
+                    emit({"event": "session_limit_reached", "elapsed_secs": int(elapsed)})
+                    self.stop_event.set()
+                    await ws.close()
+                    return
+
+        tasks = [
+            asyncio.create_task(send_audio()),
+            asyncio.create_task(recv_server()),
+            asyncio.create_task(watchdog()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        for d in done:
+            exc = d.exception()
+            if exc is not None:
+                raise exc
+
+    async def handle_command(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        req_id = None
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                emit({"event": "ack", "ok": False, "error": "Request must be a JSON object."})
+                return
+            req_id = req.get("id")
+            cmd = (req.get("cmd") or "").strip().lower()
+
+            if cmd == "ping":
+                emit({"event": "ack", "id": req_id, "ok": True, "model": PINNED_MODEL, "state": self.state})
+            elif cmd == "status":
+                _, src = load_gemini_api_key()
+                emit({
+                    "event": "ack",
+                    "id": req_id,
+                    "ok": True,
+                    "model": PINNED_MODEL,
+                    "state": self.state,
+                    "muted": self.muted,
+                    "key_source": src,
+                    "has_resumption_handle": bool(self.resume_handle),
+                    "max_session_secs": self.max_session_secs,
+                })
+            elif cmd == "connect":
+                if "max_session_minutes" in req:
+                    mins = max(1, min(int(req["max_session_minutes"]), 60))
+                    self.max_session_secs = mins * 60
+                if self._session_task is None or self._session_task.done():
+                    self._session_task = asyncio.create_task(self.run_session())
+                    emit({"event": "ack", "id": req_id, "ok": True, "started": True})
+                else:
+                    emit({"event": "ack", "id": req_id, "ok": True, "started": False, "note": "already connected"})
+            elif cmd == "disconnect":
+                self.stop_event.set()
+                if self.ws is not None:
+                    await self.ws.close()
+                emit({"event": "ack", "id": req_id, "ok": True})
+            elif cmd == "set_muted":
+                self.muted = bool(req.get("muted", False))
+                emit({"event": "ack", "id": req_id, "ok": True, "muted": self.muted})
+            elif cmd == "interrupt":
+                self.interrupt()
+                emit({"event": "ack", "id": req_id, "ok": True})
+            elif cmd == "send_text":
+                await self.send_text(str(req.get("text", "")))
+                emit({"event": "ack", "id": req_id, "ok": True})
+            elif cmd == "tool_result":
+                await self.send_tool_response(
+                    str(req.get("call_id", "")),
+                    str(req.get("name", "")),
+                    req.get("result") if isinstance(req.get("result"), dict) else {"output": str(req.get("result", ""))},
+                )
+                emit({"event": "ack", "id": req_id, "ok": True})
+            elif cmd == "quit":
+                self.quit_requested = True
+                self.stop_event.set()
+                if self.ws is not None:
+                    await self.ws.close()
+                emit({"event": "ack", "id": req_id, "ok": True, "bye": True})
+            else:
+                emit({"event": "ack", "id": req_id, "ok": False, "error": f"Unknown command: {cmd}"})
+        except json.JSONDecodeError as exc:
+            emit({"event": "ack", "id": req_id, "ok": False, "error": f"Malformed JSON: {exc}"})
+        except Exception as exc:
+            emit({"event": "ack", "id": req_id, "ok": False, "error": redact(str(exc))})
+
+    async def serve(self, auto_connect: bool = False) -> None:
+        self._loop = asyncio.get_running_loop()
+        emit({
+            "event": "ready",
+            "model": PINNED_MODEL,
+            "audio_in_hz": INPUT_SAMPLE_RATE,
+            "audio_out_hz": OUTPUT_SAMPLE_RATE,
+            "max_session_secs": self.max_session_secs,
+        })
+        if auto_connect:
+            self._session_task = asyncio.create_task(self.run_session())
+
+        cmd_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        def stdin_reader():
+            for line in sys.stdin:
+                self._loop.call_soon_threadsafe(cmd_queue.put_nowait, line)
+            self._loop.call_soon_threadsafe(cmd_queue.put_nowait, None)
+
+        threading.Thread(target=stdin_reader, daemon=True).start()
+
+        while not self.quit_requested:
+            item = await cmd_queue.get()
+            if item is None:
+                self.quit_requested = True
+                self.stop_event.set()
+                break
+            await self.handle_command(item)
+
+        if self._session_task is not None and not self._session_task.done():
+            self.stop_event.set()
+            try:
+                await asyncio.wait_for(self._session_task, timeout=2.0)
+            except Exception:
+                self._session_task.cancel()
+        self._stop_audio_io()
+        log_err("exiting cleanly")
+
+
+def main() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+        sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
+    except Exception:
+        pass
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--auto-connect", action="store_true")
+    parser.add_argument("--no-audio", action="store_true", help="Disable mic/speaker streams for headless tests")
+    parser.add_argument("--device", type=int, default=None, help="Microphone input device index")
+    parser.add_argument("--max-session-minutes", type=int, default=DEFAULT_MAX_SESSION_MINUTES)
+    args = parser.parse_args()
+
+    worker = GeminiLiveWorker(
+        max_session_minutes=args.max_session_minutes,
+        mic_device=args.device,
+        no_audio=args.no_audio,
+    )
+    asyncio.run(worker.serve(auto_connect=args.auto_connect))
+
+
+if __name__ == "__main__":
+    main()

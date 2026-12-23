@@ -47,8 +47,10 @@ pub struct AppSettings {
     pub virtual_cursor: bool,
     /// Pause/yield automatically when you physically move your mouse or type.
     pub human_yield: bool,
-    /// Speech-to-text engine: "parakeet" (NVIDIA Parakeet TDT 0.6B INT8 local CPU) | "sapi" (Windows Speech).
+    /// Speech engine: "parakeet" (local CPU, default) | "sapi" (Windows Speech) | "gemini_live" (free-tier real-time audio).
     pub voice_engine: String,
+    /// Maximum Gemini Live session duration in minutes (1..=60).
+    pub gemini_live_max_minutes: u32,
     /// Optional microphone device index (None = system default).
     pub mic_device: Option<i32>,
     /// Offline local TTS enabled (Piper TTS).
@@ -91,6 +93,7 @@ impl Default for AppSettings {
             virtual_cursor: true,
             human_yield: true,
             voice_engine: "parakeet".to_string(),
+            gemini_live_max_minutes: 60,
             mic_device: None,
             tts_enabled: false,
             confirm_risky_actions: true,
