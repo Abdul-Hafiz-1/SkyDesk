@@ -32,6 +32,9 @@ pub struct ToolResult {
     /// Honest indicator: `false` for Tier 1/2 semantic calls, `true` only when physical mouse moves.
     #[serde(default)]
     pub moved_physical_cursor: bool,
+    /// Observation ID associated with this action's state check (0 if none).
+    #[serde(default)]
+    pub observation_id: u64,
     pub output: String,
     #[serde(default)]
     pub items: Vec<String>,
@@ -77,8 +80,9 @@ Input (full virtual-desktop coordinates, multi-monitor & DPI safe):
 
 Applications:
 - open_application {"app": "chrome"} -> launches & verifies window appeared
+- open_folder {"path": "Downloads"} -> opens directory directly in File Explorer & verifies window appeared (prefer this over double-clicking folders!)
 - switch_application {"title": "chrome"} -> focuses matching window
-- close_application {"title": "notepad"} -> sends WM_CLOSE & verifies closed
+- close_application {"title": "notepad"} -> sends ordinary WM_CLOSE (safe; app handles unsaved prompts) & verifies closed
 - open_url {"url": "https://..."}
 - tile_windows {"app": "chrome", "count": 4}
 
@@ -111,7 +115,15 @@ When done (or answering directly):
 
 pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
     match call.name.as_str() {
-        "close_application" => PermissionLevel::ConfirmRequired,
+        // Ordinary WM_CLOSE lets the target app prompt for unsaved work; only force-kill or
+        // destructive actions require approval!
+        "close_application" => {
+            if call.arguments.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
+                PermissionLevel::ConfirmRequired
+            } else {
+                PermissionLevel::LowRisk
+            }
+        }
         "browser_click" => {
             let txt = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let sel = call.arguments.get("selector").and_then(|v| v.as_str()).unwrap_or("");
@@ -171,18 +183,41 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
 
 fn resolve_point(args: &Value, nx_key: &str, ny_key: &str, x_key: &str, y_key: &str) -> Result<(i32, i32), String> {
     if let (Some(nx), Some(ny)) = (args.get(nx_key).and_then(|v| v.as_f64()), args.get(ny_key).and_then(|v| v.as_f64())) {
-        let monitors = crate::screen_perception::list_monitors();
-        let mon = monitors
-            .iter()
-            .find(|m| m.primary)
-            .or_else(|| monitors.first())
+        let mon = crate::screen_perception::active_monitor()
             .ok_or_else(|| "No monitor available for coordinate conversion.".to_string())?;
-        return crate::screen_perception::frame_norm_to_desktop(nx, ny, mon);
+        return crate::screen_perception::frame_norm_to_desktop(nx, ny, &mon);
     }
     if let (Some(x), Some(y)) = (args.get(x_key).and_then(|v| v.as_i64()), args.get(y_key).and_then(|v| v.as_i64())) {
         return Ok((x as i32, y as i32));
     }
     Err(format!("Provide `{nx_key}`,`{ny_key}` (0..1000 normalized) or `{x_key}`,`{y_key}` (pixels)."))
+}
+
+/// Returns true for mutating desktop tools that require a fresh post-action screenshot + UIA observation.
+pub fn needs_post_action_observation(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+            | "press_keys"
+            | "open_application"
+            | "open_folder"
+            | "switch_application"
+            | "close_application"
+            | "uia_invoke"
+            | "uia_set_value"
+            | "uia_toggle"
+            | "uia_select"
+            | "browser_navigate"
+            | "browser_click"
+            | "browser_fill_form"
+    )
 }
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
@@ -209,6 +244,7 @@ pub fn execute_tool(
         verified: false,
         tier: tier.as_str().to_string(),
         moved_physical_cursor: false,
+        observation_id: crate::screen_perception::last_observation_id(),
         output: security::redact_secrets(&msg),
         items: vec![],
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -413,23 +449,43 @@ pub fn execute_tool(
             let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if txt.is_empty() {
                 Err("type_text requires non-empty `text`.".to_string())
-            } else if win::is_sensitive_title(&win::foreground_window_title()) && !allow_risky {
-                Err("AWAITING_CONFIRMATION: Refused blind typing inside a sensitive/password/sign-in window.".to_string())
+            } else if win::is_password_manager_title(&win::foreground_window_title()) && !allow_risky {
+                Err("AWAITING_CONFIRMATION: Refused blind typing inside a dedicated password manager or OS credential prompt.".to_string())
             } else {
                 check_cancelled(cancel)?;
-                win::type_text_cancellable(txt, cancel).map(|_| {
-                    let probe = crate::uia_worker::read_focused_value();
-                    if let Some(val) = probe {
-                        let matched = val.contains(txt);
-                        if matched {
-                            (format!("Typed {} character(s) (verified via UIA).", txt.chars().count()), true, vec![])
-                        } else {
-                            (format!("Typed {} character(s) (UIA value did not confirm match).", txt.chars().count()), false, vec![])
-                        }
-                    } else {
-                        (format!("Typed {} character(s) (attempted; focused control value not readable for verification).", txt.chars().count()), false, vec![])
+                // 1. Browser DOM fill when selector is supplied.
+                if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    let v = crate::browser::fill(sel, txt)?;
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if ok {
+                        return Ok((format!("Filled `{sel}` via browser DOM ({} chars).", txt.chars().count()), ver, vec![]));
                     }
-                })
+                }
+                // 2. Reliable clipboard paste (preserves prior clipboard) -> 3. Unicode SendInput fallback.
+                let method = win::type_text_clipboard_or_unicode(txt, cancel)?;
+                let probe = crate::uia_worker::read_focused_value();
+                if let Some(val) = probe {
+                    let matched = val.contains(txt);
+                    Ok((
+                        format!(
+                            "Typed {} char(s) via {method} ({}).",
+                            txt.chars().count(),
+                            if matched { "verified via UIA readback" } else { "UIA value did not confirm match" }
+                        ),
+                        matched,
+                        vec![],
+                    ))
+                } else {
+                    Ok((
+                        format!(
+                            "Typed {} char(s) via {method} (attempted; focused control value not readable for verification).",
+                            txt.chars().count()
+                        ),
+                        false,
+                        vec![],
+                    ))
+                }
             }
         }
         "press_key" => {
@@ -452,15 +508,74 @@ pub fn execute_tool(
         }
         "scroll" => {
             let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(4).clamp(1, 30) as i32;
+            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(5).clamp(1, 30) as i32;
             let (dy, dx) = match dir {
                 "up" => (amt, 0),
                 "left" => (0, -amt),
                 "right" => (0, amt),
                 _ => (-amt, 0),
             };
+            let target = if args.get("norm_x").is_some() || args.get("x").is_some() {
+                Some(resolve_point(args, "norm_x", "norm_y", "x", "y")?)
+            } else if let Some(lbl) = args.get("label").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                win::find_control_by_name(lbl).map(|(x, y, _)| (x, y))
+            } else {
+                None
+            };
             check_cancelled(cancel)?;
-            win::scroll(dy, dx).map(|m| (m, true, vec![]))
+            let before = crate::screen_perception::capture_active_thumbnail();
+            let msg = win::scroll_targeted(dy, dx, target, true)?;
+            std::thread::sleep(Duration::from_millis(120));
+            let after = crate::screen_perception::capture_active_thumbnail();
+            let diff = match (before.as_ref(), after.as_ref()) {
+                (Some(b), Some(a)) => crate::screen_perception::thumbnail_diff(b, a),
+                _ => 0.0,
+            };
+            let verified = diff >= 1.2;
+            Ok((
+                if verified {
+                    format!("{msg} (verified: screen diff {diff:.1})")
+                } else {
+                    format!("{msg} (no visible screen change detected — diff {diff:.1}; target pane may not be focused or already at scroll edge)")
+                },
+                verified,
+                vec![],
+            ))
+        }
+        "open_folder" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if raw.is_empty() {
+                Err("open_folder requires non-empty `path`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                let resolved = match raw.to_lowercase().as_str() {
+                    "downloads" => std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")),
+                    "documents" => std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Documents")),
+                    "desktop" => std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")),
+                    "pictures" => std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Pictures")),
+                    _ => Some(std::path::PathBuf::from(raw)),
+                }
+                .ok_or_else(|| format!("Could not resolve folder path: {raw}"))?;
+                if !resolved.is_dir() {
+                    Err(format!("Folder does not exist: {}", resolved.display()))
+                } else {
+                    std::process::Command::new("explorer.exe")
+                        .arg(&resolved)
+                        .spawn()
+                        .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+                    let folder_name = resolved
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| raw.to_string());
+                    let appeared = win::wait_for_window(&folder_name, Duration::from_secs(3), cancel)
+                        || win::wait_for_window("File Explorer", Duration::from_secs(2), cancel);
+                    Ok((
+                        format!("Opened folder {} ({}).", resolved.display(), if appeared { "verified: Explorer window appeared" } else { "launch sent" }),
+                        appeared,
+                        vec![],
+                    ))
+                }
+            }
         }
         "open_application" => {
             let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -613,6 +728,7 @@ pub fn execute_tool(
             verified,
             tier: tier.as_str().to_string(),
             moved_physical_cursor: tier.moves_physical_cursor(),
+            observation_id: crate::screen_perception::last_observation_id(),
             output,
             items,
             elapsed_ms: start.elapsed().as_millis() as u64,
@@ -694,19 +810,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_tool_and_requires_confirmation_for_close() {
+    fn rejects_invalid_tool_and_requires_confirmation_for_force_close() {
         let cancel = AtomicBool::new(false);
         let bad = ToolCall { id: "1".into(), name: "rm_rf".into(), arguments: json!({}) };
         let res = execute_tool(&bad, "balanced", &cancel, false);
         assert!(!res.ok);
         assert!(!res.verified);
 
-        let risky = ToolCall {
+        // Ordinary WM_CLOSE is LowRisk (no nagging loop!); force=true requires confirmation.
+        let ordinary_close = ToolCall {
             id: "2".into(),
             name: "close_application".into(),
             arguments: json!({"title": "notepad"}),
         };
-        let res2 = execute_tool(&risky, "balanced", &cancel, false);
+        assert_eq!(permission_for_tool(&ordinary_close), PermissionLevel::LowRisk);
+
+        let force_close = ToolCall {
+            id: "3".into(),
+            name: "close_application".into(),
+            arguments: json!({"title": "notepad", "force": true}),
+        };
+        assert_eq!(permission_for_tool(&force_close), PermissionLevel::ConfirmRequired);
+        let res2 = execute_tool(&force_close, "balanced", &cancel, false);
         assert!(!res2.ok);
         assert!(res2.output.contains("AWAITING_CONFIRMATION"));
     }
@@ -718,5 +843,13 @@ mod tests {
         let res = execute_tool(&call, "balanced", &cancel, false);
         assert!(!res.ok);
         assert!(res.output.contains("Cancelled"));
+    }
+
+    #[test]
+    fn classifies_post_action_observation_needs() {
+        assert!(needs_post_action_observation("click"));
+        assert!(needs_post_action_observation("scroll"));
+        assert!(needs_post_action_observation("open_folder"));
+        assert!(!needs_post_action_observation("get_current_time"));
     }
 }

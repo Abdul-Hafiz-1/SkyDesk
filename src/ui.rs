@@ -131,6 +131,8 @@ pub struct SkyDeskApp {
     active_cancel: Option<Arc<AtomicBool>>,
     active_pause: Option<Arc<AtomicBool>>,
     task_ledger: agent::ledger::TaskLedger,
+    approvals: agent::approval::ApprovalQueue,
+    live_loop_guard: agent::ledger::LoopGuard,
     live_caption: Option<String>,
     live_caption_sender: String,
     subtitle_dark_theme: bool,
@@ -229,6 +231,8 @@ impl SkyDeskApp {
             active_cancel: None,
             active_pause: None,
             task_ledger: if is_shot { agent::ledger::TaskLedger::default() } else { agent::ledger::TaskLedger::load().unwrap_or_default() },
+            approvals: agent::approval::ApprovalQueue::default(),
+            live_loop_guard: agent::ledger::LoopGuard::default(),
             live_caption: None,
             live_caption_sender: "SkyDesk".to_string(),
             subtitle_dark_theme: true,
@@ -1308,6 +1312,37 @@ impl SkyDeskApp {
     // ------------------------------------------------------------------- rendering
 
     fn caption_banner(&mut self, ui: &mut Ui) {
+        // Real one-time Approve / Deny banner whenever a consequential action awaits user consent.
+        if let Some(pending) = self.approvals.active().cloned() {
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::hover());
+            let p = ui.painter().clone();
+            p.rect_filled(rect, 12.0, rgba(0xFF, 0xF7, 0xED, 248));
+            p.rect_stroke(rect, 12.0, Stroke::new(1.2_f32, rgba(0xD9, 0x77, 0x06, 160)), StrokeKind::Inside);
+            let title = format!("APPROVAL NEEDED ({}) · {}s left", pending.id, pending.remaining_secs());
+            p.text(rect.left_top() + Vec2::new(12.0, 6.0), Align2::LEFT_TOP, title, font_semibold(9.5), WARN_AMBER);
+            let desc = truncate_to_width(&p, &format!("{} — {}", pending.call.name, pending.reason), font_prop(11.0), rect.width() - 165.0);
+            p.text(rect.left_top() + Vec2::new(12.0, 22.0), Align2::LEFT_TOP, desc, font_prop(11.0), TEXT);
+
+            let btn_rect = Rect::from_min_size(Pos2::new(rect.right() - 148.0, rect.center().y - 12.0), Vec2::new(70.0, 24.0));
+            let deny_rect = Rect::from_min_size(Pos2::new(rect.right() - 72.0, rect.center().y - 12.0), Vec2::new(60.0, 24.0));
+            let approve_resp = ui.interact(btn_rect, Id::new("approve_pending_btn"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let deny_resp = ui.interact(deny_rect, Id::new("deny_pending_btn"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            p.rect_filled(btn_rect, 8.0, if approve_resp.hovered() { ACCENT_HOVER } else { ACCENT });
+            p.text(btn_rect.center(), Align2::CENTER_CENTER, "Approve", font_semibold(11.0), ACTION_TEXT);
+            p.rect_filled(deny_rect, 8.0, if deny_resp.hovered() { ink_a(32) } else { ink_a(18) });
+            p.text(deny_rect.center(), Align2::CENTER_CENTER, "Deny", font_prop(11.0), TEXT);
+            if approve_resp.clicked() {
+                if let Some(consumed) = self.approvals.consume_approve(&pending.id) {
+                    self.execute_approved_call(ui.ctx(), consumed);
+                }
+            }
+            if deny_resp.clicked() {
+                let _ = self.approvals.deny(&pending.id);
+                self.set_activity(ActivityKind::Info, format!("Denied action {} ({}).", pending.id, pending.call.name));
+            }
+            ui.add_space(4.0);
+        }
         let Some(text) = self.live_caption.clone() else {
             return;
         };
@@ -2382,8 +2417,8 @@ impl SkyDeskApp {
                     switch_row(
                         ui,
                         "set_screen_share",
-                        "Live screen awareness (Gemini Live)",
-                        "Sends resized 768px JPEG frames only when screen changes and window is non-sensitive.",
+                        "Live screen awareness (event-driven)",
+                        "0 frames when idle; instant 768px JPEG on voice command, window switch, and right after each desktop action.",
                         &mut s.screen_share_enabled,
                     );
                     if s.screen_share_enabled {
@@ -2789,6 +2824,39 @@ impl SkyDeskApp {
         }
     }
 
+    fn execute_approved_call(&mut self, ctx: &Context, approved: agent::approval::PendingApproval) {
+        let call = approved.call;
+        let call_id = call.id.clone();
+        let name = call.name.clone();
+        let cursor_speed = self.settings.cursor_speed.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tx = self.live_tool_tx.clone();
+        let ctx2 = ctx.clone();
+        let is_live = approved.source == "live";
+        diagnostics::record(0, "approval_granted", true, format!("id={} tool={}", approved.id, name));
+        self.set_activity(ActivityKind::Info, format!("Approved {} — executing {}…", approved.id, name));
+        thread::spawn(move || {
+            let res = agent::tools::execute_tool(&call, &cursor_speed, &cancel, true);
+            diagnostics::record(0, "approved_result", res.ok, format!("{} ok={} ver={}", res.name, res.ok, res.verified));
+            if is_live {
+                let payload = serde_json::json!({
+                    "action_id": res.call_id,
+                    "ok": res.ok,
+                    "verified": res.verified,
+                    "tier": res.tier,
+                    "moved_physical_cursor": res.moved_physical_cursor,
+                    "observation_id": res.observation_id,
+                    "output": res.output,
+                });
+                let _ = tx.send((call_id, name, payload));
+            }
+            ctx2.request_repaint();
+        });
+        if self.settings.screen_share_enabled {
+            self.screen_sched.request_capture_in(self.screen_sched.settle_ms);
+        }
+    }
+
     fn poll_live(&mut self, ctx: &Context) {
         // Send completed async Rust tool results back to Gemini Live.
         while let Ok((call_id, name, result)) = self.live_tool_rx.try_recv() {
@@ -2849,6 +2917,24 @@ impl SkyDeskApp {
                     self.live_caption_sender = "You (Live)".to_string();
                     self.conversations.record_user(&text, None);
                     self.conversations.save();
+
+                    // Spoken approval ONLY when a real unexpired pending action exists.
+                    if let Some(pending) = self.approvals.active().cloned() {
+                        if agent::approval::is_explicit_approval(&text) {
+                            if let Some(consumed) = self.approvals.consume_approve(&pending.id) {
+                                self.execute_approved_call(ctx, consumed);
+                                continue;
+                            }
+                        } else if agent::approval::is_explicit_denial(&text) {
+                            let _ = self.approvals.deny(&pending.id);
+                            self.set_activity(ActivityKind::Info, format!("Denied action {}.", pending.id));
+                            continue;
+                        }
+                    }
+                    // Event-driven perception: capture 1 fresh screen frame immediately on new spoken instruction!
+                    if self.settings.screen_share_enabled && !self.settings.local_only_mode {
+                        self.screen_sched.request_capture_in(0);
+                    }
                 }
                 LiveEvent::OutputTranscript(text) => {
                     self.live_caption = Some(text.clone());
@@ -2862,27 +2948,138 @@ impl SkyDeskApp {
                 }
                 LiveEvent::ToolCall { call_id, name, args } => {
                     diagnostics::record(0, "live_tool_call", true, format!("{name} id={call_id}"));
+
+                    // Route `plan_task` & `update_step` through the SAME persistent TaskLedger as typed commands!
+                    if name == "plan_task" {
+                        let parsed_steps: Vec<(String, String, bool)> = args
+                            .get("steps")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let d = item.get("description").and_then(|x| x.as_str())?;
+                                        let p = item.get("expected").and_then(|x| x.as_str()).unwrap_or("verified");
+                                        let risky = item.get("risky").and_then(|x| x.as_bool()).unwrap_or(false);
+                                        Some((d.to_string(), p.to_string(), risky))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let count = parsed_steps.len();
+                        self.task_ledger.replace_plan(parsed_steps);
+                        self.task_ledger.active_app = win::foreground_window_title();
+                        self.task_ledger.save();
+                        if let Some(live) = self.live.as_mut() {
+                            let _ = live.send_tool_result(&call_id, &name, serde_json::json!({"ok": true, "steps": count}));
+                        }
+                        continue;
+                    }
+                    if name == "update_step" {
+                        let sid = args.get("step_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let st = args.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        let obs = args.get("observation").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = args.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
+                        match st {
+                            "completed" => {
+                                self.task_ledger.record_step_outcome(sid, true, ver, obs, if ver { "verified" } else { "unverified" });
+                            }
+                            "blocked" => {
+                                self.task_ledger.mark_blocked(sid, obs);
+                            }
+                            "failed" => {
+                                self.task_ledger.record_step_outcome(sid, false, false, obs, "failed");
+                            }
+                            _ => {}
+                        }
+                        self.task_ledger.save();
+                        if let Some(live) = self.live.as_mut() {
+                            let _ = live.send_tool_result(
+                                &call_id,
+                                &name,
+                                serde_json::json!({"ok": true, "ledger": self.task_ledger.honest_summary()}),
+                            );
+                        }
+                        continue;
+                    }
+
                     let call = agent::tools::ToolCall {
                         id: call_id.clone(),
                         name: name.clone(),
-                        arguments: args,
+                        arguments: args.clone(),
                     };
+
+                    // LoopGuard + stale-observation check for Gemini Live (stops 3-4x folder re-clicks!).
+                    let sig = format!("{name}:{args}");
+                    let obs_id = screen_perception::last_observation_id();
+                    if self.live_loop_guard.should_block_with_obs(&sig, obs_id, 3) {
+                        let msg = format!(
+                            "Blocked repeated `{name}` on stale/unchanged observation (obs_id={obs_id}). Wait for fresh snapshot or use another tool (e.g. open_folder / UIA)."
+                        );
+                        diagnostics::record(0, "live_loop_guard", false, &msg);
+                        if let Some(live) = self.live.as_mut() {
+                            let _ = live.send_tool_result(
+                                &call_id,
+                                &name,
+                                serde_json::json!({"ok": false, "verified": false, "blocked_by": "loop_guard", "output": msg}),
+                            );
+                        }
+                        self.screen_sched.request_capture_in(0);
+                        continue;
+                    }
+
+                    // One-time Rust-enforced approval gate for consequential actions.
+                    if self.settings.confirm_risky_actions
+                        && agent::tools::permission_for_tool(&call) == PermissionLevel::ConfirmRequired
+                    {
+                        let reason = format!("Consequential action `{}` with {}", call.name, call.arguments);
+                        let pending = self.approvals.create(call.clone(), reason.clone(), "live");
+                        diagnostics::record(0, "approval_created", true, format!("id={} tool={}", pending.id, call.name));
+                        self.set_activity(ActivityKind::Warn, format!("Approve `{}`? Click Approve or say yes.", call.name));
+                        if let Some(live) = self.live.as_mut() {
+                            let _ = live.send_tool_result(
+                                &call_id,
+                                &name,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "verified": false,
+                                    "awaiting_approval": true,
+                                    "approval_id": pending.id,
+                                    "output": format!("AWAITING_CONFIRMATION ({}): ask user to click Approve or say yes.", pending.id),
+                                }),
+                            );
+                        }
+                        continue;
+                    }
+
                     let cursor_speed = self.settings.cursor_speed.clone();
                     let allow_risky = !self.settings.confirm_risky_actions;
                     let cancel = Arc::new(AtomicBool::new(false));
                     let tx = self.live_tool_tx.clone();
                     let ctx2 = ctx.clone();
+                    let needs_obs = agent::tools::needs_post_action_observation(&name);
+                    if needs_obs && self.settings.screen_share_enabled {
+                        // Queue an immediate post-action observation after UI settles!
+                        self.screen_sched.request_capture_in(self.screen_sched.settle_ms);
+                    }
+                    self.live_loop_guard.record_with_obs(sig, true, obs_id);
                     thread::spawn(move || {
                         let res = agent::tools::execute_tool(&call, &cursor_speed, &cancel, allow_risky);
                         diagnostics::record(
                             0,
                             "live_tool_result",
                             res.ok,
-                            format!("{} ok={} verified={} {}ms", res.name, res.ok, res.verified, res.elapsed_ms),
+                            format!(
+                                "{} tier={} moved_mouse={} ok={} verified={} obs={} {}ms",
+                                res.name, res.tier, res.moved_physical_cursor, res.ok, res.verified, res.observation_id, res.elapsed_ms
+                            ),
                         );
                         let payload = serde_json::json!({
+                            "action_id": res.call_id,
                             "ok": res.ok,
                             "verified": res.verified,
+                            "tier": res.tier,
+                            "moved_physical_cursor": res.moved_physical_cursor,
+                            "observation_id": res.observation_id,
                             "output": res.output,
                             "items": res.items,
                             "elapsed_ms": res.elapsed_ms,

@@ -233,6 +233,131 @@ mod imp {
         type_text_cancellable(text, &dummy)
     }
 
+    /// Reads CF_UNICODETEXT from the Windows clipboard without modifying it.
+    pub fn clipboard_get_text() -> Option<String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd: Hwnd) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(fmt: u32) -> *mut std::ffi::c_void;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalLock(h: *mut std::ffi::c_void) -> *mut u16;
+            fn GlobalUnlock(h: *mut std::ffi::c_void) -> i32;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let mut out = None;
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() {
+                let ptr = GlobalLock(h);
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 65_536 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    out = Some(String::from_utf16_lossy(slice));
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+            out
+        }
+    }
+
+    /// Sets CF_UNICODETEXT on the Windows clipboard.
+    pub fn clipboard_set_text(text: &str) -> bool {
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd: Hwnd) -> i32;
+            fn CloseClipboard() -> i32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(fmt: u32, h: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+            fn GlobalLock(h: *mut std::ffi::c_void) -> *mut u16;
+            fn GlobalUnlock(h: *mut std::ffi::c_void) -> i32;
+            fn GlobalFree(h: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = units.len() * 2;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if h.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                GlobalFree(h);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+            GlobalUnlock(h);
+            let res = SetClipboardData(CF_UNICODETEXT, h);
+            if res.is_null() {
+                GlobalFree(h);
+                CloseClipboard();
+                return false;
+            }
+            CloseClipboard();
+            true
+        }
+    }
+
+    /// Reliable clipboard paste (`Ctrl+V`) that preserves and restores the user's prior clipboard
+    /// text even if cancelled mid-operation. Returns `"clipboard_paste"` or falls back cleanly.
+    pub fn type_text_clipboard_or_unicode(
+        text: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<&'static str, String> {
+        if text.is_empty() {
+            return Err("Nothing to type.".to_string());
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+            return Err("Typing cancelled.".to_string());
+        }
+        let prior = clipboard_get_text();
+        if clipboard_set_text(text) {
+            thread::sleep(Duration::from_millis(35));
+            let res = if !cancel.load(std::sync::atomic::Ordering::Relaxed) && !crate::security::is_killed() {
+                crate::input_monitor::mark_self_input();
+                press_keys("ctrl+v")
+            } else {
+                Err("Typing cancelled.".to_string())
+            };
+            // Give the target app time to read CF_UNICODETEXT before restoring prior clipboard.
+            thread::sleep(Duration::from_millis(90));
+            if let Some(old) = prior {
+                let _ = clipboard_set_text(&old);
+            } else {
+                let _ = clipboard_set_text("");
+            }
+            if res.is_ok() {
+                return Ok("clipboard_paste");
+            }
+            if res.as_ref().is_err_and(|e| e.contains("cancelled")) {
+                return Err("Typing cancelled.".to_string());
+            }
+        }
+        type_text_cancellable(text, cancel)?;
+        Ok("unicode_sendinput")
+    }
+
     fn parse_key_token(raw: &str) -> Option<(u8, bool)> {
         let t = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
         let t = t.trim();
@@ -366,8 +491,8 @@ mod imp {
         Ok(format!("Pressed {}.", tokens.join(" + ")))
     }
 
-    /// Blocks accidental capture/automation inside password managers, credential prompts,
-    /// sign-in screens, and private browsing windows.
+    /// Blocks automatic background screen capture on password managers, credential prompts,
+    /// sign-in pages, and private browsing windows.
     pub fn is_sensitive_title(title: &str) -> bool {
         let low = title.trim().to_lowercase();
         if low.is_empty() {
@@ -387,6 +512,24 @@ mod imp {
             "inprivate",
             "incognito",
             "private browsing",
+            "keychain",
+        ];
+        BLOCKED.iter().any(|k| low.contains(k))
+    }
+
+    /// Stricter guard for blocking blind `type_text`: only blocks dedicated password managers
+    /// and OS credential prompts so ordinary web pages mentioning "sign in" or "log in" still work.
+    pub fn is_password_manager_title(title: &str) -> bool {
+        let low = title.trim().to_lowercase();
+        const BLOCKED: &[&str] = &[
+            "1password",
+            "bitwarden",
+            "keepass",
+            "lastpass",
+            "dashlane",
+            "windows security",
+            "credential manager",
+            "enter password",
             "keychain",
         ];
         BLOCKED.iter().any(|k| low.contains(k))
@@ -628,19 +771,63 @@ mod imp {
         ))
     }
 
-    pub fn scroll(vertical_notches: i32, horizontal_notches: i32) -> Result<String, String> {
+    /// Multi-tick `SendInput` scroll with optional target coordinate so wheel events land on
+    /// the intended scrollable pane instead of wherever the user's physical mouse happens to sit.
+    pub fn scroll_targeted(
+        vertical_notches: i32,
+        horizontal_notches: i32,
+        target: Option<(i32, i32)>,
+        restore_cursor: bool,
+    ) -> Result<String, String> {
         let v = vertical_notches.clamp(-60, 60);
         let h = horizontal_notches.clamp(-60, 60);
         if v == 0 && h == 0 {
             return Err("Say scroll up, down, left, or right.".to_string());
         }
-        unsafe {
-            if v != 0 {
-                mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (v * 120) as u32, 0);
-            }
-            if h != 0 {
-                mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, (h * 120) as u32, 0);
-            }
+        let orig = cursor_pos();
+        let moved = if let Some((tx, ty)) = target {
+            validate_virtual_point(tx, ty)?;
+            crate::input_monitor::mark_self_input();
+            unsafe { SetCursorPos(tx, ty); }
+            thread::sleep(Duration::from_millis(25));
+            true
+        } else {
+            false
+        };
+
+        const INPUT_MOUSE: u32 = 0;
+        let send_wheel = |flags: u32, delta: i32| {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                data: INPUTUNION {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: delta as u32,
+                        dw_flags: flags,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            };
+            unsafe { SendInput(1, &input, size_of::<INPUT>() as i32); }
+        };
+
+        let v_dir = if v > 0 { 120 } else { -120 };
+        for _ in 0..v.abs() {
+            crate::input_monitor::mark_self_input();
+            send_wheel(MOUSEEVENTF_WHEEL, v_dir);
+            thread::sleep(Duration::from_millis(12));
+        }
+        let h_dir = if h > 0 { 120 } else { -120 };
+        for _ in 0..h.abs() {
+            crate::input_monitor::mark_self_input();
+            send_wheel(MOUSEEVENTF_HWHEEL, h_dir);
+            thread::sleep(Duration::from_millis(12));
+        }
+        if moved && restore_cursor {
+            crate::input_monitor::mark_self_input();
+            unsafe { SetCursorPos(orig.0, orig.1); }
         }
         let mut parts = Vec::new();
         if v != 0 {
@@ -649,7 +836,15 @@ mod imp {
         if h != 0 {
             parts.push(format!("{} {} notch{}", h.abs(), if h > 0 { "right" } else { "left" }, if h.abs() == 1 { "" } else { "es" }));
         }
-        Ok(format!("Scrolled {}.", parts.join(" and ")))
+        Ok(format!(
+            "Scrolled {}{}.",
+            parts.join(" and "),
+            if let Some((tx, ty)) = target { format!(" at {tx},{ty}") } else { String::new() }
+        ))
+    }
+
+    pub fn scroll(vertical_notches: i32, horizontal_notches: i32) -> Result<String, String> {
+        scroll_targeted(vertical_notches, horizontal_notches, None, false)
     }
 
     pub fn volume(action: &str) -> Result<String, String> {

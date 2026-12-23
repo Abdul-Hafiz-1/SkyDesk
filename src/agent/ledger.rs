@@ -322,23 +322,39 @@ impl TaskLedger {
     }
 }
 
-/// Detects repeated identical actions so the agent never loops blindly on a failing click.
+/// Detects repeated identical actions and stale-observation retries so the agent
+/// never loops blindly on a failing click or clicks a folder 3–4 times before the frame updates.
 #[derive(Debug, Default)]
 pub struct LoopGuard {
-    recent: Vec<(String, bool)>,
+    recent: Vec<(String, bool, u64)>, // (signature, ok, obs_id)
 }
 
 impl LoopGuard {
-    /// Returns `true` if the exact same `(tool, args)` signature has already failed twice
-    /// or been repeated 3 times in a row.
+    /// Returns `true` if the exact same `(tool, args)` signature has already failed twice,
+    /// been repeated `max_same` times, or is retried on the SAME stale observation ID.
     pub fn should_block(&mut self, signature: &str, max_same: usize) -> bool {
-        let fails = self.recent.iter().filter(|(s, ok)| s == signature && !*ok).count();
-        let total = self.recent.iter().rev().take(4).filter(|(s, _)| s == signature).count();
+        let fails = self.recent.iter().filter(|(s, ok, _)| s == signature && !*ok).count();
+        let total = self.recent.iter().rev().take(4).filter(|(s, _, _)| s == signature).count();
         fails >= 2 || total >= max_same
     }
 
+    pub fn should_block_with_obs(&mut self, signature: &str, obs_id: u64, max_same: usize) -> bool {
+        if obs_id > 0 {
+            if let Some((_, _, prev_obs)) = self.recent.iter().rev().find(|(s, _, _)| s == signature) {
+                if *prev_obs == obs_id {
+                    return true; // Stale observation — require fresh screenshot/UIA before retry!
+                }
+            }
+        }
+        self.should_block(signature, max_same)
+    }
+
     pub fn record(&mut self, signature: String, ok: bool) {
-        self.recent.push((signature, ok));
+        self.record_with_obs(signature, ok, 0);
+    }
+
+    pub fn record_with_obs(&mut self, signature: String, ok: bool, obs_id: u64) {
+        self.recent.push((signature, ok, obs_id));
         if self.recent.len() > 24 {
             self.recent.remove(0);
         }
@@ -411,6 +427,12 @@ mod tests {
         assert!(!g.should_block("click:bad", 3));
         g.record("click:bad".into(), false);
         assert!(g.should_block("click:bad", 3));
+
+        // Stale observation rejection: retrying on same obs_id MUST be blocked until fresh frame arrives!
+        let mut g2 = LoopGuard::default();
+        g2.record_with_obs("click:folder".into(), true, 7);
+        assert!(g2.should_block_with_obs("click:folder", 7, 3), "stale obs_id must block");
+        assert!(!g2.should_block_with_obs("click:folder", 8, 3), "fresh obs_id allows next attempt");
     }
 
     #[test]

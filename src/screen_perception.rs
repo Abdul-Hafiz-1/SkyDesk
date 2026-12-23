@@ -14,11 +14,55 @@ use image::{imageops::FilterType, RgbaImage};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_FRAME_INTERVAL_MS: u64 = 2000;
+pub const DEFAULT_SETTLE_MS: u64 = 350;
 pub const DEFAULT_MAX_FRAME_DIM: u32 = 768;
 pub const DEFAULT_JPEG_QUALITY: u8 = 72;
 pub const DEFAULT_CHANGE_THRESHOLD: f32 = 6.0;
 const THUMB_W: usize = 32;
 const THUMB_H: usize = 18;
+
+static ACTIVE_MONITOR_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_OBS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_active_monitor_index(idx: usize) {
+    ACTIVE_MONITOR_IDX.store(idx, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn active_monitor_index() -> usize {
+    ACTIVE_MONITOR_IDX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn active_monitor() -> Option<MonitorInfo> {
+    let mons = list_monitors();
+    let idx = active_monitor_index();
+    mons.get(idx)
+        .or_else(|| mons.iter().find(|m| m.primary))
+        .or_else(|| mons.first())
+        .cloned()
+}
+
+pub fn last_observation_id() -> u64 {
+    LAST_OBS_ID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn next_observation_id() -> u64 {
+    LAST_OBS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Captures a lightweight 32x18 grayscale thumbnail of the active monitor for real
+/// post-action verification (e.g. verifying that `scroll` actually moved pixels on screen).
+pub fn capture_active_thumbnail() -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let mon = active_monitor()?;
+        let rgba = capture_monitor_rgba(&mon).ok()?;
+        Some(compute_thumbnail(&rgba))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
@@ -317,10 +361,16 @@ pub struct ScreenScheduler {
     pub jpeg_quality: u8,
     pub change_threshold: f32,
     pub monitor_index: usize,
+    /// When true (default), uploads ONLY on user requests / post-action settle / window switch
+    /// instead of continuously polling every 2 s while idle!
+    pub event_driven: bool,
+    pub settle_ms: u64,
+    pub pending_event_capture: Option<std::time::Instant>,
     pub paused_quota: bool,
     pub frames_sent: u64,
     pub skipped_unchanged: u64,
     pub skipped_sensitive: u64,
+    last_window: String,
     last_capture: Option<Instant>,
     last_thumb: Option<Vec<u8>>,
     seq: u64,
@@ -334,10 +384,14 @@ impl Default for ScreenScheduler {
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             change_threshold: DEFAULT_CHANGE_THRESHOLD,
             monitor_index: 0,
+            event_driven: true,
+            settle_ms: DEFAULT_SETTLE_MS,
+            pending_event_capture: None,
             paused_quota: false,
             frames_sent: 0,
             skipped_unchanged: 0,
             skipped_sensitive: 0,
+            last_window: String::new(),
             last_capture: None,
             last_thumb: None,
             seq: 0,
@@ -349,6 +403,8 @@ impl ScreenScheduler {
     pub fn reset(&mut self) {
         self.last_capture = None;
         self.last_thumb = None;
+        self.pending_event_capture = None;
+        self.last_window.clear();
         self.paused_quota = false;
     }
 
@@ -356,24 +412,56 @@ impl ScreenScheduler {
         self.interval = Duration::from_millis(ms.clamp(1000, 30_000));
     }
 
+    /// Requests a fresh event-driven capture after `delay_ms` (0 = immediate on next poll).
+    pub fn request_capture_in(&mut self, delay_ms: u64) {
+        let when = Instant::now() + Duration::from_millis(delay_ms.min(2000));
+        self.pending_event_capture = Some(match self.pending_event_capture {
+            Some(existing) if existing < when => existing,
+            _ => when,
+        });
+    }
+
     pub fn poll_next(&mut self, force: bool) -> Result<Option<ScreenFrame>, String> {
         if self.paused_quota && !force {
             return Ok(None);
         }
+        let fg = crate::win::foreground_window_title();
+        let window_changed = !fg.is_empty() && fg != self.last_window;
+
+        let event_due = self
+            .pending_event_capture
+            .is_some_and(|when| Instant::now() >= when);
+
         if !force {
-            if let Some(last) = self.last_capture {
-                if last.elapsed() < self.interval {
+            if self.event_driven {
+                if !event_due && !window_changed {
                     return Ok(None);
                 }
+                if event_due {
+                    self.pending_event_capture = None;
+                }
+            } else if let Some(last) = self.last_capture {
+                if last.elapsed() < self.interval && !event_due {
+                    return Ok(None);
+                }
+                if event_due {
+                    self.pending_event_capture = None;
+                }
             }
+        } else {
+            self.pending_event_capture = None;
         }
         self.last_capture = Some(Instant::now());
+        if !fg.is_empty() {
+            self.last_window = fg.clone();
+        }
 
-        let fg = crate::win::foreground_window_title();
         if is_sensitive_window(&fg) {
             self.skipped_sensitive += 1;
             return Ok(None);
         }
+
+        set_active_monitor_index(self.monitor_index);
 
         #[cfg(windows)]
         {
@@ -389,13 +477,13 @@ impl ScreenScheduler {
                 Some(prev) => thumbnail_diff(prev, &thumb),
                 None => 255.0,
             };
-            if !force && diff < self.change_threshold {
+            if !force && !event_due && !window_changed && diff < self.change_threshold {
                 self.skipped_unchanged += 1;
                 return Ok(None);
             }
             let (jpeg, w, h) = encode_resized_jpeg(&rgba, self.max_dim, self.jpeg_quality)?;
             self.last_thumb = Some(thumb);
-            self.seq += 1;
+            self.seq = next_observation_id();
             self.frames_sent += 1;
             Ok(Some(ScreenFrame {
                 seq: self.seq,
@@ -476,5 +564,19 @@ mod tests {
         assert!(is_sensitive_window("Sign in - Google Accounts - Microsoft Edge"));
         assert!(is_sensitive_window("Bitwarden Vault"));
         assert!(!is_sensitive_window("Notepad - notes.txt"));
+    }
+
+    #[test]
+    fn event_driven_scheduler_sends_zero_idle_frames_and_fires_on_request() {
+        let mut sched = ScreenScheduler::default();
+        assert!(sched.event_driven);
+        // Simulate already having seen the current foreground window with no pending event.
+        sched.last_window = crate::win::foreground_window_title();
+        sched.last_capture = Some(Instant::now());
+        assert!(sched.poll_next(false).unwrap().is_none(), "event-driven mode must send 0 idle frames");
+
+        // Request an immediate event-driven capture (e.g. after a user instruction or tool action).
+        sched.request_capture_in(0);
+        assert!(sched.pending_event_capture.is_some());
     }
 }

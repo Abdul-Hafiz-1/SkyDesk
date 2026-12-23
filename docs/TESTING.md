@@ -3,7 +3,13 @@
 ## Automated Unit Tests (`cargo test`)
 Executed on Windows 11 (`rustc` / `cargo 1.100.1`, Intel Core i7-1185G7, 24 GB RAM).
 
-Result: **41 passed, 0 failed, 0 ignored**, 0 warnings (`1.72 s`).
+Result: **46 passed, 0 failed, 0 ignored**, 0 warnings (`1.65 s`).
+
+Additional reliability-patch tests:
+- `agent::approval::tests` (3): one-time approval token consumption, wrong-ID rejection, 60 s expiry, explicit yes/no parsing.
+- `agent::ledger::tests` (3): verification gate, JSON persistence, `LoopGuard` stale-`obs_id` rejection, `InteractionTier` honesty.
+- `agent::tools::tests` (4): ordinary `close_application` (`WM_CLOSE`) is `LowRisk`, `force: true` requires confirmation, `needs_post_action_observation` classification, cancellation.
+- `screen_perception::tests` (5): event-driven mode sends 0 idle frames and fires on `request_capture_in(0)`.
 
 Additional agent-upgrade tests:
 - `agent::ledger::tests` (3): verification gate (`ok=true, verified=false` stays pending), JSON persistence round-trip, `LoopGuard` blocks repeated failures, `InteractionTier` honestly reports `moved_physical_cursor`.

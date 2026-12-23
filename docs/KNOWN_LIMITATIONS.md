@@ -13,6 +13,14 @@ This file records real, verified limitations and intentional architectural trade
   - Consequential actions (`submit`, `pay`, `send`, `delete account`, `publish`) trigger `AWAITING_CONFIRMATION`.
 - **Native Windows UI Automation semantic patterns (`scripts/uia_bridge.py` + `src/uia_worker.rs`):**
   - Supports `invoke_semantic`, `set_value` (`ValuePattern` + readback), `toggle` (`TogglePattern` + readback), `select` (`SelectionItemPattern` + readback), and `expand_collapse` (`ExpandCollapsePattern`) without moving the physical mouse when supported.
+- **Gemini Live unified with TaskLedger, LoopGuard, Event-Driven Screenshots & One-Time Approvals:**
+  - `poll_live()` now routes `plan_task`, `update_step`, `LoopGuard` (with stale-`obs_id` blocking!), and one-time expiring `ApprovalQueue` tokens (`Approve` / `Deny` UI banner + explicit spoken `"yes"`/`"no"`) through the same Rust state as typed commands.
+  - Event-driven `ScreenScheduler` (`event_driven = true` default): **0 idle uploads**, captures immediately on new spoken instructions, window switches, and `350 ms` after mutating desktop tools (`needs_post_action_observation`).
+  - Fixed `resolve_point()` to use `screen_perception::active_monitor()` instead of hardcoded primary monitor.
+  - Fixed `close_application`: ordinary `WM_CLOSE` is `LowRisk` (no infinite approval loop); `force: true` requires one-time approval.
+  - Fixed `scroll`: multi-tick `SendInput` wheel events at optional target `(norm_x, norm_y)`/`label`, verified via real before/after thumbnail diff (`diff >= 1.2`).
+  - Fixed `type_text`: browser DOM fill (when `selector` given) → clipboard paste (`Ctrl+V`, preserving & restoring prior clipboard) → Unicode `SendInput` fallback, plus narrower `is_password_manager_title` so normal login pages still work.
+  - Added dedicated `open_folder` tool (`explorer.exe` + window verification) instead of repeatedly double-clicking folder icons.
 - **Native Gemini Live voice + live screen awareness (`models/gemini-live-1`):**
   - Verified live with real mic + speakers (`2.42 s` to `listening` via `RawOutputStream`).
   - Verified `clientContent.turns[].parts[].inlineData` (`turnComplete: false`) with real `768×432` JPEG frames (`9,156 bytes` → *"green ... forty-two"*) and normalized `0..1000` `norm_x`/`norm_y` coordinate accuracy (`(-1, 0) px` error on `1920×1080` at `150%` DPI with Per-Monitor DPI Awareness v2).

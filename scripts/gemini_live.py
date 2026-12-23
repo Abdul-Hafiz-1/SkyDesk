@@ -68,17 +68,64 @@ SYSTEM_INSTRUCTION = (
     "You are SkyDesk, a concise, helpful, honest Windows desktop voice assistant. "
     "Use the provided tools for real desktop actions, current weather, web search, "
     "webpage reading, browser control, and file inspection. "
-    "For buttons and UI controls, always prefer `click(label=...)` or `uia_snapshot` + `uia_invoke` first. "
+    "For multi-step requests, ALWAYS call `plan_task` first and update steps with `update_step` as postconditions are verified. "
+    "To open a folder (like Downloads/Documents/Desktop), ALWAYS use `open_folder` instead of double-clicking icons! "
+    "For buttons and UI controls, prefer `browser_*` (CDP) or `click(label=...)` / `uia_snapshot` + `uia_invoke` first. "
     "When targeting by position from a `[Screen snapshot]`, ALWAYS pass normalized coordinates "
     "`norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
-    "SkyDesk converts them accurately to physical multi-monitor DPI pixels. "
+    "Never blindly repeat a failed action — inspect the fresh post-action snapshot first. "
     "Never guess live data and never claim an action succeeded unless the tool result "
-    "returns ok=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
-    "for confirmation before retrying."
+    "returns ok=true and verified=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
+    "to click Approve or say yes."
 )
 
 # OpenAPI-subset function declarations mapped directly to SkyDesk's Rust tool executor.
 SKYDESK_TOOL_DECLARATIONS = [
+    {
+        "name": "plan_task",
+        "description": "Save a structured multi-step plan in SkyDesk's persistent TaskLedger before executing complex tasks.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "description": {"type": "STRING"},
+                            "expected": {"type": "STRING"},
+                            "risky": {"type": "BOOLEAN"},
+                        },
+                        "required": ["description"],
+                    },
+                }
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "update_step",
+        "description": "Update a planned step's status in SkyDesk's persistent TaskLedger after observing verification evidence.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "step_id": {"type": "INTEGER"},
+                "status": {"type": "STRING", "description": "completed | failed | blocked"},
+                "observation": {"type": "STRING"},
+                "verified": {"type": "BOOLEAN"},
+            },
+            "required": ["step_id", "status"],
+        },
+    },
+    {
+        "name": "open_folder",
+        "description": "Open a folder directly in Windows File Explorer (e.g. Downloads, Documents, Desktop, or full path) and verify it appeared. Prefer this over clicking/double-clicking folders!",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+            "required": ["path"],
+        },
+    },
     {
         "name": "get_active_window",
         "description": "Return the title of the currently focused desktop window.",
@@ -206,10 +253,13 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the currently focused control.",
+        "description": "Type text via browser DOM (if `selector` given), clipboard paste (preserves clipboard), or Unicode SendInput fallback.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"text": {"type": "STRING"}},
+            "properties": {
+                "text": {"type": "STRING"},
+                "selector": {"type": "STRING", "description": "Optional CSS selector for browser inputs"},
+            },
             "required": ["text"],
         },
     },
@@ -224,12 +274,15 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "scroll",
-        "description": "Scroll up, down, left, or right.",
+        "description": "Scroll up, down, left, or right using multi-tick SendInput wheel events. Pass optional `norm_x`/`norm_y` (0..1000) to target a specific pane.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "direction": {"type": "STRING"},
                 "amount": {"type": "INTEGER"},
+                "norm_x": {"type": "NUMBER"},
+                "norm_y": {"type": "NUMBER"},
+                "label": {"type": "STRING"},
             },
         },
     },
@@ -253,10 +306,13 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "close_application",
-        "description": "Request closing a window matching title (requires user confirmation).",
+        "description": "Close an open window matching title via ordinary WM_CLOSE (safe; target app handles unsaved prompts).",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"title": {"type": "STRING"}},
+            "properties": {
+                "title": {"type": "STRING"},
+                "force": {"type": "BOOLEAN", "description": "Set true only for force termination (requires approval)"},
+            },
             "required": ["title"],
         },
     },
