@@ -93,6 +93,7 @@ enum EngineMsg {
     Failed { task_id: u64, error: String, restore: bool },
     AiReply { task_id: u64, reply: String, command: String },
     AgentFinished { task_id: u64, reply: String, provider: String, items: Vec<String> },
+    Cancelled { task_id: u64, message: String },
     SpeedTest(Result<u128, String>),
 }
 
@@ -534,6 +535,23 @@ impl SkyDeskApp {
                         if let Some(tts) = self.tts.as_mut() {
                             tts.speak(&reply);
                         }
+                    }
+                    self.save_tasks();
+                }
+                EngineMsg::Cancelled { task_id, message } => {
+                    let is_current = self.working == Some(task_id);
+                    if is_current {
+                        self.working = None;
+                        self.working_since = None;
+                        self.active_cancel = None;
+                    }
+                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                        task.status = TaskStatus::Stopped;
+                        task.log.push(format!("{}  ↷ {message}", now_label()));
+                    }
+                    if is_current {
+                        diagnostics::record(task_id, "task_cancelled", false, &message);
+                        self.set_activity(ActivityKind::Warn, message);
                     }
                     self.save_tasks();
                 }
@@ -1022,10 +1040,9 @@ impl SkyDeskApp {
                                             });
                                         }
                                         agent::runtime::AgentEvent::Cancelled(msg) => {
-                                            let _ = tx.send(EngineMsg::Done {
+                                            let _ = tx.send(EngineMsg::Cancelled {
                                                 task_id: id,
-                                                result: msg,
-                                                restore: false,
+                                                message: msg,
                                             });
                                         }
                                         agent::runtime::AgentEvent::Failed(err) => {
@@ -1088,10 +1105,9 @@ impl SkyDeskApp {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(120));
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(EngineMsg::Done {
+                    let _ = tx.send(EngineMsg::Cancelled {
                         task_id: id,
-                        result: "Cancelled.".to_string(),
-                        restore: false,
+                        message: "Cancelled before screenshot analysis.".to_string(),
                     });
                     ctx2.request_repaint();
                     return;
@@ -1103,11 +1119,11 @@ impl SkyDeskApp {
                             line: format!("Captured {}", path.display()),
                         });
                         ctx2.request_repaint();
-                        if !ai::is_enabled(&cfg) || cfg.ai_provider != "gemini" {
+                        if !ai::has_vision_capability(&cfg) {
                             let _ = tx.send(EngineMsg::Done {
                                 task_id: id,
                                 result: format!(
-                                    "Saved screenshot to {}. For live screen vision, select Gemini (free tier) in Settings → AI provider.",
+                                    "Saved screenshot to {}. No vision-capable model is configured (text-only providers like Groq cannot inspect images). Add a free Google AI Studio (Gemini) key in Settings, or run local Ollama with a vision model like qwen3-vl:2b.",
                                     path.display()
                                 ),
                                 restore: false,
@@ -2002,7 +2018,19 @@ impl SkyDeskApp {
                         self.set_activity(ActivityKind::Info, "Started a new conversation.");
                     }
                 } else if self.notes_dir == "Diagnostics" {
-                    ui.label(RichText::new("Recent turn timeline (secrets redacted)").size(11.0).color(TEXT_TERTIARY));
+                    ui.label(RichText::new("Turn timeline (redacted)").size(11.0).color(TEXT_TERTIARY));
+                    if soft_button(ui, "export_diag_btn", "Export log", false, 84.0) {
+                        let out_path = settings::data_dir().join("diagnostics-export.txt");
+                        let body = format!(
+                            "SkyDesk Diagnostics Export\n{}\n\n{}\n",
+                            now_label(),
+                            diagnostics::format_recent(200)
+                        );
+                        match fs::write(&out_path, body) {
+                            Ok(()) => self.set_activity(ActivityKind::Success, format!("Exported diagnostics to {}", out_path.display())),
+                            Err(e) => self.set_activity(ActivityKind::Error, format!("Could not export diagnostics: {e}")),
+                        }
+                    }
                 } else {
                     egui::ComboBox::from_id_salt("notes_file_combo_notes")
                         .width(remaining)
@@ -2578,24 +2606,32 @@ impl SkyDeskApp {
         }
         for ev in events {
             match ev {
-                voice::TtsEvent::Started(_) => {
-                    diagnostics::record(0, "tts_started", true, "Speaking reply");
+                voice::TtsEvent::Ready(backend) => {
+                    diagnostics::record(0, "tts_ready", true, format!("backend={backend}"));
                 }
-                voice::TtsEvent::Finished => {
-                    diagnostics::record(0, "tts_finished", true, "Speech completed");
+                voice::TtsEvent::Pong(id, backend) => {
+                    diagnostics::record(0, "tts_pong", true, format!("id={id} backend={backend}"));
                 }
-                voice::TtsEvent::Stopped => {
-                    diagnostics::record(0, "tts_stopped", true, "Speech interrupted/stopped");
+                voice::TtsEvent::Status { backend, voice } => {
+                    diagnostics::record(0, "tts_status", true, format!("backend={backend} voice={voice}"));
                 }
-                voice::TtsEvent::Error(e) => {
-                    diagnostics::record(0, "tts_error", false, &e);
-                    self.set_activity(ActivityKind::Warn, format!("Speech error: {e}"));
+                voice::TtsEvent::Started { id, .. } => {
+                    diagnostics::record(0, "tts_started", true, format!("id={id} speaking"));
+                }
+                voice::TtsEvent::Finished(id) => {
+                    diagnostics::record(0, "tts_finished", true, format!("id={id} completed"));
+                }
+                voice::TtsEvent::Stopped(id) => {
+                    diagnostics::record(0, "tts_stopped", true, format!("id={id} interrupted/stopped"));
+                }
+                voice::TtsEvent::Error { id, message } => {
+                    diagnostics::record(0, "tts_error", false, format!("id={id} {message}"));
+                    self.set_activity(ActivityKind::Warn, format!("Speech error: {message}"));
                 }
                 voice::TtsEvent::Exited => {
                     diagnostics::record(0, "tts_exited", false, "TTS worker exited");
                     self.tts = None;
                 }
-                voice::TtsEvent::Ready => {}
             }
         }
     }
@@ -2626,6 +2662,8 @@ impl eframe::App for SkyDeskApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_voice_internal();
+        self.tts = None;
+        crate::uia_worker::shutdown();
     }
 }
 

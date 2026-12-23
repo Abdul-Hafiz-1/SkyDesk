@@ -1,18 +1,23 @@
 """
-Tier 1 Windows UI Automation bridge for SkyDesk using `pywinauto` (backend="uia").
-Provides compact numbered JSON accessibility snapshots of the foreground window
-and executes ONLY validated element IDs after verifying foreground-window identity.
+Persistent Tier 1 Windows UI Automation worker for SkyDesk using `pywinauto` (backend="uia").
 
-Protocol (stdin/stdout JSON lines):
-  IN:  {"cmd":"snapshot","max_elements":45}
-  OUT: {"ok":true,"window":"Notepad","handle":12345,"elements":[{"id":1,"name":"New tab","role":"Button","bounds":[x1,y1,x2,y2],"enabled":true}]}
+Communicates strictly via JSON Lines over stdin/stdout:
+- stdout: protocol JSON responses ONLY (every response echoes request `id` when provided).
+- stderr: diagnostic logging ONLY.
 
-  IN:  {"cmd":"invoke","handle":12345,"target_id":1}
-  OUT: {"ok":true,"action":"invoke","name":"New tab","center":[357,59]}
+Commands:
+  {"id":1,"cmd":"ping"}
+  {"id":2,"cmd":"snapshot","max_elements":45}
+  {"id":3,"cmd":"invoke","handle":12345,"target_id":1}
+  {"id":4,"cmd":"read_focused_value"}
+  {"id":5,"cmd":"quit"}
 """
 
+import ctypes
 import json
+import os
 import sys
+import time
 
 INTERACTIVE_TYPES = {
     "Button",
@@ -30,23 +35,49 @@ INTERACTIVE_TYPES = {
 }
 
 
+def log_err(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[uia_bridge] {msg}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 class UiaBridge:
     def __init__(self) -> None:
         self._last_handle = None
         self._last_map = {}
+        self._desktop = None
+        self._pid = os.getpid()
+
+    def _get_desktop(self):
+        if self._desktop is None:
+            from pywinauto import Desktop
+            self._desktop = Desktop(backend="uia")
+        return self._desktop
 
     def _foreground_hwnd(self) -> int:
-        import ctypes
         return int(ctypes.windll.user32.GetForegroundWindow())
 
-    def snapshot(self, max_elements: int = 45) -> dict:
-        from pywinauto import Desktop
+    def warm_up(self) -> None:
+        t0 = time.perf_counter()
+        try:
+            self._get_desktop()
+            ms = int((time.perf_counter() - t0) * 1000)
+            log_err(f"ready pid={self._pid} warmup_ms={ms}")
+        except Exception as exc:
+            log_err(f"warmup failed: {exc}")
 
+    def ping(self) -> dict:
+        return {"ok": True, "pid": self._pid, "ready": self._desktop is not None}
+
+    def snapshot(self, max_elements: int = 45) -> dict:
+        t0 = time.perf_counter()
         hwnd = self._foreground_hwnd()
         if not hwnd:
-            return {"ok": False, "error": "No foreground window."}
+            return {"ok": False, "error": "No foreground window.", "pid": self._pid}
 
-        desk = Desktop(backend="uia")
+        desk = self._get_desktop()
         win = desk.window(handle=hwnd)
         title = ""
         try:
@@ -75,74 +106,139 @@ class UiaBridge:
                     if rect.width() <= 0 or rect.height() <= 0:
                         continue
                     eid = len(elements) + 1
+                    bounds = [rect.left, rect.top, rect.right, rect.bottom]
                     elements.append(
                         {
                             "id": eid,
                             "name": name[:80],
                             "role": ctype,
-                            "bounds": [rect.left, rect.top, rect.right, rect.bottom],
+                            "bounds": bounds,
                             "enabled": enabled,
                         }
                     )
-                    id_map[eid] = (ctrl, name, [rect.left, rect.top, rect.right, rect.bottom], enabled)
+                    id_map[eid] = (ctrl, name, bounds, enabled)
                 except Exception:
                     continue
         except Exception as exc:
-            return {"ok": False, "error": f"UIA scan failed: {exc}"}
+            return {"ok": False, "error": f"UIA scan failed: {exc}", "pid": self._pid}
 
         self._last_handle = hwnd
         self._last_map = id_map
-        return {"ok": True, "window": title, "handle": hwnd, "elements": elements}
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True,
+            "pid": self._pid,
+            "elapsed_ms": elapsed_ms,
+            "window": title,
+            "handle": hwnd,
+            "elements": elements,
+        }
 
     def invoke(self, expected_handle: int, target_id: int) -> dict:
-        # Strict validation: verify foreground window identity & known target ID.
         if expected_handle != self._last_handle or target_id not in self._last_map:
-            return {"ok": False, "error": "Invalid or stale UI target ID."}
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         fg = self._foreground_hwnd()
         if fg != expected_handle:
-            return {"ok": False, "error": "Foreground window changed before action."}
+            return {"ok": False, "error": "Foreground window changed before action.", "pid": self._pid}
 
         ctrl, name, bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled."}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
         cx = (bounds[0] + bounds[2]) // 2
         cy = (bounds[1] + bounds[3]) // 2
         try:
             ctrl.invoke()
-            return {"ok": True, "action": "invoke", "name": name, "center": [cx, cy]}
+            return {"ok": True, "pid": self._pid, "action": "invoke", "name": name, "center": [cx, cy]}
         except Exception:
             try:
                 ctrl.click_input()
-                return {"ok": True, "action": "click_input", "name": name, "center": [cx, cy]}
+                return {"ok": True, "pid": self._pid, "action": "click_input", "name": name, "center": [cx, cy]}
             except Exception as exc:
-                return {"ok": False, "error": f"Could not invoke '{name}': {exc}"}
+                return {"ok": False, "pid": self._pid, "error": f"Could not invoke '{name}': {exc}"}
+
+    def read_focused_value(self) -> dict:
+        try:
+            desk = self._get_desktop()
+            hwnd = self._foreground_hwnd()
+            if not hwnd:
+                return {"ok": False, "error": "No foreground window.", "pid": self._pid}
+            win = desk.window(handle=hwnd)
+            for ctrl in win.descendants():
+                try:
+                    if ctrl.has_keyboard_focus():
+                        val = ""
+                        try:
+                            val = ctrl.get_value()
+                        except Exception:
+                            try:
+                                val = ctrl.window_text()
+                            except Exception:
+                                val = ""
+                        return {
+                            "ok": True,
+                            "pid": self._pid,
+                            "name": (ctrl.element_info.name or "").strip(),
+                            "role": ctrl.element_info.control_type or "",
+                            "value": str(val)[:1000],
+                        }
+                except Exception:
+                    continue
+            return {"ok": False, "pid": self._pid, "error": "No focused UIA element found."}
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"read_focused_value failed: {exc}"}
+
+
+def write_response(res: dict) -> None:
+    sys.stdout.write(json.dumps(res) + "\n")
+    sys.stdout.flush()
 
 
 def main() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+        sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
     except Exception:
         pass
     bridge = UiaBridge()
-    for line in sys.stdin:
-        line = line.strip()
+    bridge.warm_up()
+    # Emit unsolicited readiness banner only? NO — keep stdout strictly request/response
+    # when clients expect matched IDs, OR emit READY on stderr so stdout stays pure JSON lines!
+    for raw in sys.stdin:
+        line = raw.strip()
         if not line:
             continue
+        req_id = None
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                write_response({"ok": False, "error": "Request must be a JSON object."})
+                continue
+            req_id = req.get("id")
             cmd = req.get("cmd")
-            if cmd == "snapshot":
+            if cmd == "ping":
+                res = bridge.ping()
+            elif cmd == "snapshot":
                 res = bridge.snapshot(int(req.get("max_elements", 45)))
             elif cmd == "invoke":
                 res = bridge.invoke(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+            elif cmd == "read_focused_value":
+                res = bridge.read_focused_value()
             elif cmd == "quit":
+                res = {"ok": True, "pid": bridge._pid, "bye": True}
+                if req_id is not None:
+                    res["id"] = req_id
+                write_response(res)
                 break
             else:
                 res = {"ok": False, "error": f"Unknown command: {cmd}"}
+        except json.JSONDecodeError as exc:
+            res = {"ok": False, "error": f"Malformed JSON: {exc}"}
         except Exception as exc:
             res = {"ok": False, "error": str(exc)}
-        sys.stdout.write(json.dumps(res) + "\n")
-        sys.stdout.flush()
+        if req_id is not None:
+            res["id"] = req_id
+        write_response(res)
+    log_err(f"exiting pid={bridge._pid}")
 
 
 if __name__ == "__main__":

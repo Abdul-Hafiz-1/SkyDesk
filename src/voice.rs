@@ -99,38 +99,76 @@ try {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum TtsEvent {
-        Ready,
-        Started(String),
-        Finished,
-        Stopped,
-        Error(String),
+        Ready(String),
+        Pong(u64, String),
+        Status { backend: String, voice: String },
+        Started { id: u64, preview: String },
+        Finished(u64),
+        Stopped(u64),
+        Error { id: u64, message: String },
         Exited,
     }
 
     pub fn parse_tts_event(line: &str) -> Option<TtsEvent> {
         let t = line.trim();
         if t == "READY" {
-            Some(TtsEvent::Ready)
+            Some(TtsEvent::Ready("sapi".to_string()))
+        } else if let Some(rest) = t.strip_prefix("READY:") {
+            Some(TtsEvent::Ready(rest.trim().to_string()))
+        } else if let Some(rest) = t.strip_prefix("PONG:") {
+            let mut parts = rest.splitn(2, ':');
+            let id = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let backend = parts.next().unwrap_or("sapi").trim().to_string();
+            Some(TtsEvent::Pong(id, backend))
+        } else if let Some(rest) = t.strip_prefix("STATUS:") {
+            let mut parts = rest.splitn(2, ':');
+            let backend = parts.next().unwrap_or("sapi").trim().to_string();
+            let voice = parts.next().unwrap_or("none").trim().to_string();
+            Some(TtsEvent::Status { backend, voice })
         } else if let Some(rest) = t.strip_prefix("STARTED:") {
-            Some(TtsEvent::Started(rest.trim().to_string()))
+            let mut parts = rest.splitn(2, ':');
+            let first = parts.next().unwrap_or("");
+            if let (Ok(id), Some(prev)) = (first.parse::<u64>(), parts.next()) {
+                Some(TtsEvent::Started { id, preview: prev.trim().to_string() })
+            } else {
+                Some(TtsEvent::Started { id: 0, preview: rest.trim().to_string() })
+            }
         } else if t == "FINISHED" {
-            Some(TtsEvent::Finished)
+            Some(TtsEvent::Finished(0))
+        } else if let Some(rest) = t.strip_prefix("FINISHED:") {
+            let id = rest.trim().parse::<u64>().unwrap_or(0);
+            Some(TtsEvent::Finished(id))
         } else if t == "STOPPED" {
-            Some(TtsEvent::Stopped)
+            Some(TtsEvent::Stopped(0))
+        } else if let Some(rest) = t.strip_prefix("STOPPED:") {
+            let id = rest.trim().parse::<u64>().unwrap_or(0);
+            Some(TtsEvent::Stopped(id))
         } else if let Some(rest) = t.strip_prefix("ERROR:") {
-            Some(TtsEvent::Error(rest.trim().to_string()))
+            let mut parts = rest.splitn(2, ':');
+            let first = parts.next().unwrap_or("");
+            if let (Ok(id), Some(msg)) = (first.parse::<u64>(), parts.next()) {
+                Some(TtsEvent::Error { id, message: msg.trim().to_string() })
+            } else {
+                Some(TtsEvent::Error { id: 0, message: rest.trim().to_string() })
+            }
         } else {
             None
         }
     }
 
     /// Optional local TTS process manager (Piper TTS with Windows SAPI fallback)
-    /// with full stdout/stderr event reporting (`STARTED`/`FINISHED`/`STOPPED`/`ERROR`).
+    /// with request IDs, backend detection, stdout/stderr event reporting, and graceful `QUIT`.
     pub struct LocalTts {
         child: Child,
         stdin: Option<std::process::ChildStdin>,
         pub rx: Receiver<TtsEvent>,
         pub speaking: bool,
+        pub backend: String,
+        pub voice_path: Option<String>,
+        next_id: u64,
+        pub active_id: Option<u64>,
+        pub last_error: Option<String>,
+        started_at: Option<std::time::Instant>,
     }
 
     impl LocalTts {
@@ -169,47 +207,123 @@ try {
                     let reader = BufReader::new(err_stream);
                     for line in reader.lines().map_while(Result::ok) {
                         let t = line.trim();
-                        if !t.is_empty() {
-                            let _ = tx.send(TtsEvent::Error(t.to_string()));
+                        if !t.is_empty() && !t.starts_with("[tts_worker]") {
+                            let _ = tx.send(TtsEvent::Error { id: 0, message: t.to_string() });
+                        } else if !t.is_empty() {
+                            crate::diagnostics::record(0, "tts_worker", true, t);
                         }
                     }
                 });
             }
 
-            Some(Self { child, stdin, rx, speaking: false })
+            Some(Self {
+                child,
+                stdin,
+                rx,
+                speaking: false,
+                backend: "unknown".to_string(),
+                voice_path: None,
+                next_id: 1,
+                active_id: None,
+                last_error: None,
+                started_at: None,
+            })
         }
 
-        pub fn speak(&mut self, text: &str) {
+        pub fn speak(&mut self, text: &str) -> u64 {
             use std::io::Write;
+            let id = self.next_id;
+            self.next_id += 1;
             if let Some(sin) = self.stdin.as_mut() {
                 let clean = text.replace('\n', " ").replace('\r', " ");
-                if writeln!(sin, "SPEAK:{clean}").is_ok() {
+                if writeln!(sin, "SPEAK:{id}:{clean}").is_ok() {
                     let _ = sin.flush();
-                    self.speaking = true;
+                    // Wait for STARTED event before claiming speaking=true?
+                    // Track active_id immediately; UI only marks speaking once STARTED arrives!
+                    self.active_id = Some(id);
+                    self.started_at = Some(std::time::Instant::now());
+                    return id;
                 }
             }
+            self.speaking = false;
+            self.active_id = None;
+            self.last_error = Some("TTS worker pipe unavailable.".to_string());
+            0
         }
 
         pub fn stop(&mut self) {
             use std::io::Write;
+            let rid = self.active_id.unwrap_or(0);
             if let Some(sin) = self.stdin.as_mut() {
-                let _ = writeln!(sin, "STOP");
+                let _ = writeln!(sin, "STOP:{rid}");
                 let _ = sin.flush();
             }
             self.speaking = false;
+            self.active_id = None;
+            self.started_at = None;
+        }
+
+        #[allow(dead_code)]
+        pub fn request_status(&mut self) {
+            use std::io::Write;
+            if let Some(sin) = self.stdin.as_mut() {
+                let _ = writeln!(sin, "STATUS");
+                let _ = sin.flush();
+            }
         }
 
         pub fn poll_events(&mut self) -> Vec<TtsEvent> {
             let mut out = Vec::new();
             while let Ok(ev) = self.rx.try_recv() {
-                match ev {
-                    TtsEvent::Started(_) => self.speaking = true,
-                    TtsEvent::Finished | TtsEvent::Stopped | TtsEvent::Error(_) | TtsEvent::Exited => {
-                        self.speaking = false;
+                match &ev {
+                    TtsEvent::Ready(b) => {
+                        self.backend = b.clone();
                     }
-                    TtsEvent::Ready => {}
+                    TtsEvent::Status { backend, voice } => {
+                        self.backend = backend.clone();
+                        self.voice_path = if voice == "none" { None } else { Some(voice.clone()) };
+                    }
+                    TtsEvent::Started { id, .. } => {
+                        self.active_id = Some(*id);
+                        self.speaking = true;
+                        self.last_error = None;
+                    }
+                    TtsEvent::Finished(id) | TtsEvent::Stopped(id) => {
+                        if self.active_id.is_none() || self.active_id == Some(*id) || *id == 0 {
+                            self.speaking = false;
+                            self.active_id = None;
+                            self.started_at = None;
+                        }
+                    }
+                    TtsEvent::Error { id, message } => {
+                        self.last_error = Some(message.clone());
+                        if self.active_id == Some(*id) || *id == 0 {
+                            self.speaking = false;
+                            self.active_id = None;
+                            self.started_at = None;
+                        }
+                    }
+                    TtsEvent::Exited => {
+                        self.speaking = false;
+                        self.active_id = None;
+                        self.started_at = None;
+                    }
+                    TtsEvent::Pong(_, b) => {
+                        self.backend = b.clone();
+                    }
                 }
                 out.push(ev);
+            }
+            // Timeout guard: if worker accepted SPEAK but never sent STARTED/FINISHED within 10 s.
+            if let Some(t0) = self.started_at {
+                if !self.speaking && t0.elapsed() > std::time::Duration::from_secs(10) {
+                    let msg = "TTS acknowledgement timed out (10 s).".to_string();
+                    self.last_error = Some(msg.clone());
+                    let id = self.active_id.unwrap_or(0);
+                    self.active_id = None;
+                    self.started_at = None;
+                    out.push(TtsEvent::Error { id, message: msg });
+                }
             }
             out
         }
@@ -217,6 +331,18 @@ try {
 
     impl Drop for LocalTts {
         fn drop(&mut self) {
+            use std::io::Write;
+            if let Some(mut sin) = self.stdin.take() {
+                let _ = writeln!(sin, "QUIT");
+                let _ = sin.flush();
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -351,16 +477,26 @@ mod tests {
 
     #[test]
     fn parses_tts_worker_events() {
-        assert_eq!(parse_tts_event("READY"), Some(TtsEvent::Ready));
+        assert_eq!(parse_tts_event("READY"), Some(TtsEvent::Ready("sapi".to_string())));
+        assert_eq!(parse_tts_event("READY:piper"), Some(TtsEvent::Ready("piper".to_string())));
+        assert_eq!(parse_tts_event("PONG:7:piper"), Some(TtsEvent::Pong(7, "piper".to_string())));
         assert_eq!(
-            parse_tts_event("STARTED:Hello world\r\n"),
-            Some(TtsEvent::Started("Hello world".to_string()))
+            parse_tts_event("STATUS:sapi:none"),
+            Some(TtsEvent::Status { backend: "sapi".to_string(), voice: "none".to_string() })
         );
-        assert_eq!(parse_tts_event("FINISHED"), Some(TtsEvent::Finished));
-        assert_eq!(parse_tts_event("STOPPED"), Some(TtsEvent::Stopped));
         assert_eq!(
-            parse_tts_event("ERROR: SAPI failed"),
-            Some(TtsEvent::Error("SAPI failed".to_string()))
+            parse_tts_event("STARTED:3:Hello world\r\n"),
+            Some(TtsEvent::Started { id: 3, preview: "Hello world".to_string() })
+        );
+        assert_eq!(
+            parse_tts_event("STARTED:Legacy text"),
+            Some(TtsEvent::Started { id: 0, preview: "Legacy text".to_string() })
+        );
+        assert_eq!(parse_tts_event("FINISHED:3"), Some(TtsEvent::Finished(3)));
+        assert_eq!(parse_tts_event("STOPPED:3"), Some(TtsEvent::Stopped(3)));
+        assert_eq!(
+            parse_tts_event("ERROR:3:SAPI failed"),
+            Some(TtsEvent::Error { id: 3, message: "SAPI failed".to_string() })
         );
         assert_eq!(parse_tts_event("noise line"), None);
         assert_eq!(parse_tts_event(""), None);

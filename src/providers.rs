@@ -91,6 +91,84 @@ pub fn default_free_model(provider: &str) -> &'static str {
     }
 }
 
+/// Explicit per-model capabilities — never infer image/vision support from provider name alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderCapabilities {
+    pub text: bool,
+    pub vision: bool,
+    pub tools: bool,
+    pub streaming: bool,
+    pub local: bool,
+}
+
+pub fn model_capabilities(provider: &str, model: &str) -> ProviderCapabilities {
+    let m = model.trim().to_lowercase();
+    match provider {
+        "gemini" => {
+            let vision = m.starts_with("gemini-2.5-flash")
+                || m.starts_with("gemini-2.0-flash")
+                || m.starts_with("gemini-3.5-flash");
+            ProviderCapabilities { text: true, vision, tools: true, streaming: false, local: false }
+        }
+        "groq" => {
+            // Active free-tier Groq text models (`openai/gpt-oss-*`, `qwen/qwen3.8-27b`) are text-only.
+            ProviderCapabilities { text: true, vision: false, tools: true, streaming: false, local: false }
+        }
+        "openrouter" => {
+            let vision = m.contains("vl") || m.contains("vision") || m.contains("gemma-4");
+            ProviderCapabilities { text: true, vision, tools: true, streaming: false, local: false }
+        }
+        "ollama" => {
+            let vision = m.contains("-vl")
+                || m.contains("vl:")
+                || m.contains("llava")
+                || m.contains("vision")
+                || m.contains("moondream")
+                || m.contains("minicpm-v")
+                || m.contains("bakllava");
+            ProviderCapabilities { text: true, vision, tools: true, streaming: false, local: true }
+        }
+        _ => ProviderCapabilities { text: false, vision: false, tools: false, streaming: false, local: false },
+    }
+}
+
+/// Selects the first configured provider+model explicitly capable of image input.
+pub fn select_vision_provider(
+    primary_provider: &str,
+    primary_model: &str,
+    has_gemini_key: bool,
+    local_only: bool,
+    ollama_vision_model: Option<&str>,
+) -> Option<(&'static str, String)> {
+    // Prefer local Ollama vision when running local-only or explicitly selected with a VL model.
+    if primary_provider == "ollama" {
+        if let Some(om) = ollama_vision_model {
+            if model_capabilities("ollama", om).vision {
+                return Some(("ollama", om.to_string()));
+            }
+        }
+        if model_capabilities("ollama", primary_model).vision {
+            return Some(("ollama", primary_model.to_string()));
+        }
+    }
+    if !local_only && has_gemini_key {
+        let gm = if primary_provider == "gemini" && !primary_model.trim().is_empty() {
+            primary_model.trim()
+        } else {
+            default_free_model("gemini")
+        };
+        if model_capabilities("gemini", gm).vision {
+            return Some(("gemini", gm.to_string()));
+        }
+    }
+    if let Some(om) = ollama_vision_model {
+        if model_capabilities("ollama", om).vision {
+            return Some(("ollama", om.to_string()));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Default)]
 struct ProviderStats {
     requests: u64,
@@ -230,5 +308,27 @@ mod tests {
         assert_eq!(text_waterfall("groq", true, true, false), vec!["groq", "gemini"]);
         assert_eq!(text_waterfall("grok", true, false, true), vec!["groq", "ollama"]);
         assert_eq!(text_waterfall("off", false, false, false), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn negotiates_vision_capabilities_explicitly() {
+        assert!(!model_capabilities("groq", "openai/gpt-oss-20b").vision);
+        assert!(model_capabilities("gemini", "gemini-2.5-flash").vision);
+        assert!(model_capabilities("ollama", "qwen3-vl:2b").vision);
+        assert!(!model_capabilities("ollama", "qwen2.5:1.5b").vision);
+
+        // Text-only Groq with no Gemini and no local VL -> None (never pretend Groq sees images).
+        assert_eq!(select_vision_provider("groq", "openai/gpt-oss-20b", false, false, None), None);
+        // Gemini available -> selects Gemini.
+        assert_eq!(
+            select_vision_provider("groq", "openai/gpt-oss-20b", true, false, None),
+            Some(("gemini", "gemini-2.5-flash".to_string()))
+        );
+        // Local-only skips Gemini even if key exists, uses Ollama VL if present.
+        assert_eq!(
+            select_vision_provider("ollama", "qwen3-vl:2b", true, true, Some("qwen3-vl:2b")),
+            Some(("ollama", "qwen3-vl:2b".to_string()))
+        );
+        assert_eq!(select_vision_provider("groq", "openai/gpt-oss-20b", true, true, None), None);
     }
 }

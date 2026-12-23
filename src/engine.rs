@@ -857,56 +857,12 @@ pub fn cursor_speed_px_per_sec(setting: &str) -> f64 {
     }
 }
 
-fn uia_script_path() -> Option<PathBuf> {
-    let candidates = [
-        std::env::current_dir().ok().map(|d| d.join("scripts").join("uia_bridge.py")),
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|d| d.join("scripts").join("uia_bridge.py"))),
-        Some(crate::settings::data_dir().join("uia_bridge.py")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.exists())
-}
-
-fn run_uia_request(payload: &str) -> Result<String, String> {
-    use std::io::Write;
-    let script = uia_script_path().ok_or_else(|| "scripts/uia_bridge.py not found.".to_string())?;
-    let mut cmd = Command::new("python");
-    cmd.arg("-u")
-        .arg(script)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    create_no_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start UIA bridge: {e}"))?;
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = writeln!(sin, "{payload}");
-    }
-    let out = child.wait_with_output().map_err(|e| format!("UIA bridge failed: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout.is_empty() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "UIA bridge returned empty output.".to_string() } else { err });
-    }
-    Ok(stdout)
-}
-
 pub fn uia_snapshot(max_elements: usize) -> Result<String, String> {
-    let req = serde_json::json!({"cmd": "snapshot", "max_elements": max_elements}).to_string();
-    run_uia_request(&req)
+    crate::uia_worker::snapshot(max_elements)
 }
 
 pub fn uia_invoke(handle: i64, target_id: i64) -> Result<String, String> {
-    let req = serde_json::json!({"cmd": "invoke", "handle": handle, "target_id": target_id}).to_string();
-    let raw = run_uia_request(&req)?;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-        if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-            return Ok(raw);
-        } else {
-            return Err(v.get("error").and_then(|x| x.as_str()).unwrap_or(&raw).to_string());
-        }
-    }
-    Ok(raw)
+    crate::uia_worker::invoke(handle, target_id)
 }
 
 /// Performs one action with real cancellation checks before and during input operations.
@@ -930,6 +886,33 @@ pub fn execute_cancellable(
             text.chars().count(),
             if text.chars().count() == 1 { "" } else { "s" }
         ));
+    }
+    if let Action::TileWindows { app, count } = action {
+        let n = (*count).clamp(1, 6);
+        log(format!("Creating and tiling {n} {app} window(s)"));
+        let resolved = known_app(&app.to_lowercase()).unwrap_or(app.as_str()).to_string();
+        for _ in 0..n {
+            if is_stopped() {
+                return Err("Cancelled while opening windows.".to_string());
+            }
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/C", "start", "", &resolved]);
+            if resolved.to_lowercase().contains("chrome") || resolved.to_lowercase().contains("msedge") {
+                cmd.arg("--new-window");
+            }
+            create_no_window(&mut cmd);
+            let _ = cmd.spawn();
+            thread::sleep(Duration::from_millis(180));
+        }
+        if is_stopped() {
+            return Err("Cancelled before tiling windows.".to_string());
+        }
+        thread::sleep(Duration::from_millis(750));
+        if is_stopped() {
+            return Err("Cancelled before tiling windows.".to_string());
+        }
+        let tiled = win::tile_windows_matching(app, n)?;
+        return Ok(format!("Tiled {tiled} {app} window(s) on screen."));
     }
     let res = execute(action, cursor_speed, log)?;
     if is_stopped() {

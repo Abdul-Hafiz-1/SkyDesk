@@ -1,0 +1,67 @@
+//! Lightweight Chrome DevTools Protocol (CDP) browser automation wrapper.
+//! Uses `scripts/cdp_bridge.py` (Python stdlib + installed `websockets` — no Playwright download).
+//!
+//! Fallback hierarchy: CDP -> UIA -> Win32 -> Tier 2 Vision.
+
+#![allow(dead_code)]
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+
+fn script_path() -> Option<PathBuf> {
+    let candidates = [
+        std::env::current_dir().ok().map(|d| d.join("scripts").join("cdp_bridge.py")),
+        std::env::current_exe().ok().and_then(|e| {
+            e.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .map(|d| d.join("scripts").join("cdp_bridge.py"))
+        }),
+        Some(crate::settings::data_dir().join("cdp_bridge.py")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.exists())
+}
+
+pub fn call(payload: Value) -> Result<Value, String> {
+    let script = script_path().ok_or_else(|| "scripts/cdp_bridge.py not found.".to_string())?;
+    let arg = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("python");
+    cmd.arg("-u").arg(script).arg(arg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("Could not invoke CDP bridge: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "CDP bridge returned empty output.".to_string() } else { err });
+    }
+    serde_json::from_str::<Value>(&stdout).map_err(|e| format!("Bad CDP bridge JSON: {e}"))
+}
+
+pub fn detect() -> Result<Value, String> {
+    call(json!({"cmd": "detect"}))
+}
+
+pub fn navigate(url: &str) -> Result<Value, String> {
+    call(json!({"cmd": "navigate", "url": url}))
+}
+
+pub fn inspect() -> Result<Value, String> {
+    call(json!({"cmd": "inspect"}))
+}
+
+pub fn click(selector: Option<&str>, text: Option<&str>) -> Result<Value, String> {
+    call(json!({
+        "cmd": "click",
+        "selector": selector.unwrap_or(""),
+        "text": text.unwrap_or(""),
+    }))
+}
+
+pub fn fill(selector: &str, value: &str) -> Result<Value, String> {
+    call(json!({"cmd": "fill", "selector": selector, "value": value}))
+}

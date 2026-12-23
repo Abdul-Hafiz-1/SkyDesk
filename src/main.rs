@@ -2,6 +2,7 @@
 
 mod agent;
 mod ai;
+mod browser;
 mod conversation;
 mod cursor_overlay;
 mod diagnostics;
@@ -14,6 +15,7 @@ mod router;
 mod security;
 mod settings;
 mod theme;
+mod uia_worker;
 mod ui;
 mod voice;
 mod win;

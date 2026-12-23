@@ -35,7 +35,7 @@ pub struct ToolResult {
 /// Compact tool schema text injected into the AI system prompt so every provider
 /// shares one normalized tool contract.
 pub fn tool_catalog_prompt() -> &'static str {
-    r#"Available tools (invoke one or more sequentially as JSON):
+    r##"Available tools (invoke one or more sequentially as JSON):
 Desktop & Perception:
 - get_active_window {} -> title of focused window
 - get_open_windows {} -> list of visible window titles
@@ -59,9 +59,17 @@ Applications:
 - open_url {"url": "https://..."}
 - tile_windows {"app": "chrome", "count": 4}
 
+Browser (CDP when debug port reachable — falls back to UIA/Win32):
+- browser_status {} -> detect Edge/Chrome CDP tabs on port 9222
+- browser_navigate {"url": "https://..."} -> navigate & verify URL/title
+- browser_inspect {} -> read URL, title, text preview & interactive DOM elements
+- browser_click {"selector": "#btn"} OR {"text": "Submit"} -> click & verify
+- browser_fill {"selector": "#name", "value": "..."} -> fill & verify value
+
 Information (real zero-cost tools — NEVER guess live facts!):
 - get_weather {"location": "Mangaluru", "day_offset": 0}   (0=today, 1=tomorrow, 2..6=upcoming)
-- search_web {"query": "..."}
+- search_web {"query": "..."} -> multi-source snippets (DuckDuckGo + Wikipedia)
+- fetch_page {"url": "https://..."} -> fetch & extract readable page text (distinct from snippets)
 - get_current_time {}
 
 Files (safe read-only, blocks credentials):
@@ -73,7 +81,7 @@ Response JSON format (NO markdown fences):
 When you need a tool:
 {"thought":"brief reasoning","tool_call":{"name":"get_weather","arguments":{"location":"Mangaluru","day_offset":1}},"final_reply":""}
 When done (or answering directly):
-{"thought":"","tool_call":null,"final_reply":"clear, concise, honest answer based ONLY on observed tool results"}"#
+{"thought":"","tool_call":null,"final_reply":"clear, concise, honest answer based ONLY on observed tool results"}"##
 }
 
 pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
@@ -231,8 +239,19 @@ pub fn execute_tool(
                 Err("type_text requires non-empty `text`.".to_string())
             } else {
                 check_cancelled(cancel)?;
-                win::type_text_cancellable(txt, cancel)
-                    .map(|_| (format!("Typed {} character(s).", txt.chars().count()), true, vec![]))
+                win::type_text_cancellable(txt, cancel).map(|_| {
+                    let probe = crate::uia_worker::read_focused_value();
+                    if let Some(val) = probe {
+                        let matched = val.contains(txt);
+                        if matched {
+                            (format!("Typed {} character(s) (verified via UIA).", txt.chars().count()), true, vec![])
+                        } else {
+                            (format!("Typed {} character(s) (UIA value did not confirm match).", txt.chars().count()), false, vec![])
+                        }
+                    } else {
+                        (format!("Typed {} character(s) (attempted; focused control value not readable for verification).", txt.chars().count()), false, vec![])
+                    }
+                })
             }
         }
         "press_keys" => {
@@ -317,6 +336,52 @@ pub fn execute_tool(
         "search_web" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             info_tools::search_web_info(q).map(|(s, items)| (s, true, items))
+        }
+        "fetch_page" => {
+            let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::fetch_page_text(u).map(|s| (s, true, vec![]))
+        }
+        "browser_status" => crate::browser::detect().and_then(|v| {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            if ok { Ok((s, true, vec![])) } else { Err(s) }
+        }),
+        "browser_navigate" => {
+            let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::navigate(u).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_inspect" => crate::browser::inspect().and_then(|v| {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            if ok { Ok((s, true, vec![])) } else { Err(s) }
+        }),
+        "browser_click" => {
+            let sel = args.get("selector").and_then(|v| v.as_str());
+            let txt = args.get("text").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            crate::browser::click(sel, txt).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_fill" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::fill(sel, val).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
         }
         "get_current_time" => {
             let mut dummy = |_s: String| {};

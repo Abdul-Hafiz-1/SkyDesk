@@ -350,18 +350,61 @@ pub fn ask(prompt: &str, settings: &AppSettings) -> Result<AiPlan, String> {
     Err(crate::security::redact_secrets(&errors.join(" | ")))
 }
 
-/// Tier 2 vision: sends a single on-demand screenshot to Google AI Studio Gemini Free Tier
-/// and expects normalized `0..=1000` coordinates for validated clicking.
+/// Detects an optional locally installed Ollama vision model (e.g. `qwen3-vl:2b`) via `/api/tags`.
+/// Fast timeout (600 ms); returns `None` if Ollama isn't running or has no VL model.
+pub fn detect_local_ollama_vision(settings: &AppSettings) -> Option<String> {
+    let base = if settings.ai_endpoint.trim().is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        settings.ai_endpoint.trim().trim_end_matches('/')
+    };
+    let url = format!("{base}/api/tags");
+    let (status, body) = http::get_text_status(&url, 600).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let models = v.get("models")?.as_array()?;
+    for m in models {
+        if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
+            if providers::model_capabilities("ollama", name).vision {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether any configured/available provider can genuinely understand screenshots.
+pub fn has_vision_capability(settings: &AppSettings) -> bool {
+    let has_gemini = !settings.local_only_mode && !gemini_key(settings).is_empty();
+    if providers::select_vision_provider(&settings.ai_provider, &settings.ai_model, has_gemini, settings.local_only_mode, None).is_some() {
+        return true;
+    }
+    detect_local_ollama_vision(settings).is_some()
+}
+
+/// Tier 2 vision: negotiates an explicitly vision-capable provider (Gemini free tier OR
+/// local Ollama VL model if running) and never treats a text-only provider as vision-capable.
 pub fn ask_with_image(prompt: &str, image_path: &Path, settings: &AppSettings) -> Result<AiPlan, String> {
-    if settings.local_only_mode {
-        return Err("Visual automation is disabled in Local-Only mode.".to_string());
-    }
-    let key = gemini_key(settings);
-    if key.is_empty() {
-        return Err("Add a free Google AI Studio key (Gemini) in Settings to enable visual screen automation.".to_string());
-    }
-    if providers::is_on_cooldown("gemini") {
-        return Err("Gemini free tier is cooling down after a recent rate limit. Please wait a moment.".to_string());
+    let has_gemini = !settings.local_only_mode && !gemini_key(settings).is_empty();
+    let ollama_vl = detect_local_ollama_vision(settings);
+    let Some((provider, model)) = providers::select_vision_provider(
+        &settings.ai_provider,
+        &settings.ai_model,
+        has_gemini,
+        settings.local_only_mode,
+        ollama_vl.as_deref(),
+    ) else {
+        return Err(
+            "No vision-capable AI model is configured. Text-only models (e.g. Groq) cannot inspect images. \
+             Add a free Google AI Studio key (Gemini) in Settings, or start local Ollama with a vision model (e.g. qwen3-vl:2b)."
+                .to_string(),
+        );
+    };
+
+    if providers::is_on_cooldown(provider) {
+        return Err(format!("{provider} is cooling down after a recent rate limit. Please wait a moment."));
     }
     let bytes = std::fs::read(image_path)
         .map_err(|e| format!("Could not read screenshot for vision: {e}"))?;
@@ -370,17 +413,58 @@ pub fn ask_with_image(prompt: &str, image_path: &Path, settings: &AppSettings) -
         "{prompt}\nIf the user wants to click a specific visible element, respond with JSON: \
          {{\"reply\":\"brief description\",\"command\":\"click_at\",\"x\":0-1000,\"y\":0-1000,\"confidence\":0.0-1.0}}"
     );
-    match call_provider("gemini", &vision_prompt, Some(b64), settings) {
+
+    let result = if provider == "ollama" {
+        call_ollama_vision(&model, &vision_prompt, &b64, settings)
+    } else {
+        call_provider(provider, &vision_prompt, Some(b64), settings)
+    };
+    match result {
         Ok(mut plan) => {
-            plan.provider_used = "gemini".to_string();
-            providers::record_success("gemini", 350);
+            plan.provider_used = format!("{provider}:{model}");
+            providers::record_success(provider, 350);
             Ok(plan)
         }
         Err((kind, msg)) => {
-            providers::record_failure("gemini", kind, msg.clone());
+            providers::record_failure(provider, kind, msg.clone());
             Err(crate::security::redact_secrets(&msg))
         }
     }
+}
+
+fn call_ollama_vision(
+    model: &str,
+    prompt: &str,
+    image_b64: &str,
+    settings: &AppSettings,
+) -> Result<AiPlan, (ProviderErrorKind, String)> {
+    let base = if settings.ai_endpoint.trim().is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        settings.ai_endpoint.trim().trim_end_matches('/')
+    };
+    let url = format!("{base}/api/generate");
+    let body = json!({
+        "model": model,
+        "prompt": prompt,
+        "images": [image_b64],
+        "stream": false,
+        "options": { "temperature": 0.1 }
+    });
+    let body_str = serde_json::to_string(&body).map_err(|e| (ProviderErrorKind::InvalidRequest, e.to_string()))?;
+    let (status, resp) = http::post_json_status(&url, None, &body_str, 25_000)
+        .map_err(|e| classify_transport_err(&e))?;
+    if status != 200 {
+        let kind = ProviderErrorKind::from_http_status(status).unwrap_or(ProviderErrorKind::ServerError);
+        return Err((kind, format!("Ollama vision HTTP {status}: {resp}")));
+    }
+    let v: serde_json::Value = serde_json::from_str(&resp)
+        .map_err(|e| (ProviderErrorKind::EmptyResponse, format!("Bad Ollama vision JSON: {e}")))?;
+    let text = v.get("response").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if text.is_empty() {
+        return Err((ProviderErrorKind::EmptyResponse, "Ollama vision returned empty output.".to_string()));
+    }
+    Ok(parse_plan(text))
 }
 
 /// Measures real round-trip latency (ms) against the configured provider.

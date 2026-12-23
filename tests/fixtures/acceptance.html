@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SkyDesk Local Acceptance Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; background: #f4f7fb; color: #162238; }
+    .card { max-width: 520px; background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    input, button { padding: 8px 12px; margin-top: 8px; font-size: 14px; }
+    #status { margin-top: 12px; font-weight: 600; color: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>SkyDesk Fixture</h1>
+    <p>Local-only deterministic page for CDP browser acceptance testing.</p>
+    <label for="name-input">Name:</label><br />
+    <input id="name-input" type="text" placeholder="Type a name" />
+    <br />
+    <button id="submit-btn" type="button">Confirm Name</button>
+    <button id="counter-btn" type="button">Increment</button>
+    <a id="next-link" href="#section-two">Go to Section Two</a>
+    <div id="status">IDLE</div>
+    <div id="counter">0</div>
+  </div>
+  <script>
+    let n = 0;
+    document.getElementById('submit-btn').addEventListener('click', () => {
+      const val = document.getElementById('name-input').value.trim();
+      document.getElementById('status').textContent = val ? `GREETED:${val}` : 'EMPTY';
+    });
+    document.getElementById('counter-btn').addEventListener('click', () => {
+      n += 1;
+      document.getElementById('counter').textContent = String(n);
+    });
+  </script>
+</body>
+</html>
