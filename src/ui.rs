@@ -121,8 +121,15 @@ pub struct SkyDeskApp {
     live: Option<GeminiLiveProcess>,
     live_tool_tx: Sender<(String, String, serde_json::Value)>,
     live_tool_rx: Receiver<(String, String, serde_json::Value)>,
+    live_in_buf: String,
+    live_out_buf: String,
     screen_sched: ScreenScheduler,
+    screen_hint_tx: Sender<(String, String)>,
+    screen_hint_rx: Receiver<(String, String)>,
+    last_uia_hint_window: String,
+    last_uia_hint: String,
     screen_live_active: bool,
+    live_quota_exhausted_until: Option<Instant>,
     voice_state: VoiceState,
     voice_started_at: Option<Instant>,
 
@@ -193,6 +200,7 @@ impl SkyDeskApp {
 
         let (engine_tx, engine_rx) = mpsc::channel();
         let (live_tool_tx, live_tool_rx) = mpsc::channel();
+        let (screen_hint_tx, screen_hint_rx) = mpsc::channel();
         let screenshot = screenshot_path.map(|path| {
             let log_path = path.with_extension("log");
             ScreenshotCfg { path, log_path, frames: 0, requested: false, started: Instant::now() }
@@ -222,8 +230,15 @@ impl SkyDeskApp {
             live: None,
             live_tool_tx,
             live_tool_rx,
+            live_in_buf: String::new(),
+            live_out_buf: String::new(),
             screen_sched: ScreenScheduler::default(),
+            screen_hint_tx,
+            screen_hint_rx,
+            last_uia_hint_window: String::new(),
+            last_uia_hint: String::new(),
             screen_live_active: false,
+            live_quota_exhausted_until: None,
             voice_state: VoiceState::Off,
             voice_started_at: None,
             working: None,
@@ -785,6 +800,27 @@ impl SkyDeskApp {
             return;
         }
         if self.settings.voice_engine == "gemini_live" {
+            // If Gemini Live recently hit its Free-tier quota cap, fall back cleanly to local
+            // Parakeet STT (zero-cost) instead of hammering Google's endpoint.
+            if self
+                .live_quota_exhausted_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                self.set_activity(
+                    ActivityKind::Info,
+                    "Gemini Live quota cooling down — listening locally with Parakeet STT (free).",
+                );
+                self.voice_state = VoiceState::Starting;
+                self.voice_started_at = None;
+                match voice::spawn(ctx.clone(), "parakeet", self.settings.mic_device) {
+                    Ok(proc) => self.voice = Some(proc),
+                    Err(err) => {
+                        self.voice_state = VoiceState::Unavailable;
+                        self.set_activity(ActivityKind::Error, format!("Local Parakeet fallback unavailable — {err}"));
+                    }
+                }
+                return;
+            }
             if self.settings.local_only_mode {
                 self.voice_state = VoiceState::Unavailable;
                 self.set_activity(
@@ -2913,10 +2949,18 @@ impl SkyDeskApp {
                     }
                 }
                 LiveEvent::InputTranscript(text) => {
-                    self.live_caption = Some(text.clone());
+                    // Flush any prior assistant fragment before starting a new user utterance.
+                    if !self.live_out_buf.trim().is_empty() {
+                        let out_full = std::mem::take(&mut self.live_out_buf);
+                        self.conversations.record_assistant(out_full.trim(), None);
+                        self.conversations.save();
+                    }
+                    if !self.live_in_buf.is_empty() {
+                        self.live_in_buf.push(' ');
+                    }
+                    self.live_in_buf.push_str(text.trim());
+                    self.live_caption = Some(self.live_in_buf.clone());
                     self.live_caption_sender = "You (Live)".to_string();
-                    self.conversations.record_user(&text, None);
-                    self.conversations.save();
 
                     // Spoken approval ONLY when a real unexpired pending action exists.
                     if let Some(pending) = self.approvals.active().cloned() {
@@ -2931,18 +2975,43 @@ impl SkyDeskApp {
                             continue;
                         }
                     }
-                    // Event-driven perception: capture 1 fresh screen frame immediately on new spoken instruction!
+                    // Debounced event-driven perception: at most 1 frame per 4.5 s while speaking
+                    // (prevents streaming word chunks from burning 5-10 JPEGs per sentence!).
                     if self.settings.screen_share_enabled && !self.settings.local_only_mode {
-                        self.screen_sched.request_capture_in(0);
+                        self.screen_sched.request_transcript_capture();
                     }
                 }
                 LiveEvent::OutputTranscript(text) => {
-                    self.live_caption = Some(text.clone());
+                    if !self.live_in_buf.trim().is_empty() {
+                        let in_full = std::mem::take(&mut self.live_in_buf);
+                        self.conversations.record_user(in_full.trim(), None);
+                        self.conversations.save();
+                    }
+                    if !self.live_out_buf.is_empty() {
+                        self.live_out_buf.push(' ');
+                    }
+                    self.live_out_buf.push_str(text.trim());
+                    self.live_caption = Some(self.live_out_buf.clone());
                     self.live_caption_sender = "Gemini Live".to_string();
-                    self.conversations.record_assistant(&text, None);
-                    self.conversations.save();
+                }
+                LiveEvent::TurnComplete => {
+                    if !self.live_in_buf.trim().is_empty() {
+                        let in_full = std::mem::take(&mut self.live_in_buf);
+                        self.conversations.record_user(in_full.trim(), None);
+                        self.conversations.save();
+                    }
+                    if !self.live_out_buf.trim().is_empty() {
+                        let out_full = std::mem::take(&mut self.live_out_buf);
+                        self.conversations.record_assistant(out_full.trim(), None);
+                        self.conversations.save();
+                    }
                 }
                 LiveEvent::Interrupted => {
+                    if !self.live_out_buf.trim().is_empty() {
+                        let out_full = std::mem::take(&mut self.live_out_buf);
+                        self.conversations.record_assistant(out_full.trim(), None);
+                        self.conversations.save();
+                    }
                     diagnostics::record(0, "live_interrupted", true, "Playback cleared");
                     self.set_activity(ActivityKind::Info, "Interrupted — listening.");
                 }
@@ -3104,11 +3173,21 @@ impl SkyDeskApp {
                 LiveEvent::QuotaExhausted(detail) => {
                     self.screen_sched.paused_quota = true;
                     self.screen_live_active = false;
-                    let msg = format!("Gemini Live free-tier quota exhausted — stopping voice & screen uploads gracefully (Parakeet/SAPI remain available). {detail}");
+                    self.live_quota_exhausted_until = Some(Instant::now() + Duration::from_secs(300));
+                    if !self.live_out_buf.trim().is_empty() {
+                        let out_full = std::mem::take(&mut self.live_out_buf);
+                        self.conversations.record_assistant(out_full.trim(), None);
+                        self.conversations.save();
+                    }
+                    let msg = format!(
+                        "Gemini Live free-tier quota reached — stopped Live voice & screen uploads (zero-cost guard). Press Mic to continue with free local Parakeet voice + AI. {detail}"
+                    );
                     diagnostics::record(0, "live_quota_exhausted", false, &msg);
                     self.live = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
+                    self.live_caption = Some("Gemini Live free-tier quota reached — tap Mic to switch to local Parakeet voice.".to_string());
+                    self.live_caption_sender = "Quota Guard".to_string();
                     self.set_activity(ActivityKind::Warn, msg);
                 }
                 LiveEvent::FrameAck { frames_sent, mime } => {
@@ -3148,6 +3227,11 @@ impl SkyDeskApp {
     }
 
     fn poll_screen_perception(&mut self) {
+        // Persist completed async UIA coordinate hints until the next snapshot for the same window.
+        while let Ok((win_title, hint)) = self.screen_hint_rx.try_recv() {
+            self.last_uia_hint_window = win_title;
+            self.last_uia_hint = hint;
+        }
         let can_send = self.settings.screen_share_enabled
             && !self.settings.local_only_mode
             && self.live.as_ref().is_some_and(|l| l.state == "listening" || l.state == "speaking");
@@ -3159,6 +3243,27 @@ impl SkyDeskApp {
         self.screen_sched.monitor_index = self.settings.screen_share_monitor;
         match self.screen_sched.poll_next(false) {
             Ok(Some(frame)) => {
+                // Grab a quick warm UIA control coordinate summary on a background thread
+                // so the UI stays 60fps AND the next snapshot has exact (norm_x, norm_y) centers!
+                let mon_clone = frame.monitor.clone();
+                let tx = self.screen_hint_tx.clone();
+                let fg_title = frame.window_title.clone();
+                let live_hint = if !self.last_uia_hint.is_empty() && self.last_uia_hint_window == fg_title {
+                    self.last_uia_hint.clone()
+                } else {
+                    String::new()
+                };
+                if !fg_title.is_empty() && fg_title != "SkyDesk" && fg_title != "SkyDesk Cursor" {
+                    let win_for_tx = fg_title.clone();
+                    thread::spawn(move || {
+                        if let Ok(raw) = crate::uia_worker::snapshot(24) {
+                            let h = crate::screen_perception::format_uia_coord_hint(&raw, &mon_clone, 24);
+                            if !h.is_empty() {
+                                let _ = tx.send((win_for_tx, h));
+                            }
+                        }
+                    });
+                }
                 if let Some(live) = self.live.as_mut() {
                     if let Err(e) = live.send_frame(
                         frame.mime,
@@ -3170,6 +3275,7 @@ impl SkyDeskApp {
                         frame.monitor.y,
                         frame.monitor.width,
                         frame.monitor.height,
+                        &live_hint,
                     ) {
                         diagnostics::record(0, "screen_send_err", false, &e);
                     }

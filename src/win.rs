@@ -463,6 +463,12 @@ mod imp {
         }
         // Hold modifiers, tap the main key(s), release modifiers.
         let is_modifier = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B);
+        if keys.iter().all(|(vk, _)| is_modifier(*vk)) {
+            return Err(
+                "Blocked lone modifier key press (e.g. bare Win key opens Start/Search). Use maximize_window, minimize_window, restore_window, or open_application instead."
+                    .to_string(),
+            );
+        }
         let mut held: Vec<(u8, bool)> = Vec::new();
         for (vk, ext) in keys.iter().copied() {
             if is_modifier(vk) {
@@ -1182,6 +1188,145 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn PostMessageW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> i32;
+        fn IsZoomed(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+    }
+
+    fn is_skydesk_title(title: &str) -> bool {
+        let t = title.trim();
+        t.is_empty() || t == "SkyDesk" || t == "SkyDesk Cursor"
+    }
+
+    /// Resolves the target window for window-control tools.
+    /// When `needle` is empty/None, prefers the foreground window if it is NOT SkyDesk itself,
+    /// otherwise picks the top-most visible non-SkyDesk window.
+    fn resolve_target_window(needle: Option<&str>) -> Option<(Hwnd, String)> {
+        if let Some(raw) = needle.map(str::trim).filter(|s| !s.is_empty()) {
+            let q = raw.to_lowercase();
+            return list_open_windows()
+                .into_iter()
+                .find(|(_, t)| t.to_lowercase().contains(&q))
+                .map(|(h, t)| (h as Hwnd, t));
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let t = window_title(fg);
+            if !is_skydesk_title(&t) {
+                return Some((fg, t));
+            }
+        }
+        list_open_windows()
+            .into_iter()
+            .next()
+            .map(|(h, t)| (h as Hwnd, t))
+    }
+
+    /// Deterministically maximizes a window using `ShowWindow(SW_MAXIMIZE)` — never uses
+    /// fragile `Win+Up` / `Alt+Space` keyboard hacks that can pop open Windows Search.
+    pub fn maximize_window(needle: Option<&str>) -> Result<(String, bool), String> {
+        let Some((hwnd, title)) = resolve_target_window(needle) else {
+            return Err("No target window found to maximize.".to_string());
+        };
+        const SW_MAXIMIZE: i32 = 3;
+        unsafe {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            SetForegroundWindow(hwnd);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                return Ok((format!("Maximized “{title}” (verified)."), true));
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        Ok((format!("Sent maximize to “{title}” (window may not support maximizing)."), false))
+    }
+
+    /// Deterministically minimizes a window using `ShowWindow(SW_MINIMIZE)` and verifies `IsIconic`.
+    pub fn minimize_window(needle: Option<&str>) -> Result<(String, bool), String> {
+        let Some((hwnd, title)) = resolve_target_window(needle) else {
+            return Err("No target window found to minimize.".to_string());
+        };
+        const SW_MINIMIZE: i32 = 6;
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsIconic(hwnd) } != 0 {
+                return Ok((format!("Minimized “{title}” (verified)."), true));
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        Ok((format!("Sent minimize to “{title}” (not confirmed iconic)."), false))
+    }
+
+    /// Deterministically restores a maximized or minimized window via `ShowWindow(SW_RESTORE)`.
+    pub fn restore_window(needle: Option<&str>) -> Result<(String, bool), String> {
+        let Some((hwnd, title)) = resolve_target_window(needle) else {
+            return Err("No target window found to restore.".to_string());
+        };
+        const SW_RESTORE: i32 = 9;
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsZoomed(hwnd) } == 0 && unsafe { IsIconic(hwnd) } == 0 {
+                return Ok((format!("Restored “{title}” (verified)."), true));
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        Ok((format!("Sent restore to “{title}”."), false))
+    }
+
+    /// Deterministically snaps a window to `left`, `right`, `top`, `bottom`, or `center`
+    /// of the primary work area without touching the `Win` key.
+    pub fn snap_window(needle: Option<&str>, side: &str) -> Result<(String, bool), String> {
+        let Some((hwnd, title)) = resolve_target_window(needle) else {
+            return Err("No target window found to snap.".to_string());
+        };
+        let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+        const SPI_GETWORKAREA: u32 = 0x0030;
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut std::ffi::c_void, 0);
+        }
+        let aw = (work.right - work.left).max(400);
+        let ah = (work.bottom - work.top).max(300);
+        let (x, y, w, h) = match side.trim().to_lowercase().as_str() {
+            "left" => (work.left, work.top, aw / 2, ah),
+            "right" => (work.left + aw / 2, work.top, aw - aw / 2, ah),
+            "top" => (work.left, work.top, aw, ah / 2),
+            "bottom" => (work.left, work.top + ah / 2, aw, ah - ah / 2),
+            "center" => {
+                let cw = (aw as f32 * 0.72).round() as i32;
+                let ch = (ah as f32 * 0.76).round() as i32;
+                (work.left + (aw - cw) / 2, work.top + (ah - ch) / 2, cw, ch)
+            }
+            other => {
+                return Err(format!("Unknown snap side “{other}”. Use left, right, top, bottom, or center."));
+            }
+        };
+        const SW_RESTORE: i32 = 9;
+        const SWP_NOZORDER: u32 = 0x0004;
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER);
+            SetForegroundWindow(hwnd);
+        }
+        thread::sleep(Duration::from_millis(80));
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe { GetWindowRect(hwnd, &mut r) } != 0
+            && (r.left - x).abs() <= 24
+            && (r.top - y).abs() <= 24;
+        Ok((
+            format!(
+                "Snapped “{title}” to {side} ({}).",
+                if ok { "verified" } else { "window bounds adjusted" }
+            ),
+            ok,
+        ))
     }
 
     /// Lists visible top-level windows as `(hwnd_isize, title)`, excluding SkyDesk overlays.
@@ -1397,6 +1542,18 @@ mod fallback {
     pub fn press_keys(_spec: &str) -> Result<String, String> {
         Err("Key presses are only available on Windows.".into())
     }
+    pub fn maximize_window(_needle: Option<&str>) -> Result<(String, bool), String> {
+        Err("Window control is only available on Windows.".into())
+    }
+    pub fn minimize_window(_needle: Option<&str>) -> Result<(String, bool), String> {
+        Err("Window control is only available on Windows.".into())
+    }
+    pub fn restore_window(_needle: Option<&str>) -> Result<(String, bool), String> {
+        Err("Window control is only available on Windows.".into())
+    }
+    pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
+        Err("Window control is only available on Windows.".into())
+    }
     pub fn mouse_move_abs(_x: i32, _y: i32) -> Result<(), String> {
         Err("Mouse control is only available on Windows.".into())
     }
@@ -1474,5 +1631,9 @@ mod tests {
             let _ = allow_click_rate(sx, sy);
         }
         assert!(allow_click_rate(sx, sy).is_err());
+
+        // Lone modifier key presses are blocked so Windows Search/Start never pops up accidentally.
+        assert!(press_keys("win").is_err());
+        assert!(press_keys("ctrl+shift").is_err());
     }
 }

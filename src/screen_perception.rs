@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_FRAME_INTERVAL_MS: u64 = 2000;
 pub const DEFAULT_SETTLE_MS: u64 = 350;
-pub const DEFAULT_MAX_FRAME_DIM: u32 = 768;
-pub const DEFAULT_JPEG_QUALITY: u8 = 72;
+pub const DEFAULT_MAX_FRAME_DIM: u32 = 1024;
+pub const DEFAULT_JPEG_QUALITY: u8 = 74;
 pub const DEFAULT_CHANGE_THRESHOLD: f32 = 6.0;
+pub const WINDOW_CHANGE_COOLDOWN_MS: u64 = 2500;
+pub const TRANSCRIPT_CAPTURE_COOLDOWN_MS: u64 = 4500;
 const THUMB_W: usize = 32;
 const THUMB_H: usize = 18;
 
@@ -87,6 +89,56 @@ pub struct ScreenFrame {
     pub monitor: MonitorInfo,
     pub diff_score: f32,
     pub window_title: String,
+    pub uia_hint: String,
+}
+
+/// Converts a UIA snapshot JSON string into a compact coordinate hint list
+/// (`id:Role"Name"@(nx,ny)`) mapped to exact normalized `0..=1000` monitor coordinates,
+/// eliminating visual button-guessing errors on small window buttons/icons.
+pub fn format_uia_coord_hint(uia_json: &str, mon: &MonitorInfo, max_items: usize) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(uia_json) else {
+        return String::new();
+    };
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return String::new();
+    }
+    let Some(elems) = v.get("elements").and_then(|e| e.as_array()) else {
+        return String::new();
+    };
+    if mon.width <= 1 || mon.height <= 1 {
+        return String::new();
+    }
+    let handle = v.get("handle").and_then(|h| h.as_i64()).unwrap_or(0);
+    let mut parts: Vec<String> = Vec::new();
+    for el in elems.iter().take(max_items) {
+        let Some(bounds) = el.get("bounds").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        if bounds.len() != 4 {
+            continue;
+        }
+        let l = bounds[0].as_f64().unwrap_or(0.0);
+        let t = bounds[1].as_f64().unwrap_or(0.0);
+        let r = bounds[2].as_f64().unwrap_or(0.0);
+        let b = bounds[3].as_f64().unwrap_or(0.0);
+        let cx = (l + r) * 0.5;
+        let cy = (t + b) * 0.5;
+        let nx = (((cx - mon.x as f64) / (mon.width - 1) as f64) * 1000.0).round();
+        let ny = (((cy - mon.y as f64) / (mon.height - 1) as f64) * 1000.0).round();
+        if !(0.0..=1000.0).contains(&nx) || !(0.0..=1000.0).contains(&ny) {
+            continue;
+        }
+        let id = el.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+        let role = el.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        let name = el.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let short_name: String = name.chars().take(28).collect();
+        parts.push(format!("#{id} {role} \"{short_name}\"@({nx:.0},{ny:.0})"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("UIA(handle={handle}): {}", parts.join("; "))
+    }
 }
 
 /// Computes target dimensions preserving aspect ratio so `max(w, h) <= max_dim`.
@@ -371,6 +423,8 @@ pub struct ScreenScheduler {
     pub skipped_unchanged: u64,
     pub skipped_sensitive: u64,
     last_window: String,
+    last_window_capture: Option<Instant>,
+    last_transcript_capture: Option<Instant>,
     last_capture: Option<Instant>,
     last_thumb: Option<Vec<u8>>,
     seq: u64,
@@ -392,6 +446,8 @@ impl Default for ScreenScheduler {
             skipped_unchanged: 0,
             skipped_sensitive: 0,
             last_window: String::new(),
+            last_window_capture: None,
+            last_transcript_capture: None,
             last_capture: None,
             last_thumb: None,
             seq: 0,
@@ -405,6 +461,8 @@ impl ScreenScheduler {
         self.last_thumb = None;
         self.pending_event_capture = None;
         self.last_window.clear();
+        self.last_window_capture = None;
+        self.last_transcript_capture = None;
         self.paused_quota = false;
     }
 
@@ -421,12 +479,30 @@ impl ScreenScheduler {
         });
     }
 
+    /// Debounced capture trigger for streaming `inputTranscription` word chunks so a
+    /// single spoken sentence uploads at most 1 snapshot instead of 5-10 frames.
+    pub fn request_transcript_capture(&mut self) -> bool {
+        if let Some(last) = self.last_transcript_capture {
+            if last.elapsed() < Duration::from_millis(TRANSCRIPT_CAPTURE_COOLDOWN_MS) {
+                return false;
+            }
+        }
+        self.last_transcript_capture = Some(Instant::now());
+        self.request_capture_in(0);
+        true
+    }
+
     pub fn poll_next(&mut self, force: bool) -> Result<Option<ScreenFrame>, String> {
         if self.paused_quota && !force {
             return Ok(None);
         }
         let fg = crate::win::foreground_window_title();
-        let window_changed = !fg.is_empty() && fg != self.last_window;
+        let is_own_window = fg == "SkyDesk" || fg == "SkyDesk Cursor";
+        let window_cooldown_ok = self
+            .last_window_capture
+            .map(|t| t.elapsed() >= Duration::from_millis(WINDOW_CHANGE_COOLDOWN_MS))
+            .unwrap_or(true);
+        let window_changed = !fg.is_empty() && !is_own_window && fg != self.last_window && window_cooldown_ok;
 
         let event_due = self
             .pending_event_capture
@@ -452,8 +528,11 @@ impl ScreenScheduler {
             self.pending_event_capture = None;
         }
         self.last_capture = Some(Instant::now());
-        if !fg.is_empty() {
+        if !fg.is_empty() && !is_own_window {
             self.last_window = fg.clone();
+            if window_changed {
+                self.last_window_capture = Some(Instant::now());
+            }
         }
 
         if is_sensitive_window(&fg) {
@@ -477,7 +556,7 @@ impl ScreenScheduler {
                 Some(prev) => thumbnail_diff(prev, &thumb),
                 None => 255.0,
             };
-            if !force && !event_due && !window_changed && diff < self.change_threshold {
+            if !force && !event_due && diff < self.change_threshold {
                 self.skipped_unchanged += 1;
                 return Ok(None);
             }
@@ -495,6 +574,7 @@ impl ScreenScheduler {
                 monitor: mon,
                 diff_score: diff,
                 window_title: fg,
+                uia_hint: String::new(),
             }))
         }
         #[cfg(not(windows))]
@@ -578,5 +658,27 @@ mod tests {
         // Request an immediate event-driven capture (e.g. after a user instruction or tool action).
         sched.request_capture_in(0);
         assert!(sched.pending_event_capture.is_some());
+
+        // Transcript trigger debounces streaming chunks (at most 1 frame per cooldown window).
+        assert!(sched.request_transcript_capture());
+        assert!(!sched.request_transcript_capture());
+    }
+
+    #[test]
+    fn formats_uia_bounds_into_normalized_monitor_coords() {
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.5,
+            primary: true,
+        };
+        let sample = r#"{"ok":true,"handle":42,"elements":[{"id":1,"name":"Maximize","role":"Button","bounds":[1800,0,1860,40]}]}"#;
+        let hint = format_uia_coord_hint(sample, &mon, 10);
+        assert!(hint.contains("handle=42"));
+        assert!(hint.contains("#1 Button \"Maximize\"@(954,19)"), "got: {hint}");
     }
 }

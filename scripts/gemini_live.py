@@ -40,12 +40,14 @@ Structured stdout IPC (JSON Lines only; diagnostics go to stderr):
 """
 
 import argparse
+import array
 import asyncio
 import base64
 import collections
 import ctypes
 import ctypes.wintypes
 import json
+import math
 import os
 import re
 import sys
@@ -70,9 +72,11 @@ SYSTEM_INSTRUCTION = (
     "webpage reading, browser control, and file inspection. "
     "For multi-step requests, ALWAYS call `plan_task` first and update steps with `update_step` as postconditions are verified. "
     "To open a folder (like Downloads/Documents/Desktop), ALWAYS use `open_folder` instead of double-clicking icons! "
+    "To maximize, minimize, restore, or snap a window, ALWAYS call `maximize_window`, `minimize_window`, `restore_window`, or `snap_window` — "
+    "NEVER press Win+Up, Win+Q, Win+S, Win+X, or Alt+Space hotkeys! "
     "For buttons and UI controls, prefer `browser_*` (CDP) or `click(label=...)` / `uia_snapshot` + `uia_invoke` first. "
-    "When targeting by position from a `[Screen snapshot]`, ALWAYS pass normalized coordinates "
-    "`norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
+    "When targeting by position from a `[Screen snapshot]`, prefer any exact `UIA(...)` `(nx,ny)` coordinates included with the snapshot, "
+    "and ALWAYS pass normalized coordinates `norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
     "Never blindly repeat a failed action — inspect the fresh post-action snapshot first. "
     "Never guess live data and never claim an action succeeded unless the tool result "
     "returns ok=true and verified=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
@@ -124,6 +128,42 @@ SKYDESK_TOOL_DECLARATIONS = [
             "type": "OBJECT",
             "properties": {"path": {"type": "STRING"}},
             "required": ["path"],
+        },
+    },
+    {
+        "name": "maximize_window",
+        "description": "Deterministically maximize the active window (or a window matching `title`) via Win32 ShowWindow(SW_MAXIMIZE) and verify IsZoomed. ALWAYS use this instead of pressing hotkeys or guessing the maximize button!",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+        },
+    },
+    {
+        "name": "minimize_window",
+        "description": "Deterministically minimize the active window (or a window matching `title`) via Win32 ShowWindow(SW_MINIMIZE) and verify IsIconic.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+        },
+    },
+    {
+        "name": "restore_window",
+        "description": "Deterministically restore a maximized or minimized window via Win32 ShowWindow(SW_RESTORE).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+        },
+    },
+    {
+        "name": "snap_window",
+        "description": "Snap a window to left, right, top, bottom, or center of the screen without pressing the Win key.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"},
+                "side": {"type": "STRING", "description": "left | right | top | bottom | center"},
+            },
+            "required": ["side"],
         },
     },
     {
@@ -682,6 +722,11 @@ class GeminiLiveWorker:
         self._mic_stream = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._session_task: asyncio.Task | None = None
+        self._ws_send_lock: asyncio.Lock | None = None
+        self._pending_tool_calls: set[str] = set()
+        self._deferred_frame: tuple | None = None
+        self._speech_active = False
+        self._last_voice_ts = 0.0
 
     def set_state(self, state: str, detail: str = "") -> None:
         self.state = state
@@ -752,6 +797,15 @@ class GeminiLiveWorker:
         self._stop_mic()
         self.player.close()
 
+    async def _ws_send(self, payload: dict) -> None:
+        if self.ws is None:
+            raise RuntimeError("WebSocket not connected.")
+        if self._ws_send_lock is None:
+            self._ws_send_lock = asyncio.Lock()
+        raw = json.dumps(payload)
+        async with self._ws_send_lock:
+            await self.ws.send(raw)
+
     async def send_tool_response(self, call_id: str, name: str, result: dict) -> None:
         if self.ws is None:
             emit({"event": "error", "detail": f"Cannot return tool_result for {name}: WebSocket not connected."})
@@ -767,7 +821,15 @@ class GeminiLiveWorker:
                 ]
             }
         }
-        await self.ws.send(json.dumps(msg))
+        await self._ws_send(msg)
+        self._pending_tool_calls.discard(call_id)
+        if not self._pending_tool_calls and self._deferred_frame is not None:
+            deferred = self._deferred_frame
+            self._deferred_frame = None
+            try:
+                await self.send_frame(*deferred)
+            except Exception as exc:
+                log_err(f"deferred frame send failed: {exc}")
 
     async def send_frame(
         self,
@@ -780,15 +842,22 @@ class GeminiLiveWorker:
         desktop_y: int = 0,
         desktop_w: int = 0,
         desktop_h: int = 0,
+        uia_hint: str = "",
     ) -> None:
         """Sends a resized screen frame into the live session via the verified
         `clientContent.turns[].parts[].inlineData` path (`turnComplete: false`)
-        with exact physical desktop geometry so coordinates never drift."""
+        with exact physical desktop geometry and optional UIA center coords."""
         if self.screen_paused:
             emit({"event": "frame_error", "detail": "Screen frame uploads paused (quota/error guard)."})
             return
         if self.ws is None:
             emit({"event": "frame_error", "detail": "Not connected to Gemini Live."})
+            return
+        # Never interleave clientContent between an unanswered toolCall and its toolResponse.
+        if self._pending_tool_calls:
+            self._deferred_frame = (
+                mime, data_b64, window_title, frame_w, frame_h, desktop_x, desktop_y, desktop_w, desktop_h, uia_hint
+            )
             return
         parts_meta = []
         if window_title:
@@ -801,6 +870,8 @@ class GeminiLiveWorker:
                 f"(ALWAYS pass norm_x 0..1000, norm_y 0..1000 — Rust maps to exact physical pixels)"
             )
         note = f"[Screen snapshot | {' | '.join(parts_meta)}]" if parts_meta else "[Screen snapshot]"
+        if uia_hint:
+            note += f"\n{uia_hint}"
         msg = {
             "clientContent": {
                 "turns": [
@@ -815,7 +886,7 @@ class GeminiLiveWorker:
                 "turnComplete": False,
             }
         }
-        await self.ws.send(json.dumps(msg))
+        await self._ws_send(msg)
         self.frames_sent += 1
         emit({"event": "frame_ack", "frames_sent": self.frames_sent, "mime": mime})
 
@@ -828,7 +899,7 @@ class GeminiLiveWorker:
                 "turnComplete": True,
             }
         }
-        await self.ws.send(json.dumps(msg))
+        await self._ws_send(msg)
 
     def interrupt(self) -> None:
         self.player.clear()
@@ -925,13 +996,46 @@ class GeminiLiveWorker:
                 self.set_state("stopped", "Session ended")
 
     async def _pump_loops(self, ws) -> None:
+        # Lightweight stdlib RMS silence gate (zero numpy) to avoid burning Free-tier
+        # audio quota streaming 1.92 MB/min of silent PCM when the user isn't speaking.
+        def audio_rms_int16(chunk: bytes) -> float:
+            if len(chunk) < 2:
+                return 0.0
+            samples = array.array("h")
+            samples.frombytes(chunk[: len(chunk) - (len(chunk) % 2)])
+            if not samples:
+                return 0.0
+            acc = 0.0
+            for s in samples:
+                acc += float(s) * float(s)
+            return math.sqrt(acc / len(samples))
+
         async def send_audio():
+            VOICE_RMS_THRESHOLD = 280.0
+            HANGOVER_SECS = 1.25
             while not self.stop_event.is_set():
                 try:
                     chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.25)
                 except asyncio.TimeoutError:
+                    if self._speech_active and (time.monotonic() - self._last_voice_ts) >= HANGOVER_SECS:
+                        self._speech_active = False
+                        try:
+                            await self._ws_send({"realtimeInput": {"audioStreamEnd": True}})
+                        except Exception:
+                            pass
                     continue
                 if self.muted:
+                    continue
+                now = time.monotonic()
+                rms = audio_rms_int16(chunk)
+                if rms >= VOICE_RMS_THRESHOLD:
+                    self._speech_active = True
+                    self._last_voice_ts = now
+                elif not self._speech_active:
+                    continue
+                elif (now - self._last_voice_ts) >= HANGOVER_SECS:
+                    self._speech_active = False
+                    await self._ws_send({"realtimeInput": {"audioStreamEnd": True}})
                     continue
                 msg = {
                     "realtimeInput": {
@@ -943,67 +1047,76 @@ class GeminiLiveWorker:
                         ]
                     }
                 }
-                await ws.send(json.dumps(msg))
+                await self._ws_send(msg)
 
         async def recv_server():
-            async for raw in ws:
-                if self.stop_event.is_set():
-                    break
-                msg = json.loads(raw)
+            try:
+                async for raw in ws:
+                    if self.stop_event.is_set():
+                        break
+                    msg = json.loads(raw)
 
-                if "goAway" in msg:
-                    log_err("server sent goAway; will reconnect with resumption handle")
-                    break
+                    if "goAway" in msg:
+                        log_err(f"server sent goAway ({msg['goAway']}); will reconnect with resumption handle")
+                        break
 
-                if "sessionResumptionUpdate" in msg:
-                    upd = msg["sessionResumptionUpdate"]
-                    if upd.get("resumable") and upd.get("newHandle"):
-                        self.resume_handle = upd["newHandle"]
-                        emit({"event": "resumption_updated", "resumable": True})
+                    if "sessionResumptionUpdate" in msg:
+                        upd = msg["sessionResumptionUpdate"]
+                        if upd.get("resumable") and upd.get("newHandle"):
+                            self.resume_handle = upd["newHandle"]
+                            emit({"event": "resumption_updated", "resumable": True})
 
-                if "toolCall" in msg:
-                    for fc in msg["toolCall"].get("functionCalls", []):
+                    if "toolCall" in msg:
+                        for fc in msg["toolCall"].get("functionCalls", []):
+                            cid = fc.get("id", "")
+                            if cid:
+                                self._pending_tool_calls.add(cid)
+                            emit({
+                                "event": "tool_call",
+                                "call_id": cid,
+                                "name": fc.get("name", ""),
+                                "args": fc.get("args", {}),
+                            })
+
+                    if "serverContent" in msg:
+                        sc = msg["serverContent"]
+                        if sc.get("interrupted"):
+                            self.interrupt()
+                        if "inputTranscription" in sc:
+                            t = (sc["inputTranscription"].get("text") or "").strip()
+                            if t:
+                                emit({"event": "input_transcript", "text": t})
+                        if "outputTranscription" in sc:
+                            t = (sc["outputTranscription"].get("text") or "").strip()
+                            if t:
+                                emit({"event": "output_transcript", "text": t})
+                        if "modelTurn" in sc:
+                            for part in sc["modelTurn"].get("parts", []):
+                                inline = part.get("inlineData") or {}
+                                mime = (inline.get("mimeType") or "").lower()
+                                data_b64 = inline.get("data")
+                                if data_b64 and "audio/pcm" in mime:
+                                    self.player.push(base64.b64decode(data_b64))
+                                    if self.state != "speaking":
+                                        self.set_state("speaking", "Gemini Live speaking")
+                                elif "text" in part and part["text"]:
+                                    emit({"event": "output_transcript", "text": part["text"]})
+                        if sc.get("turnComplete"):
+                            emit({"event": "turn_complete"})
+                            if not self.player.active and self.state == "speaking":
+                                self.set_state("listening", "Ready")
+
+                    if "usageMetadata" in msg:
+                        um = msg["usageMetadata"]
                         emit({
-                            "event": "tool_call",
-                            "call_id": fc.get("id", ""),
-                            "name": fc.get("name", ""),
-                            "args": fc.get("args", {}),
+                            "event": "usage",
+                            "total_tokens": um.get("totalTokenCount", 0),
                         })
-
-                if "serverContent" in msg:
-                    sc = msg["serverContent"]
-                    if sc.get("interrupted"):
-                        self.interrupt()
-                    if "inputTranscription" in sc:
-                        t = (sc["inputTranscription"].get("text") or "").strip()
-                        if t:
-                            emit({"event": "input_transcript", "text": t})
-                    if "outputTranscription" in sc:
-                        t = (sc["outputTranscription"].get("text") or "").strip()
-                        if t:
-                            emit({"event": "output_transcript", "text": t})
-                    if "modelTurn" in sc:
-                        for part in sc["modelTurn"].get("parts", []):
-                            inline = part.get("inlineData") or {}
-                            mime = (inline.get("mimeType") or "").lower()
-                            data_b64 = inline.get("data")
-                            if data_b64 and "audio/pcm" in mime:
-                                self.player.push(base64.b64decode(data_b64))
-                                if self.state != "speaking":
-                                    self.set_state("speaking", "Gemini Live speaking")
-                            elif "text" in part and part["text"]:
-                                emit({"event": "output_transcript", "text": part["text"]})
-                    if sc.get("turnComplete"):
-                        emit({"event": "turn_complete"})
-                        if not self.player.active and self.state == "speaking":
-                            self.set_state("listening", "Ready")
-
-                if "usageMetadata" in msg:
-                    um = msg["usageMetadata"]
-                    emit({
-                        "event": "usage",
-                        "total_tokens": um.get("totalTokenCount", 0),
-                    })
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                reason = redact(str(getattr(exc, "reason", "") or exc))
+                log_err(f"recv_server closed code={code} reason={reason}")
+                raise RuntimeError(f"WS closed (code={code}): {reason}") from exc
 
         async def watchdog():
             while not self.stop_event.is_set():
@@ -1094,6 +1207,7 @@ class GeminiLiveWorker:
                     int(req.get("desktop_y", 0)),
                     int(req.get("desktop_w", 0)),
                     int(req.get("desktop_h", 0)),
+                    str(req.get("uia_hint", "")),
                 )
                 emit({"event": "ack", "id": req_id, "ok": True, "frames_sent": self.frames_sent})
             elif cmd == "tool_result":

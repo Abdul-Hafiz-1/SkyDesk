@@ -225,12 +225,19 @@ mod imp {
     }
 
     /// Signed distance to the rounded-triangle Skydive virtual cursor (matches reference crop).
-    /// Hotspot apex sits at (0, 0) pointing up-left.
-    fn cursor_sdf(px: f32, py: f32, scale: f32) -> f32 {
+    /// Calibrated so the exact outer dark tip of the pointer sits at `(0.0, 0.0)` (= `(HOT_X, HOT_Y)`).
+    pub(crate) fn cursor_sdf(px: f32, py: f32, scale: f32) -> f32 {
         let x = px / scale;
         let y = py / scale;
-        // Asymmetric chunky triangle pointer pointing up-left.
-        let v = [(3.0_f32, 3.0_f32), (21.0_f32, 11.5_f32), (10.5_f32, 22.0_f32)];
+        let r = 2.4_f32;
+        // Shift vertex 0 to (r / sqrt(2), r / sqrt(2)) so subtracting rounding radius `r`
+        // lands the exact pointer apex cleanly at (0.0, 0.0) with zero diagonal offset!
+        let apex = r * std::f32::consts::FRAC_1_SQRT_2; // ~1.697
+        let v = [
+            (apex, apex),
+            (apex + 18.0_f32, apex + 8.5_f32),
+            (apex + 7.5_f32, apex + 19.0_f32),
+        ];
         let d0 = dist_seg(x, y, v[0].0, v[0].1, v[1].0, v[1].1);
         let d1 = dist_seg(x, y, v[1].0, v[1].1, v[2].0, v[2].1);
         let d2 = dist_seg(x, y, v[2].0, v[2].1, v[0].0, v[0].1);
@@ -246,8 +253,7 @@ mod imp {
         let has_pos = s0 > 0.0 || s1 > 0.0 || s2 > 0.0;
         let inside = !(has_neg && has_pos);
         let sd = if inside { -d } else { d };
-        // Soft rounded corners (subtract rounding radius 2.6 px).
-        (sd - 2.6) * scale
+        (sd - r) * scale
     }
 
     fn blend_pixel(dst: &mut u32, r: f32, g: f32, b: f32, a: f32) {
@@ -553,5 +559,17 @@ mod imp {
                 ReleaseDC(ptr::null_mut(), screen_dc);
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::imp::cursor_sdf;
+
+    #[test]
+    fn cursor_apex_sits_at_exact_hotspot_origin() {
+        assert!(cursor_sdf(0.0, 0.0, 1.0).abs() < 0.05, "pointer tip edge must lie squarely at (0,0)");
+        assert!(cursor_sdf(4.0, 4.0, 1.0) < -1.0, "interior down-right of tip must be inside pointer");
+        assert!(cursor_sdf(-1.5, -1.5, 1.0) > 1.5, "up-left of hotspot must be outside pointer");
     }
 }

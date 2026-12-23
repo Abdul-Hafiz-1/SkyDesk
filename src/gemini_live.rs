@@ -208,6 +208,7 @@ impl GeminiLiveProcess {
         desktop_y: i32,
         desktop_w: i32,
         desktop_h: i32,
+        uia_hint: &str,
     ) -> Result<u64, String> {
         self.send_json(json!({
             "cmd": "send_frame",
@@ -220,6 +221,7 @@ impl GeminiLiveProcess {
             "desktop_y": desktop_y,
             "desktop_w": desktop_w,
             "desktop_h": desktop_h,
+            "uia_hint": uia_hint,
         }))
     }
 

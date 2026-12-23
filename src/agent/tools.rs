@@ -81,6 +81,10 @@ Input (full virtual-desktop coordinates, multi-monitor & DPI safe):
 Applications:
 - open_application {"app": "chrome"} -> launches & verifies window appeared
 - open_folder {"path": "Downloads"} -> opens directory directly in File Explorer & verifies window appeared (prefer this over double-clicking folders!)
+- maximize_window {"title": ""} -> deterministically maximizes active (or matching) window via Win32 ShowWindow & verifies IsZoomed (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
+- minimize_window {"title": ""} -> deterministically minimizes active (or matching) window & verifies IsIconic
+- restore_window {"title": ""} -> restores a maximized/minimized window & verifies
+- snap_window {"title": "", "side": "left|right|top|bottom|center"} -> snaps window without touching Win key
 - switch_application {"title": "chrome"} -> focuses matching window
 - close_application {"title": "notepad"} -> sends ordinary WM_CLOSE (safe; app handles unsaved prompts) & verifies closed
 - open_url {"url": "https://..."}
@@ -208,6 +212,10 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "press_keys"
             | "open_application"
             | "open_folder"
+            | "maximize_window"
+            | "minimize_window"
+            | "restore_window"
+            | "snap_window"
             | "switch_application"
             | "close_application"
             | "uia_invoke"
@@ -601,6 +609,27 @@ pub fn execute_tool(
                 Err(format!("No open window matching “{title}” was found."))
             }
         }
+        "maximize_window" => {
+            let title = args.get("title").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            win::maximize_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+        }
+        "minimize_window" => {
+            let title = args.get("title").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            win::minimize_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+        }
+        "restore_window" => {
+            let title = args.get("title").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            win::restore_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+        }
+        "snap_window" => {
+            let title = args.get("title").and_then(|v| v.as_str());
+            let side = args.get("side").and_then(|v| v.as_str()).unwrap_or("left");
+            check_cancelled(cancel)?;
+            win::snap_window(title, side).map(|(msg, ver)| (msg, ver, vec![]))
+        }
         "close_application" => {
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
             match win::close_window(title) {
@@ -850,6 +879,7 @@ mod tests {
         assert!(needs_post_action_observation("click"));
         assert!(needs_post_action_observation("scroll"));
         assert!(needs_post_action_observation("open_folder"));
+        assert!(needs_post_action_observation("maximize_window"));
         assert!(!needs_post_action_observation("get_current_time"));
     }
 }
