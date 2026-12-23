@@ -68,6 +68,10 @@ SYSTEM_INSTRUCTION = (
     "You are SkyDesk, a concise, helpful, honest Windows desktop voice assistant. "
     "Use the provided tools for real desktop actions, current weather, web search, "
     "webpage reading, browser control, and file inspection. "
+    "For buttons and UI controls, always prefer `click(label=...)` or `uia_snapshot` + `uia_invoke` first. "
+    "When passing pixel coordinates to `click`/`move_mouse`/`drag` from a `[Screen snapshot]`, "
+    "ALWAYS use the FULL `desktop` pixel range stated in that snapshot (e.g. 0..1919 x 0..1079 plus offset), "
+    "NEVER the resized 768px preview image dimensions. "
     "Never guess live data and never claim an action succeeded unless the tool result "
     "returns ok=true. If a tool reports AWAITING_CONFIRMATION, ask the user clearly "
     "for confirmation before retrying."
@@ -637,17 +641,38 @@ class GeminiLiveWorker:
         }
         await self.ws.send(json.dumps(msg))
 
-    async def send_frame(self, mime: str, data_b64: str, window_title: str = "") -> None:
+    async def send_frame(
+        self,
+        mime: str,
+        data_b64: str,
+        window_title: str = "",
+        frame_w: int = 0,
+        frame_h: int = 0,
+        desktop_x: int = 0,
+        desktop_y: int = 0,
+        desktop_w: int = 0,
+        desktop_h: int = 0,
+    ) -> None:
         """Sends a resized screen frame into the live session via the verified
         `clientContent.turns[].parts[].inlineData` path (`turnComplete: false`)
-        so Gemini retains visual context silently without interrupting audio."""
+        with exact physical desktop geometry so coordinates never drift."""
         if self.screen_paused:
             emit({"event": "frame_error", "detail": "Screen frame uploads paused (quota/error guard)."})
             return
         if self.ws is None:
             emit({"event": "frame_error", "detail": "Not connected to Gemini Live."})
             return
-        note = f"[Screen snapshot | window: {window_title}]" if window_title else "[Screen snapshot]"
+        parts_meta = []
+        if window_title:
+            parts_meta.append(f"window: {window_title}")
+        if frame_w > 0 and frame_h > 0:
+            parts_meta.append(f"frame: {frame_w}x{frame_h}")
+        if desktop_w > 0 and desktop_h > 0:
+            parts_meta.append(
+                f"desktop: {desktop_w}x{desktop_h} at offset {desktop_x},{desktop_y} "
+                f"(use desktop pixels {desktop_x}..{desktop_x + desktop_w - 1} x {desktop_y}..{desktop_y + desktop_h - 1})"
+            )
+        note = f"[Screen snapshot | {' | '.join(parts_meta)}]" if parts_meta else "[Screen snapshot]"
         msg = {
             "clientContent": {
                 "turns": [
@@ -935,6 +960,12 @@ class GeminiLiveWorker:
                     str(req.get("mime", "image/jpeg")),
                     str(req.get("data", "")),
                     str(req.get("window", "")),
+                    int(req.get("frame_w", 0)),
+                    int(req.get("frame_h", 0)),
+                    int(req.get("desktop_x", 0)),
+                    int(req.get("desktop_y", 0)),
+                    int(req.get("desktop_w", 0)),
+                    int(req.get("desktop_h", 0)),
                 )
                 emit({"event": "ack", "id": req_id, "ok": True, "frames_sent": self.frames_sent})
             elif cmd == "tool_result":

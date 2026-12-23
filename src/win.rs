@@ -392,6 +392,20 @@ mod imp {
         BLOCKED.iter().any(|k| low.contains(k))
     }
 
+    /// Enables Per-Monitor DPI Awareness v2 so `GetSystemMetrics`, `BitBlt`, `SetCursorPos`,
+    /// UIA rectangles, and the virtual cursor overlay all share identical physical desktop pixels
+    /// on 125%/150%/200% Windows 11 displays.
+    pub fn enable_per_monitor_dpi_aware() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        }
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
     /// System DPI scale factor (e.g. 1.0 = 96 DPI, 1.25 = 120 DPI, 1.5 = 144 DPI).
     pub fn dpi_scale() -> f32 {
         #[link(name = "user32")]
@@ -1181,6 +1195,7 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 mod fallback {
+    pub fn enable_per_monitor_dpi_aware() {}
     pub fn type_text(_text: &str) -> Result<(), String> {
         Err("Desktop typing is only available on Windows.".into())
     }

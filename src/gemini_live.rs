@@ -196,12 +196,30 @@ impl GeminiLiveProcess {
         self.send_json(json!({"cmd": "send_text", "text": text}))
     }
 
-    pub fn send_frame(&mut self, mime: &str, data_b64: &str, window_title: &str) -> Result<u64, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_frame(
+        &mut self,
+        mime: &str,
+        data_b64: &str,
+        window_title: &str,
+        frame_w: u32,
+        frame_h: u32,
+        desktop_x: i32,
+        desktop_y: i32,
+        desktop_w: i32,
+        desktop_h: i32,
+    ) -> Result<u64, String> {
         self.send_json(json!({
             "cmd": "send_frame",
             "mime": mime,
             "data": data_b64,
             "window": window_title,
+            "frame_w": frame_w,
+            "frame_h": frame_h,
+            "desktop_x": desktop_x,
+            "desktop_y": desktop_y,
+            "desktop_w": desktop_w,
+            "desktop_h": desktop_h,
         }))
     }
 

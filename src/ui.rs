@@ -2920,7 +2920,17 @@ impl SkyDeskApp {
         match self.screen_sched.poll_next(false) {
             Ok(Some(frame)) => {
                 if let Some(live) = self.live.as_mut() {
-                    if let Err(e) = live.send_frame(frame.mime, &frame.base64, &frame.window_title) {
+                    if let Err(e) = live.send_frame(
+                        frame.mime,
+                        &frame.base64,
+                        &frame.window_title,
+                        frame.width,
+                        frame.height,
+                        frame.monitor.x,
+                        frame.monitor.y,
+                        frame.monitor.width,
+                        frame.monitor.height,
+                    ) {
                         diagnostics::record(0, "screen_send_err", false, &e);
                     }
                 }

@@ -57,6 +57,7 @@ fn resolve_path(raw: String) -> PathBuf {
 }
 
 fn main() {
+    win::enable_per_monitor_dpi_aware();
     let screenshot = parse_screenshot_arg();
     let shot_mode = screenshot.is_some();
 
@@ -86,7 +87,9 @@ fn main() {
             .with_taskbar(false);
     } else {
         let (sw, _sh) = win::screen_size();
-        let x = ((sw as f32 / 1.0 - ui::COMPACT_W) * 0.5).max(16.0);
+        let scale = win::dpi_scale().max(1.0);
+        let logical_w = sw as f32 / scale;
+        let x = ((logical_w - ui::COMPACT_W) * 0.5).max(16.0);
         viewport = viewport.with_position([x, 6.0]);
     }
 
