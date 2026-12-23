@@ -366,21 +366,136 @@ mod imp {
         Ok(format!("Pressed {}.", tokens.join(" + ")))
     }
 
-    pub fn mouse_move_abs(x: i32, y: i32) -> Result<(), String> {
-        let (sw, sh) = screen_size();
-        if sw <= 0 || sh <= 0 {
-            return Err("The screen size is unavailable.".to_string());
+    /// Blocks accidental capture/automation inside password managers, credential prompts,
+    /// sign-in screens, and private browsing windows.
+    pub fn is_sensitive_title(title: &str) -> bool {
+        let low = title.trim().to_lowercase();
+        if low.is_empty() {
+            return false;
         }
-        if x < 0 || y < 0 || x >= sw || y >= sh {
+        const BLOCKED: &[&str] = &[
+            "1password",
+            "bitwarden",
+            "keepass",
+            "lastpass",
+            "dashlane",
+            "windows security",
+            "credential",
+            "enter password",
+            "sign in",
+            "log in",
+            "inprivate",
+            "incognito",
+            "private browsing",
+            "keychain",
+        ];
+        BLOCKED.iter().any(|k| low.contains(k))
+    }
+
+    /// System DPI scale factor (e.g. 1.0 = 96 DPI, 1.25 = 120 DPI, 1.5 = 144 DPI).
+    pub fn dpi_scale() -> f32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDpiForSystem() -> u32;
+        }
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi >= 72 && dpi <= 480 {
+            dpi as f32 / 96.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Validates coordinates against the full multi-monitor virtual desktop (supports negative offsets).
+    pub fn validate_virtual_point(x: i32, y: i32) -> Result<(i32, i32), String> {
+        let (vx, vy, vw, vh) = virtual_screen_rect();
+        if vw <= 0 || vh <= 0 {
+            return Err("Virtual screen size unavailable.".to_string());
+        }
+        if x < vx || y < vy || x >= vx + vw || y >= vy + vh {
             return Err(format!(
-                "Point {},{} is outside the primary screen ({}×{}).",
-                x, y, sw, sh
+                "Point {},{} is outside the virtual desktop ({},{} to {},{}).",
+                x, y, vx, vy, vx + vw - 1, vy + vh - 1
             ));
         }
+        Ok((x, y))
+    }
+
+    /// Protects against unintended rapid repeated clicks at the exact same spot.
+    static CLICK_HISTORY: std::sync::OnceLock<std::sync::Mutex<Vec<(std::time::Instant, i32, i32)>>> =
+        std::sync::OnceLock::new();
+
+    pub fn allow_click_rate(x: i32, y: i32) -> Result<(), String> {
+        let hist = CLICK_HISTORY.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut g = hist.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        g.retain(|(t, _, _)| now.duration_since(*t) < Duration::from_millis(1500));
+        let same_spot = g
+            .iter()
+            .filter(|(_, px, py)| (px - x).abs() <= 4 && (py - y).abs() <= 4)
+            .count();
+        if same_spot >= 5 {
+            return Err(format!(
+                "Blocked repeated rapid click spam at {x},{y} ({same_spot} clicks in 1.5 s)."
+            ));
+        }
+        g.push((now, x, y));
+        Ok(())
+    }
+
+    pub fn mouse_move_abs(x: i32, y: i32) -> Result<(), String> {
+        validate_virtual_point(x, y)?;
+        crate::input_monitor::mark_self_input();
         unsafe {
             SetCursorPos(x, y);
         }
         Ok(())
+    }
+
+    /// Cancellable drag-and-drop across the full multi-monitor virtual desktop.
+    /// Always releases the left mouse button on exit or cancellation.
+    pub fn drag_cancellable(
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, String> {
+        validate_virtual_point(start_x, start_y)?;
+        validate_virtual_point(end_x, end_y)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+            return Err("Drag cancelled before starting.".to_string());
+        }
+        crate::input_monitor::mark_self_input();
+        unsafe {
+            SetCursorPos(start_x, start_y);
+            thread::sleep(Duration::from_millis(40));
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        }
+        let steps = 16;
+        let mut aborted = false;
+        for i in 1..=steps {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+                aborted = true;
+                break;
+            }
+            let p = cursor_ease_smoothstep(i as f64 / steps as f64);
+            let x = (start_x as f64 + (end_x - start_x) as f64 * p).round() as i32;
+            let y = (start_y as f64 + (end_y - start_y) as f64 * p).round() as i32;
+            crate::input_monitor::mark_self_input();
+            unsafe {
+                SetCursorPos(x, y);
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        unsafe {
+            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        }
+        if aborted {
+            Err("Drag cancelled mid-motion (mouse button released safely).".to_string())
+        } else {
+            Ok(format!("Dragged from {start_x},{start_y} to {end_x},{end_y}."))
+        }
     }
 
     /// Moves the pointer to an absolute screen coordinate using the recovered ordinary-move
@@ -721,10 +836,8 @@ mod imp {
         px_per_sec: f64,
         restore_physical: bool,
     ) -> Result<String, String> {
-        let (sw, sh) = screen_size();
-        if sw <= 0 || sh <= 0 || x < 0 || y < 0 || x >= sw || y >= sh {
-            return Err(format!("Point {},{} is outside the primary screen ({sw}×{sh}).", x, y));
-        }
+        validate_virtual_point(x, y)?;
+        allow_click_rate(x, y)?;
         let (orig_x, orig_y) = cursor_pos();
         crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::MoveTo { x, y, px_per_sec });
         let dist = (((x - orig_x) as f64).powi(2) + ((y - orig_y) as f64).powi(2)).sqrt();
@@ -732,12 +845,17 @@ mod imp {
         if wait_ns > 0 {
             thread::sleep(Duration::from_nanos(wait_ns));
         }
+        if crate::security::is_killed() {
+            return Err("Cancelled before click.".to_string());
+        }
         crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::Click { x, y });
+        crate::input_monitor::mark_self_input();
         unsafe {
             SetCursorPos(x, y);
         }
         let res = click(button, count)?;
         if restore_physical {
+            crate::input_monitor::mark_self_input();
             unsafe {
                 SetCursorPos(orig_x, orig_y);
             }
@@ -1121,5 +1239,30 @@ mod tests {
         assert!(norm_to_screen(1001.0, 500.0, Some(0.9)).is_err());
         assert!(norm_to_screen(f64::NAN, 100.0, Some(0.9)).is_err());
         assert!(norm_to_screen(500.0, 500.0, Some(0.2)).is_err());
+    }
+
+    #[test]
+    fn validates_virtual_desktop_dpi_and_sensitive_titles() {
+        let (vx, vy, vw, vh) = virtual_screen_rect();
+        assert!(vw > 0 && vh > 0);
+        assert!(validate_virtual_point(vx, vy).is_ok());
+        assert!(validate_virtual_point(vx + vw - 1, vy + vh - 1).is_ok());
+        assert!(validate_virtual_point(vx - 1, vy).is_err());
+        assert!(validate_virtual_point(vx + vw, vy).is_err());
+
+        let scale = dpi_scale();
+        assert!(scale >= 0.75 && scale <= 5.0);
+
+        assert!(is_sensitive_title("Bitwarden"));
+        assert!(is_sensitive_title("Windows Security"));
+        assert!(!is_sensitive_title("Calculator"));
+
+        // Click spam guard blocks 6th rapid click at identical coordinate.
+        let sx = vx + 123;
+        let sy = vy + 123;
+        for _ in 0..5 {
+            let _ = allow_click_rate(sx, sy);
+        }
+        assert!(allow_click_rate(sx, sy).is_err());
     }
 }

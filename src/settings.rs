@@ -51,6 +51,12 @@ pub struct AppSettings {
     pub voice_engine: String,
     /// Maximum Gemini Live session duration in minutes (1..=60).
     pub gemini_live_max_minutes: u32,
+    /// Continuous live screen awareness (default false for privacy; user toggles on).
+    pub screen_share_enabled: bool,
+    /// Screenshot interval in milliseconds (default 2000 ms = 1 frame every 2s).
+    pub screen_share_interval_ms: u64,
+    /// Selected monitor index (0 = primary/first display).
+    pub screen_share_monitor: usize,
     /// Optional microphone device index (None = system default).
     pub mic_device: Option<i32>,
     /// Offline local TTS enabled (Piper TTS).
@@ -94,6 +100,9 @@ impl Default for AppSettings {
             human_yield: true,
             voice_engine: "parakeet".to_string(),
             gemini_live_max_minutes: 60,
+            screen_share_enabled: false,
+            screen_share_interval_ms: 2000,
+            screen_share_monitor: 0,
             mic_device: None,
             tts_enabled: false,
             confirm_risky_actions: true,

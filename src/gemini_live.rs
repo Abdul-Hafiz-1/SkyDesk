@@ -31,6 +31,8 @@ pub enum LiveEvent {
     AuthError(String),
     Error(String),
     Ack { id: Option<u64>, ok: bool, detail: String },
+    FrameAck { frames_sent: u64, mime: String },
+    FrameError(String),
     Exited,
 }
 
@@ -78,6 +80,13 @@ pub fn parse_live_event(line: &str) -> Option<LiveEvent> {
             ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
             detail: v.get("error").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         }),
+        "frame_ack" => Some(LiveEvent::FrameAck {
+            frames_sent: v.get("frames_sent").and_then(|x| x.as_u64()).unwrap_or(0),
+            mime: v.get("mime").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        }),
+        "frame_error" => Some(LiveEvent::FrameError(
+            v.get("detail").and_then(|x| x.as_str()).unwrap_or("Frame error").to_string(),
+        )),
         _ => None,
     }
 }
@@ -185,6 +194,15 @@ impl GeminiLiveProcess {
 
     pub fn send_text(&mut self, text: &str) -> Result<u64, String> {
         self.send_json(json!({"cmd": "send_text", "text": text}))
+    }
+
+    pub fn send_frame(&mut self, mime: &str, data_b64: &str, window_title: &str) -> Result<u64, String> {
+        self.send_json(json!({
+            "cmd": "send_frame",
+            "mime": mime,
+            "data": data_b64,
+            "window": window_title,
+        }))
     }
 
     pub fn set_muted(&mut self, muted: bool) -> Result<u64, String> {

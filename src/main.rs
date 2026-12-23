@@ -13,6 +13,7 @@ mod info_tools;
 mod input_monitor;
 mod providers;
 mod router;
+mod screen_perception;
 mod security;
 mod settings;
 mod theme;

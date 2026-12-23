@@ -44,13 +44,18 @@ Desktop & Perception:
 - uia_invoke {"handle": 123, "target_id": 1} -> click/invoke validated UIA control
 - capture_screen {} -> capture primary display PNG
 
-Input:
+Input (full virtual-desktop coordinates, multi-monitor & DPI safe):
+- move_mouse {"x": 500, "y": 300}
 - click {"x": 500, "y": 300} OR {"label": "Save"}
 - double_click {"x": 500, "y": 300}
 - right_click {"x": 500, "y": 300}
+- drag {"start_x": 100, "start_y": 200, "end_x": 400, "end_y": 500}
 - type_text {"text": "..."}
+- press_key {"key": "enter"}
+- hotkey {"keys": "ctrl+s"}
 - press_keys {"keys": "ctrl+s"}
 - scroll {"direction": "down", "amount": 4}
+- verify_screen_change {} -> capture fresh screen thumbnail & report visual change score
 
 Applications:
 - open_application {"app": "chrome"} -> launches & verifies window appeared
@@ -233,10 +238,51 @@ pub fn execute_tool(
                 Err("click requires either `label` or both `x` and `y` integers.".to_string())
             }
         }
+        "move_mouse" => {
+            let (Some(x), Some(y)) = (args.get("x").and_then(|v| v.as_i64()), args.get("y").and_then(|v| v.as_i64())) else {
+                return Err("move_mouse requires integer `x` and `y`.".to_string());
+            };
+            check_cancelled(cancel)?;
+            win::mouse_move_abs(x as i32, y as i32)
+                .map(|_| (format!("Moved mouse to {x},{y}."), true, vec![]))
+        }
+        "drag" => {
+            let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
+                args.get("start_x").and_then(|v| v.as_i64()),
+                args.get("start_y").and_then(|v| v.as_i64()),
+                args.get("end_x").and_then(|v| v.as_i64()),
+                args.get("end_y").and_then(|v| v.as_i64()),
+            ) else {
+                return Err("drag requires integer `start_x`, `start_y`, `end_x`, `end_y`.".to_string());
+            };
+            check_cancelled(cancel)?;
+            win::drag_cancellable(sx as i32, sy as i32, ex as i32, ey as i32, cancel)
+                .map(|m| (m, false, vec![])) // pair with verify_screen_change for visual verification
+        }
+        "verify_screen_change" => {
+            let mut sched = crate::screen_perception::ScreenScheduler::default();
+            sched.poll_next(true).and_then(|opt| match opt {
+                Some(f) => Ok((
+                    format!(
+                        "Captured monitor {} ({}x{}, {} KB JPEG, active window: {}).",
+                        f.monitor.index,
+                        f.width,
+                        f.height,
+                        (f.byte_len / 1024).max(1),
+                        if f.window_title.is_empty() { "(none)" } else { &f.window_title }
+                    ),
+                    true,
+                    vec![],
+                )),
+                None => Err("Screen capture skipped (sensitive window active).".to_string()),
+            })
+        }
         "type_text" => {
             let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if txt.is_empty() {
                 Err("type_text requires non-empty `text`.".to_string())
+            } else if win::is_sensitive_title(&win::foreground_window_title()) && !allow_risky {
+                Err("AWAITING_CONFIRMATION: Refused blind typing inside a sensitive/password/sign-in window.".to_string())
             } else {
                 check_cancelled(cancel)?;
                 win::type_text_cancellable(txt, cancel).map(|_| {
@@ -254,10 +300,19 @@ pub fn execute_tool(
                 })
             }
         }
-        "press_keys" => {
+        "press_key" => {
+            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            if key.is_empty() {
+                Err("press_key requires non-empty `key`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                win::press_keys(key).map(|m| (m, true, vec![]))
+            }
+        }
+        "hotkey" | "press_keys" => {
             let keys = args.get("keys").and_then(|v| v.as_str()).unwrap_or("");
             if keys.is_empty() {
-                Err("press_keys requires non-empty `keys`.".to_string())
+                Err("hotkey/press_keys requires non-empty `keys`.".to_string())
             } else {
                 check_cancelled(cancel)?;
                 win::press_keys(keys).map(|m| (m, true, vec![]))

@@ -3,7 +3,7 @@
 ## Automated Unit Tests (`cargo test`)
 Executed on Windows 11 (`rustc` / `cargo 1.100.1`, Intel Core i7-1185G7, 24 GB RAM).
 
-Result: **31 passed, 0 failed, 0 ignored**, 0 warnings.
+Result: **37 passed, 0 failed, 0 ignored**, 0 warnings (`1.64 s`).
 
 Suites include:
 - `agent::tools::tests` (3): structured tool-call & final-reply parsing, immediate cancellation, invalid-tool rejection & confirmation gate on `close_application`.
@@ -33,6 +33,16 @@ Executed locally with **zero internet calls, zero API quota usage, and zero disr
 | `cdp_browser_fixture` | **PASS** | Microsoft Edge `Edg/159.0.4402.78` headless temp profile; `navigate` → `inspect` (4 elements) → `fill` `"SkyDesk"` → `click` `#submit-btn` → `wait_for` verified `GREETED:SkyDesk` → `click` `"Increment"` → `wait_for` verified `1` |
 
 *(Earlier acceptance run #1 on PID `12592` also measured cold ping `1,191.3 ms`, warm ping `0.2 ms`, snap #1 `487.0 ms`, snap #2 `393.2 ms`.)*
+
+- `screen_perception::tests` (4): aspect-ratio resize (`1920×1080 → 768×432`), thumbnail MAD change detection & valid JPEG encoding header, multi-monitor negative-offset normalization, sensitive-window filter.
+- `win::tests` (2): `norm_to_screen` bounds & confidence validation, virtual-desktop bounds/DPI scale/sensitive-title/click-spam guard.
+- `gemini_live::tests` (1): `parse_live_event` safe JSON IPC parsing.
+
+## Live Screen Awareness Probe (`scripts/test_gemini_live_vision.py`)
+Verified directly against `models/gemini-live-1` using the user's DPAPI-stored Google AI Studio Free-tier key (no secrets printed):
+- `realtimeInput.mediaChunks(png)` → model replied *"Sorry, I'm not able to see any images you send."*
+- `realtimeInput.video(png)` → model replied *"Sorry, I'm not able to see any image you sent."*
+- **`clientContent.turns[].parts[].inlineData` (`turnComplete: false`)** → **`frame_ack: true`, replied `"Blue."`, `LIVE_VISION_EXIT=0`!**
 
 ## Gemini Live Verification (`scripts/test_gemini_live.py`)
 Executed against `models/gemini-live-1` using the user's DPAPI-stored Google AI Studio key (key never printed or committed):

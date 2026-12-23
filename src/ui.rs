@@ -8,6 +8,7 @@ use crate::gemini_live::{GeminiLiveProcess, LiveEvent};
 use crate::input_monitor;
 use crate::providers;
 use crate::router::{self, IntentCategory};
+use crate::screen_perception::{self, ScreenScheduler};
 use crate::security::{self, PermissionLevel};
 use crate::settings::{self, AppSettings};
 use crate::theme::*;
@@ -119,6 +120,8 @@ pub struct SkyDeskApp {
     live: Option<GeminiLiveProcess>,
     live_tool_tx: Sender<(String, String, serde_json::Value)>,
     live_tool_rx: Receiver<(String, String, serde_json::Value)>,
+    screen_sched: ScreenScheduler,
+    screen_live_active: bool,
     voice_state: VoiceState,
     voice_started_at: Option<Instant>,
 
@@ -214,6 +217,8 @@ impl SkyDeskApp {
             live: None,
             live_tool_tx,
             live_tool_rx,
+            screen_sched: ScreenScheduler::default(),
+            screen_live_active: false,
             voice_state: VoiceState::Off,
             voice_started_at: None,
             working: None,
@@ -777,6 +782,7 @@ impl SkyDeskApp {
             }
             self.voice_state = VoiceState::Starting;
             self.voice_started_at = None;
+            self.screen_sched.reset();
             security::reset_kill_switch();
             self.set_activity(ActivityKind::Info, "Connecting Gemini Live (models/gemini-live-1, free-tier)…");
             match GeminiLiveProcess::spawn(ctx.clone(), self.settings.mic_device, self.settings.gemini_live_max_minutes) {
@@ -1358,6 +1364,30 @@ impl SkyDeskApp {
                 self.pill_row(ui, ctx, t);
             },
         );
+        // Clear user-visible indicator when live screen sharing or desktop automation is active.
+        if self.screen_live_active || self.working.is_some() {
+            let p = ui.painter().clone();
+            let badge_txt = if self.screen_live_active && self.working.is_some() {
+                "● SCREEN LIVE · AUTO"
+            } else if self.screen_live_active {
+                "● SCREEN LIVE"
+            } else {
+                "● AUTO"
+            };
+            let b_font = font_semibold(9.5);
+            let bw = text_width(&p, badge_txt, b_font.clone()) + 16.0;
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(full.center().x, full.top() + 10.0),
+                Vec2::new(bw, 17.0),
+            );
+            let bg = if self.screen_live_active {
+                rgba(0xDC, 0x26, 0x26, 232)
+            } else {
+                rgba(0x25, 0x63, 0xEB, 230)
+            };
+            p.rect_filled(badge_rect, 8.5, bg);
+            p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
+        }
         // Optional compact adaptive-contrast subtitle pill directly below the main pill.
         // Samples underlying luminance L = 0.299R + 0.587G + 0.114B with ±18 hysteresis.
         if let Some(text) = self.live_caption.clone() {
@@ -1454,6 +1484,30 @@ impl SkyDeskApp {
                 self.pill_row(ui, ctx, t);
             },
         );
+        // Clear user-visible indicator when live screen sharing or desktop automation is active.
+        if self.screen_live_active || self.working.is_some() {
+            let p = ui.painter().clone();
+            let badge_txt = if self.screen_live_active && self.working.is_some() {
+                "● SCREEN LIVE · AUTO"
+            } else if self.screen_live_active {
+                "● SCREEN LIVE"
+            } else {
+                "● AUTO"
+            };
+            let b_font = font_semibold(9.5);
+            let bw = text_width(&p, badge_txt, b_font.clone()) + 16.0;
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(full.center().x, full.top() + 10.0),
+                Vec2::new(bw, 17.0),
+            );
+            let bg = if self.screen_live_active {
+                rgba(0xDC, 0x26, 0x26, 232)
+            } else {
+                rgba(0x25, 0x63, 0xEB, 230)
+            };
+            p.rect_filled(badge_rect, 8.5, bg);
+            p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
+        }
 
         // Frosted white sheet holding the composer, status line and task notes.
         let sheet = Rect::from_min_max(
@@ -2282,6 +2336,56 @@ impl SkyDeskApp {
                     if s.voice_engine == "gemini_live" {
                         ui.label(RichText::new("Uses GOOGLE_API_KEY env var or DPAPI Gemini key below. Never enables billing or switches to paid models; stops gracefully on quota exhaustion. Max session: 60 min.").font(font_prop(10.0)).color(TEXT_TERTIARY));
                     }
+                    switch_row(
+                        ui,
+                        "set_screen_share",
+                        "Live screen awareness (Gemini Live)",
+                        "Sends resized 768px JPEG frames only when screen changes and window is non-sensitive.",
+                        &mut s.screen_share_enabled,
+                    );
+                    if s.screen_share_enabled {
+                        let iv_opts: &[(&str, &str)] = &[
+                            ("1000", "Every 1s"),
+                            ("2000", "Every 2s (default)"),
+                            ("3000", "Every 3s"),
+                            ("5000", "Every 5s"),
+                            ("10000", "Every 10s"),
+                        ];
+                        let mut iv_str = s.screen_share_interval_ms.to_string();
+                        combo_row(ui, "Screen interval", "set_screen_interval", &mut iv_str, iv_opts);
+                        if let Ok(parsed) = iv_str.parse::<u64>() {
+                            s.screen_share_interval_ms = parsed;
+                        }
+                        let mons = screen_perception::list_monitors();
+                        if !mons.is_empty() {
+                            let mon_idx = s.screen_share_monitor.min(mons.len().saturating_sub(1));
+                            let mon_label = mons[mon_idx].name.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Monitor").font(font_prop(12.5)).color(TEXT_SECONDARY));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("set_screen_monitor")
+                                        .width(230.0)
+                                        .selected_text(RichText::new(mon_label).size(11.5).color(TEXT))
+                                        .show_ui(ui, |ui| {
+                                            for m in &mons {
+                                                ui.selectable_value(&mut s.screen_share_monitor, m.index, &m.name);
+                                            }
+                                        });
+                                });
+                            });
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "Stats: {} sent · {} unchanged skipped · {} sensitive skipped{}",
+                                self.screen_sched.frames_sent,
+                                self.screen_sched.skipped_unchanged,
+                                self.screen_sched.skipped_sensitive,
+                                if self.screen_sched.paused_quota { " · PAUSED (quota)" } else { "" }
+                            ))
+                            .font(font_prop(10.0))
+                            .color(if self.screen_sched.paused_quota { WARN_AMBER } else { TEXT_TERTIARY }),
+                        );
+                    }
                     combo_row(ui, "AI provider", "set_ai_provider", &mut s.ai_provider, &[
                         ("off", "Off (local commands only)"),
                         ("groq", "Groq Free Tier (openai/gpt-oss-20b)"),
@@ -2758,12 +2862,20 @@ impl SkyDeskApp {
                     self.set_activity(ActivityKind::Warn, msg);
                 }
                 LiveEvent::QuotaExhausted(detail) => {
-                    let msg = format!("Gemini Live free-tier quota exhausted — stopping gracefully (Parakeet/SAPI remain available). {detail}");
+                    self.screen_sched.paused_quota = true;
+                    self.screen_live_active = false;
+                    let msg = format!("Gemini Live free-tier quota exhausted — stopping voice & screen uploads gracefully (Parakeet/SAPI remain available). {detail}");
                     diagnostics::record(0, "live_quota_exhausted", false, &msg);
                     self.live = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
                     self.set_activity(ActivityKind::Warn, msg);
+                }
+                LiveEvent::FrameAck { frames_sent, mime } => {
+                    diagnostics::record(0, "screen_frame_sent", true, format!("frame #{frames_sent} ({mime})"));
+                }
+                LiveEvent::FrameError(detail) => {
+                    diagnostics::record(0, "screen_frame_err", false, &detail);
                 }
                 LiveEvent::AuthError(detail) => {
                     let msg = format!("Gemini Live authentication error — {detail}");
@@ -2791,6 +2903,31 @@ impl SkyDeskApp {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn poll_screen_perception(&mut self) {
+        let can_send = self.settings.screen_share_enabled
+            && !self.settings.local_only_mode
+            && self.live.as_ref().is_some_and(|l| l.state == "listening" || l.state == "speaking");
+        self.screen_live_active = can_send && !self.screen_sched.paused_quota;
+        if !can_send {
+            return;
+        }
+        self.screen_sched.set_interval_ms(self.settings.screen_share_interval_ms);
+        self.screen_sched.monitor_index = self.settings.screen_share_monitor;
+        match self.screen_sched.poll_next(false) {
+            Ok(Some(frame)) => {
+                if let Some(live) = self.live.as_mut() {
+                    if let Err(e) = live.send_frame(frame.mime, &frame.base64, &frame.window_title) {
+                        diagnostics::record(0, "screen_send_err", false, &e);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                diagnostics::record(0, "screen_cap_err", false, &e);
             }
         }
     }
@@ -2840,6 +2977,7 @@ impl eframe::App for SkyDeskApp {
         self.poll_engine(ctx);
         self.poll_voice(ctx);
         self.poll_live(ctx);
+        self.poll_screen_perception();
         self.poll_tts();
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);

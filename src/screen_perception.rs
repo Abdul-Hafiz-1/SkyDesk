@@ -1,0 +1,480 @@
+//! Live screen perception subsystem for SkyDesk:
+//! - Multi-monitor enumeration (offsets + dimensions + primary flag + DPI scale).
+//! - Fast native Win32 GDI capture -> aspect-preserving resize (768px class) -> JPEG compression.
+//! - Substantial-change detection via 32x18 grayscale thumbnail MAD (skips redundant frames).
+//! - Sensitive-window privacy filter (password managers, sign-in, credentials, incognito).
+//! - Quota-aware frame scheduler (default 2,000 ms, configurable, pauses cleanly on quota errors).
+
+#![allow(dead_code)]
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use image::codecs::jpeg::JpegEncoder;
+use image::{imageops::FilterType, RgbaImage};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_FRAME_INTERVAL_MS: u64 = 2000;
+pub const DEFAULT_MAX_FRAME_DIM: u32 = 768;
+pub const DEFAULT_JPEG_QUALITY: u8 = 72;
+pub const DEFAULT_CHANGE_THRESHOLD: f32 = 6.0;
+const THUMB_W: usize = 32;
+const THUMB_H: usize = 18;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi_scale: f32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenFrame {
+    pub seq: u64,
+    pub mime: &'static str,
+    pub base64: String,
+    pub byte_len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub monitor: MonitorInfo,
+    pub diff_score: f32,
+    pub window_title: String,
+}
+
+/// Computes target dimensions preserving aspect ratio so `max(w, h) <= max_dim`.
+pub fn fit_within_max_dim(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_dim == 0 {
+        return (1, 1);
+    }
+    let longest = src_w.max(src_h);
+    if longest <= max_dim {
+        return (src_w, src_h);
+    }
+    let scale = max_dim as f64 / longest as f64;
+    let w = ((src_w as f64 * scale).round() as u32).max(1);
+    let h = ((src_h as f64 * scale).round() as u32).max(1);
+    (w, h)
+}
+
+/// Computes a compact 32x18 perceived-luminance thumbnail for cheap frame-diffing (< 1 ms).
+pub fn compute_thumbnail(img: &RgbaImage) -> Vec<u8> {
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let mut out = Vec::with_capacity(THUMB_W * THUMB_H);
+    for ty in 0..THUMB_H {
+        let sy = ((ty as u32 * h) / THUMB_H as u32).min(h - 1);
+        for tx in 0..THUMB_W {
+            let sx = ((tx as u32 * w) / THUMB_W as u32).min(w - 1);
+            let p = img.get_pixel(sx, sy);
+            let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            out.push(lum.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// Mean absolute pixel difference (`0.0..=255.0`) between two thumbnails.
+pub fn thumbnail_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 255.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs() as u64)
+        .sum();
+    sum as f32 / a.len() as f32
+}
+
+/// Encodes an RGBA frame to aspect-preserved 768px-class JPEG bytes.
+pub fn encode_resized_jpeg(img: &RgbaImage, max_dim: u32, quality: u8) -> Result<(Vec<u8>, u32, u32), String> {
+    let (tw, th) = fit_within_max_dim(img.width(), img.height(), max_dim);
+    let resized = if (tw, th) == (img.width(), img.height()) {
+        img.clone()
+    } else {
+        image::imageops::resize(img, tw, th, FilterType::Triangle)
+    };
+    // Convert RGBA -> RGB for JPEG.
+    let mut rgb = Vec::with_capacity((tw * th * 3) as usize);
+    for px in resized.pixels() {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut out = Vec::with_capacity(24 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(35, 92));
+    enc.encode(&rgb, tw, th, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok((out, tw, th))
+}
+
+/// Converts normalized `0..=1000` coordinates inside a captured monitor frame into exact
+/// physical Windows virtual-desktop coordinates (supporting negative monitor offsets).
+pub fn frame_norm_to_desktop(nx: f64, ny: f64, mon: &MonitorInfo) -> Result<(i32, i32), String> {
+    if !nx.is_finite() || !ny.is_finite() || !(0.0..=1000.0).contains(&nx) || !(0.0..=1000.0).contains(&ny) {
+        return Err("Normalized frame coordinates must be finite and within 0..=1000.".to_string());
+    }
+    if mon.width <= 0 || mon.height <= 0 {
+        return Err("Monitor dimensions are invalid.".to_string());
+    }
+    let x = mon.x + ((nx / 1000.0) * (mon.width - 1) as f64).round() as i32;
+    let y = mon.y + ((ny / 1000.0) * (mon.height - 1) as f64).round() as i32;
+    Ok((x, y))
+}
+
+/// Blocks unnecessary screen capture/typing when foreground window is likely sensitive.
+pub fn is_sensitive_window(title: &str) -> bool {
+    crate::win::is_sensitive_title(title)
+}
+
+#[cfg(windows)]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    use std::mem::size_of;
+
+    #[repr(C)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MONITORINFOEXW {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    type Hmonitor = *mut std::ffi::c_void;
+    type Hdc = *mut std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: Hdc,
+            clip: *const RECT,
+            cb: extern "system" fn(Hmonitor, Hdc, *mut RECT, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmon: Hmonitor, info: *mut MONITORINFOEXW) -> i32;
+    }
+
+    extern "system" fn cb(hmon: Hmonitor, _hdc: Hdc, _rc: *mut RECT, data: isize) -> i32 {
+        let out = unsafe { &mut *(data as *mut Vec<MonitorInfo>) };
+        let mut info = MONITORINFOEXW {
+            cb_size: size_of::<MONITORINFOEXW>() as u32,
+            rc_monitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            let w = (info.rc_monitor.right - info.rc_monitor.left).max(0);
+            let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0);
+            if w > 0 && h > 0 {
+                let end = info.sz_device.iter().position(|&c| c == 0).unwrap_or(info.sz_device.len());
+                let dev = String::from_utf16_lossy(&info.sz_device[..end]);
+                let primary = (info.dw_flags & 1) != 0;
+                out.push(MonitorInfo {
+                    index: out.len(),
+                    name: if primary { format!("Primary ({dev} {w}×{h})") } else { format!("Monitor {} ({dev} {w}×{h})", out.len() + 1) },
+                    x: info.rc_monitor.left,
+                    y: info.rc_monitor.top,
+                    width: w,
+                    height: h,
+                    dpi_scale: crate::win::dpi_scale(),
+                    primary,
+                });
+            }
+        }
+        1
+    }
+
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), cb, &mut monitors as *mut _ as isize);
+    }
+    if monitors.is_empty() {
+        let (vx, vy, vw, vh) = crate::win::virtual_screen_rect();
+        monitors.push(MonitorInfo {
+            index: 0,
+            name: format!("Primary ({vw}×{vh})"),
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+            dpi_scale: crate::win::dpi_scale(),
+            primary: true,
+        });
+    }
+    monitors
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    vec![]
+}
+
+#[cfg(windows)]
+pub fn capture_monitor_rgba(mon: &MonitorInfo) -> Result<RgbaImage, String> {
+    use std::mem::size_of;
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_ppm: i32,
+        y_ppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+    type Hwnd = *mut std::ffi::c_void;
+    type Hdc = *mut std::ffi::c_void;
+    type Hbitmap = *mut std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: Hwnd) -> Hdc;
+        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> i32;
+        fn CreateCompatibleBitmap(hdc: Hdc, w: i32, h: i32) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, obj: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn DeleteObject(obj: *mut std::ffi::c_void) -> i32;
+        fn BitBlt(hdc: Hdc, x: i32, y: i32, cx: i32, cy: i32, src: Hdc, sx: i32, sy: i32, rop: u32) -> i32;
+        fn GetDIBits(
+            hdc: Hdc,
+            bmp: Hbitmap,
+            start: u32,
+            lines: u32,
+            bits: *mut std::ffi::c_void,
+            bmi: *mut BITMAPINFOHEADER,
+            usage: u32,
+        ) -> i32;
+    }
+
+    let (w, h) = (mon.width, mon.height);
+    if w <= 0 || h <= 0 {
+        return Err("Invalid monitor size.".to_string());
+    }
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let old = SelectObject(mem_dc, bmp);
+        const SRCCOPY: u32 = 0x00CC_0020;
+        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, mon.x, mon.y, SRCCOPY);
+        if ok != 0 {
+            let mut bi = BITMAPINFOHEADER {
+                size: size_of::<BITMAPINFOHEADER>() as u32,
+                width: w,
+                height: -h,
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_ppm: 0,
+                y_ppm: 0,
+                clr_used: 0,
+                clr_important: 0,
+            };
+            GetDIBits(mem_dc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bi, 0);
+        }
+        SelectObject(mem_dc, old);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        if ok == 0 {
+            return Err("GDI BitBlt monitor capture failed.".to_string());
+        }
+    }
+    for px in buf.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    RgbaImage::from_raw(w as u32, h as u32, buf).ok_or_else(|| "Could not build RgbaImage.".to_string())
+}
+
+/// Quota-aware frame scheduler: captures every `interval`, skips unchanged or sensitive screens,
+/// pauses uploads cleanly when quota is exhausted.
+pub struct ScreenScheduler {
+    pub interval: Duration,
+    pub max_dim: u32,
+    pub jpeg_quality: u8,
+    pub change_threshold: f32,
+    pub monitor_index: usize,
+    pub paused_quota: bool,
+    pub frames_sent: u64,
+    pub skipped_unchanged: u64,
+    pub skipped_sensitive: u64,
+    last_capture: Option<Instant>,
+    last_thumb: Option<Vec<u8>>,
+    seq: u64,
+}
+
+impl Default for ScreenScheduler {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_millis(DEFAULT_FRAME_INTERVAL_MS),
+            max_dim: DEFAULT_MAX_FRAME_DIM,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            change_threshold: DEFAULT_CHANGE_THRESHOLD,
+            monitor_index: 0,
+            paused_quota: false,
+            frames_sent: 0,
+            skipped_unchanged: 0,
+            skipped_sensitive: 0,
+            last_capture: None,
+            last_thumb: None,
+            seq: 0,
+        }
+    }
+}
+
+impl ScreenScheduler {
+    pub fn reset(&mut self) {
+        self.last_capture = None;
+        self.last_thumb = None;
+        self.paused_quota = false;
+    }
+
+    pub fn set_interval_ms(&mut self, ms: u64) {
+        self.interval = Duration::from_millis(ms.clamp(1000, 30_000));
+    }
+
+    pub fn poll_next(&mut self, force: bool) -> Result<Option<ScreenFrame>, String> {
+        if self.paused_quota && !force {
+            return Ok(None);
+        }
+        if !force {
+            if let Some(last) = self.last_capture {
+                if last.elapsed() < self.interval {
+                    return Ok(None);
+                }
+            }
+        }
+        self.last_capture = Some(Instant::now());
+
+        let fg = crate::win::foreground_window_title();
+        if is_sensitive_window(&fg) {
+            self.skipped_sensitive += 1;
+            return Ok(None);
+        }
+
+        #[cfg(windows)]
+        {
+            let monitors = list_monitors();
+            let mon = monitors
+                .get(self.monitor_index)
+                .or_else(|| monitors.first())
+                .cloned()
+                .ok_or_else(|| "No monitor available.".to_string())?;
+            let rgba = capture_monitor_rgba(&mon)?;
+            let thumb = compute_thumbnail(&rgba);
+            let diff = match self.last_thumb.as_ref() {
+                Some(prev) => thumbnail_diff(prev, &thumb),
+                None => 255.0,
+            };
+            if !force && diff < self.change_threshold {
+                self.skipped_unchanged += 1;
+                return Ok(None);
+            }
+            let (jpeg, w, h) = encode_resized_jpeg(&rgba, self.max_dim, self.jpeg_quality)?;
+            self.last_thumb = Some(thumb);
+            self.seq += 1;
+            self.frames_sent += 1;
+            Ok(Some(ScreenFrame {
+                seq: self.seq,
+                mime: "image/jpeg",
+                byte_len: jpeg.len(),
+                base64: STANDARD.encode(&jpeg),
+                width: w,
+                height: h,
+                monitor: mon,
+                diff_score: diff,
+                window_title: fg,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Screen capture is only supported on Windows.".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizes_preserving_aspect_ratio() {
+        assert_eq!(fit_within_max_dim(1920, 1080, 768), (768, 432));
+        assert_eq!(fit_within_max_dim(1080, 1920, 768), (432, 768));
+        assert_eq!(fit_within_max_dim(640, 480, 768), (640, 480));
+    }
+
+    #[test]
+    fn detects_screen_changes_and_encodes_jpeg() {
+        let mut a = RgbaImage::new(64, 36);
+        let mut b = RgbaImage::new(64, 36);
+        for p in a.pixels_mut() {
+            *p = image::Rgba([20, 20, 20, 255]);
+        }
+        for p in b.pixels_mut() {
+            *p = image::Rgba([22, 22, 22, 255]);
+        }
+        let ta = compute_thumbnail(&a);
+        let tb = compute_thumbnail(&b);
+        assert!(thumbnail_diff(&ta, &tb) < DEFAULT_CHANGE_THRESHOLD);
+
+        for p in b.pixels_mut() {
+            *p = image::Rgba([220, 40, 40, 255]);
+        }
+        let tc = compute_thumbnail(&b);
+        assert!(thumbnail_diff(&ta, &tc) > 50.0);
+
+        let (jpg, w, h) = encode_resized_jpeg(&b, 768, 72).unwrap();
+        assert_eq!((w, h), (64, 36));
+        assert!(jpg.len() > 2 && jpg[0] == 0xFF && jpg[1] == 0xD8, "must be valid JPEG header");
+    }
+
+    #[test]
+    fn converts_multi_monitor_negative_offsets_correctly() {
+        let left_mon = MonitorInfo {
+            index: 1,
+            name: "Left".into(),
+            x: -1920,
+            y: 100,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.25,
+            primary: false,
+        };
+        assert_eq!(frame_norm_to_desktop(0.0, 0.0, &left_mon).unwrap(), (-1920, 100));
+        assert_eq!(frame_norm_to_desktop(1000.0, 1000.0, &left_mon).unwrap(), (-1, 1179));
+        assert!(frame_norm_to_desktop(-5.0, 500.0, &left_mon).is_err());
+    }
+
+    #[test]
+    fn filters_sensitive_window_titles() {
+        assert!(is_sensitive_window("1Password — Locked"));
+        assert!(is_sensitive_window("Windows Security"));
+        assert!(is_sensitive_window("Sign in - Google Accounts - Microsoft Edge"));
+        assert!(is_sensitive_window("Bitwarden Vault"));
+        assert!(!is_sensitive_window("Notepad - notes.txt"));
+    }
+}

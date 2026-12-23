@@ -116,8 +116,17 @@ SKYDESK_TOOL_DECLARATIONS = [
         "parameters": {"type": "OBJECT", "properties": {}},
     },
     {
+        "name": "move_mouse",
+        "description": "Move mouse pointer to virtual-desktop coordinates (supports multi-monitor offsets).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
+            "required": ["x", "y"],
+        },
+    },
+    {
         "name": "click",
-        "description": "Click a named UI control (`label`) or screen coordinates (`x`,`y`).",
+        "description": "Click a named UI control (`label`) or virtual-desktop coordinates (`x`,`y`).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -126,6 +135,61 @@ SKYDESK_TOOL_DECLARATIONS = [
                 "y": {"type": "INTEGER"},
             },
         },
+    },
+    {
+        "name": "double_click",
+        "description": "Double-click at virtual-desktop coordinates (`x`,`y`).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "right_click",
+        "description": "Right-click at virtual-desktop coordinates (`x`,`y`).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}},
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "drag",
+        "description": "Drag from (start_x, start_y) to (end_x, end_y) in virtual-desktop coordinates.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "start_x": {"type": "INTEGER"},
+                "start_y": {"type": "INTEGER"},
+                "end_x": {"type": "INTEGER"},
+                "end_y": {"type": "INTEGER"},
+            },
+            "required": ["start_x", "start_y", "end_x", "end_y"],
+        },
+    },
+    {
+        "name": "press_key",
+        "description": "Press a single key (e.g. enter, escape, tab, backspace).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"key": {"type": "STRING"}},
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "hotkey",
+        "description": "Press a key combination (e.g. ctrl+s, alt+tab, ctrl+shift+t).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"keys": {"type": "STRING"}},
+            "required": ["keys"],
+        },
+    },
+    {
+        "name": "verify_screen_change",
+        "description": "Capture a fresh screenshot after an action to verify visual state.",
+        "parameters": {"type": "OBJECT", "properties": {}},
     },
     {
         "name": "type_text",
@@ -481,6 +545,8 @@ class GeminiLiveWorker:
         self.quit_requested = False
         self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         self.player = AudioPlayer()
+        self.frames_sent = 0
+        self.screen_paused = False
         self._mic_stream = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._session_task: asyncio.Task | None = None
@@ -571,6 +637,35 @@ class GeminiLiveWorker:
         }
         await self.ws.send(json.dumps(msg))
 
+    async def send_frame(self, mime: str, data_b64: str, window_title: str = "") -> None:
+        """Sends a resized screen frame into the live session via the verified
+        `clientContent.turns[].parts[].inlineData` path (`turnComplete: false`)
+        so Gemini retains visual context silently without interrupting audio."""
+        if self.screen_paused:
+            emit({"event": "frame_error", "detail": "Screen frame uploads paused (quota/error guard)."})
+            return
+        if self.ws is None:
+            emit({"event": "frame_error", "detail": "Not connected to Gemini Live."})
+            return
+        note = f"[Screen snapshot | window: {window_title}]" if window_title else "[Screen snapshot]"
+        msg = {
+            "clientContent": {
+                "turns": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": mime, "data": data_b64}},
+                            {"text": note},
+                        ],
+                    }
+                ],
+                "turnComplete": False,
+            }
+        }
+        await self.ws.send(json.dumps(msg))
+        self.frames_sent += 1
+        emit({"event": "frame_ack", "frames_sent": self.frames_sent, "mime": mime})
+
     async def send_text(self, text: str) -> None:
         if self.ws is None:
             raise RuntimeError("Not connected to Gemini Live.")
@@ -653,6 +748,7 @@ class GeminiLiveWorker:
                     kind = classify_ws_error(err_txt)
                     log_err(f"ws error ({kind}): {err_txt}")
                     if kind == "quota":
+                        self.screen_paused = True
                         emit({"event": "quota_exhausted", "detail": err_txt})
                         self.set_state("stopped", "Free-tier quota exhausted; stopping gracefully.")
                         return
@@ -834,6 +930,13 @@ class GeminiLiveWorker:
             elif cmd == "send_text":
                 await self.send_text(str(req.get("text", "")))
                 emit({"event": "ack", "id": req_id, "ok": True})
+            elif cmd == "send_frame":
+                await self.send_frame(
+                    str(req.get("mime", "image/jpeg")),
+                    str(req.get("data", "")),
+                    str(req.get("window", "")),
+                )
+                emit({"event": "ack", "id": req_id, "ok": True, "frames_sent": self.frames_sent})
             elif cmd == "tool_result":
                 await self.send_tool_response(
                     str(req.get("call_id", "")),
