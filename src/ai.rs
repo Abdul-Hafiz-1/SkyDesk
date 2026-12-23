@@ -15,7 +15,18 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Instant;
 
-const HARD_TIMEOUT_MS: i32 = 4500;
+const HARD_TIMEOUT_MS: i32 = 12_000;
+
+fn gemini_thinking_budget(model: &str, reasoning: &str) -> Option<u32> {
+    if !model.starts_with("gemini-2.5-flash") {
+        return None;
+    }
+    match reasoning {
+        "high" => Some(512),
+        "xhigh" | "2xhigh" | "3xhigh" | "max" => Some(1024),
+        _ => Some(0), // 919 ms measured vs 8,871 ms default (saves Free-tier tokens too!)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPlan {
@@ -223,14 +234,18 @@ pub fn ask_agent_step(
                     contents.push(json!({"role": role_s, "parts": [{"text": txt}]}));
                 }
                 contents.push(json!({"role": "user", "parts": [{"text": user_prompt}]}));
+                let mut gen_cfg = json!({
+                    "responseMimeType": "application/json",
+                    "temperature": temp,
+                    "maxOutputTokens": max_tokens
+                });
+                if let Some(budget) = gemini_thinking_budget(&model, &settings.reasoning) {
+                    gen_cfg["thinkingConfig"] = json!({"thinkingBudget": budget});
+                }
                 let body = json!({
                     "systemInstruction": {"parts": [{"text": sys}]},
                     "contents": contents,
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "temperature": temp,
-                        "maxOutputTokens": max_tokens
-                    }
+                    "generationConfig": gen_cfg
                 });
                 http::post_json_status(&endpoint, None, &body.to_string(), HARD_TIMEOUT_MS)
             }
@@ -542,14 +557,18 @@ fn call_provider(
             if let Some(b64) = image_b64 {
                 parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64}}));
             }
+            let mut gen_cfg = json!({
+                "responseMimeType": "application/json",
+                "temperature": temp,
+                "maxOutputTokens": max_tokens
+            });
+            if let Some(budget) = gemini_thinking_budget(&model, &settings.reasoning) {
+                gen_cfg["thinkingConfig"] = json!({"thinkingBudget": budget});
+            }
             let body = json!({
                 "systemInstruction": {"parts": [{"text": sys}]},
                 "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "temperature": temp,
-                    "maxOutputTokens": max_tokens
-                }
+                "generationConfig": gen_cfg
             });
             http::post_json_status(&endpoint, None, &body.to_string(), HARD_TIMEOUT_MS)
                 .map_err(|e| classify_transport_err(&e))?
