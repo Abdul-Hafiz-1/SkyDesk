@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WINDOW_W: f32 = 820.0;
 pub const WINDOW_H: f32 = 540.0;
-pub const COMPACT_W: f32 = 276.0;
+pub const COMPACT_W: f32 = 380.0;
 pub const COMPACT_H: f32 = 160.0;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(420);
 
@@ -437,6 +437,18 @@ impl SkyDeskApp {
             "compact_error" => {
                 self.compact_hud = true;
                 self.shot_orb_override = Some(OrbState::Error);
+            }
+            "compact_caption" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Working);
+                self.subtitle_dark_theme = false;
+                self.live_caption = Some("I am opening the My Photos folder for you and positioning it cleanly.".to_string());
+            }
+            "compact_caption_dark" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Idle);
+                self.subtitle_dark_theme = true;
+                self.live_caption = Some("I am opening the My Photos folder for you and positioning it cleanly.".to_string());
             }
             "menu" => self.menu = Some(MenuKind::Main),
             "reasoning" => self.menu = Some(MenuKind::Reasoning),
@@ -1562,9 +1574,15 @@ impl SkyDeskApp {
         if drag_resp.drag_started() && !self.is_screenshot_mode() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+
+        // Unified compact 3-tier vertical composition:
+        //   1. Refined blue assistant orb (46 px)
+        //   2. Compact translucent status pill directly beneath
+        //   3. Optional 1-to-2-line wrapped active message (NEVER horizontally clipped!)
+        let top_y = full.top() + if self.screen_live_active { 22.0 } else { 8.0 };
         let hero_rect = Rect::from_min_size(
-            Pos2::new(full.left(), full.top() + 8.0),
-            Vec2::new(full.width(), 118.0),
+            Pos2::new(full.left(), top_y),
+            Vec2::new(full.width(), 88.0),
         );
         ui.scope_builder(
             UiBuilder::new().max_rect(hero_rect).layout(Layout::top_down(Align::Min)),
@@ -1573,7 +1591,8 @@ impl SkyDeskApp {
                 self.pill_row(ui, ctx, t);
             },
         );
-        // Optional subtle screen-share indicator dot above the orb when live screen sharing is on.
+
+        // Optional subtle screen-share dot indicator only when actually streaming frames.
         if self.screen_live_active {
             let p = ui.painter().clone();
             let badge_txt = "● Screen live";
@@ -1586,16 +1605,23 @@ impl SkyDeskApp {
             p.rect_filled(badge_rect, 8.0, rgba(0xD1, 0x3F, 0x4B, 224));
             p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
         }
-        // Adaptive-contrast caption pill below the floating widget when subtitles are active.
-        if let Some(text) = self.live_caption.clone() {
+
+        // Auto-wrapping 1-to-2-line status/caption message visually anchored beneath the pill.
+        if let Some(raw_text) = self.live_caption.clone() {
+            let clean = smart_shorten_words(&raw_text, 118);
             let p = ui.painter().clone();
-            let font = font_prop(10.5);
-            let shown = truncate_to_width(&p, &text, font.clone(), full.width() - 32.0);
-            let tw = text_width(&p, &shown, font.clone());
-            let cap_w = (tw + 22.0).clamp(72.0, full.width() - 16.0);
-            let cap_rect = Rect::from_center_size(
-                Pos2::new(full.center().x, full.bottom() - 16.0),
-                Vec2::new(cap_w, 22.0),
+            let font = font_prop(11.0);
+            let max_text_w = (full.width() - 48.0).max(160.0);
+            let galley = p.layout(clean, font.clone(), TEXT, max_text_w);
+            let text_size = galley.size();
+            let pad_x = 14.0;
+            let pad_y = 6.0;
+            let cap_w = (text_size.x + pad_x * 2.0).clamp(96.0, full.width() - 16.0);
+            let cap_h = (text_size.y + pad_y * 2.0).clamp(24.0, 46.0);
+            let msg_top = top_y + 84.0;
+            let cap_rect = Rect::from_min_size(
+                Pos2::new(full.center().x - cap_w * 0.5, msg_top),
+                Vec2::new(cap_w, cap_h),
             );
             if !self.is_screenshot_mode()
                 && self.last_lum_sample.map(|s| s.elapsed() > Duration::from_millis(600)).unwrap_or(true)
@@ -1612,14 +1638,35 @@ impl SkyDeskApp {
                 self.last_lum_sample = Some(Instant::now());
             }
             let (bg_col, fg_col, rim_col) = if self.subtitle_dark_theme {
-                (rgba(0x10, 0x16, 0x22, 234), WHITE, white_a(38))
+                (rgba(0x12, 0x1A, 0x28, 228), rgba(0xF3, 0xF7, 0xFC, 255), white_a(34))
             } else {
-                (rgba(0xF6, 0xF9, 0xFD, 244), TEXT, black_a(24))
+                (rgba(0xF7, 0xFA, 0xFE, 238), TEXT, white_a(235))
             };
-            p.rect_filled(cap_rect.translate(Vec2::new(0.0, 2.0)), 11.0, shadow_a(28));
-            p.rect_filled(cap_rect, 11.0, bg_col);
-            p.rect_stroke(cap_rect, 11.0, Stroke::new(1.0_f32, rim_col), StrokeKind::Inside);
-            p.text(cap_rect.center(), Align2::CENTER_CENTER, shown, font, fg_col);
+            let radius = 12.0_f32;
+            p.rect_filled(cap_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), radius + 1.5, shadow_a(10));
+            p.rect_filled(cap_rect.translate(Vec2::new(0.0, 1.0)), radius, shadow_a(14));
+            p.rect_filled(cap_rect, radius, bg_col);
+            p.rect_stroke(cap_rect, radius, Stroke::new(1.0_f32, rim_col), StrokeKind::Inside);
+
+            // Re-layout cleanly with the contrast-matched foreground color & center each wrapped line.
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = max_text_w;
+            job.halign = Align::Center;
+            job.append(
+                &galley.job.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: font,
+                    color: fg_col,
+                    ..Default::default()
+                },
+            );
+            let centered = p.layout_job(job);
+            let draw_pos = Pos2::new(
+                cap_rect.center().x,
+                cap_rect.center().y - centered.size().y * 0.5,
+            );
+            p.galley(draw_pos, centered, fg_col);
         }
     }
 
@@ -2038,13 +2085,13 @@ impl SkyDeskApp {
     }
 
     fn pill_row(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 116.0), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 86.0), Sense::hover());
         let p = ui.painter().clone();
 
         let st = self.orb_ctrl.state;
         let active = st.is_active();
         let label = st.label();
-        let sub_text = if st == OrbState::Working {
+        let sub_text = if st == OrbState::Working && self.live_caption.is_none() {
             self.active_task_index()
                 .and_then(|i| self.tasks.get(i))
                 .map(|tk| tk.title.clone())
@@ -2052,31 +2099,39 @@ impl SkyDeskApp {
             None
         };
 
-        // Luminous state-driven orb floating cleanly above the readable state pill.
-        let orb_center = Pos2::new(row.center().x, row.top() + 34.0);
-        paint_orb_controlled(&p, orb_center, 62.0, &self.orb_ctrl, t);
+        // Refined 46 px orb tightly paired with the unified status pill directly beneath it.
+        let orb_center = Pos2::new(row.center().x, row.top() + 24.0);
+        paint_orb_controlled(&p, orb_center, 46.0, &self.orb_ctrl, t);
 
         let orb_resp = ui
-            .interact(Rect::from_center_size(orb_center, Vec2::splat(64.0)), Id::new("hero_orb"), Sense::click_and_drag())
+            .interact(Rect::from_center_size(orb_center, Vec2::splat(48.0)), Id::new("hero_orb"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(if active { "Stop" } else { "Speak to SkyDesk" });
         let orb_clicked = orb_resp.clicked();
 
-        // Frosted white capsule displaying clear text state (no guessing from animation!).
-        let lbl_font = font_semibold(12.8);
-        let sub_font = font_prop(10.2);
+        // Compact, unified translucent status capsule directly anchored under the orb.
+        let lbl_font = font_semibold(11.8);
+        let sub_font = font_prop(9.8);
         let lw = text_width(&p, label, lbl_font.clone());
-        let sw = sub_text.as_ref().map(|s| text_width(&p, &truncate_to_width(&p, s, sub_font.clone(), 165.0), sub_font.clone())).unwrap_or(0.0);
+        let sw = sub_text
+            .as_ref()
+            .map(|s| text_width(&p, &smart_shorten_words(s, 36), sub_font.clone()))
+            .unwrap_or(0.0);
         let has_stop = matches!(st, OrbState::Listening | OrbState::Understanding | OrbState::Speaking);
         let has_ring = st == OrbState::Working;
-        let right_slot = if has_stop || has_ring { 28.0 } else { 0.0 };
-        let pill_w = (18.0 + lw.max(sw) + right_slot + 14.0).clamp(112.0, row.width() - 16.0);
-        let pill_h = if sub_text.is_some() { 40.0 } else { 32.0 };
-        let pill_rect = Rect::from_center_size(Pos2::new(row.center().x, row.top() + 90.0), Vec2::new(pill_w, pill_h));
+        let right_slot = if has_stop || has_ring { 24.0 } else { 0.0 };
+        let pad_x = 14.0;
+        let pill_w = (pad_x + lw.max(sw) + right_slot + pad_x - if has_stop || has_ring { 5.0 } else { 0.0 })
+            .clamp(78.0, row.width() - 24.0);
+        let pill_h = if sub_text.is_some() { 34.0 } else { 26.0 };
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(row.center().x - pill_w * 0.5, orb_center.y + 22.0),
+            Vec2::new(pill_w, pill_h),
+        );
 
         let pill_resp = ui.interact(pill_rect, Id::new("task_pill"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let stop_center = Pos2::new(pill_rect.right() - 18.0, pill_rect.center().y);
-        let stop_rect = Rect::from_center_size(stop_center, Vec2::splat(22.0));
+        let stop_center = Pos2::new(pill_rect.right() - 14.0, pill_rect.center().y);
+        let stop_rect = Rect::from_center_size(stop_center, Vec2::splat(20.0));
         let stop_resp = if has_stop || has_ring {
             Some(ui.interact(stop_rect, Id::new("pill_stop"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Stop SkyDesk"))
         } else {
@@ -2085,33 +2140,36 @@ impl SkyDeskApp {
         let stop_clicked = stop_resp.as_ref().map(|r| r.clicked()).unwrap_or(false);
         let pill_clicked = pill_resp.clicked() && !stop_clicked;
 
-        // Feathered multi-layer soft shadow under the frosted white pill (no hard dark rim!).
-        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 4.0)).expand(3.0), pill_h * 0.5 + 3.0, shadow_a(8));
-        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), pill_h * 0.5 + 1.5, shadow_a(12));
-        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 1.0)), pill_h * 0.5, shadow_a(16));
-        p.rect_filled(pill_rect, pill_h * 0.5, if pill_resp.hovered() { WHITE } else { rgba(252, 254, 255, 248) });
-        p.rect_stroke(pill_rect, pill_h * 0.5, Stroke::new(1.0_f32, white_a(240)), StrokeKind::Inside);
+        // Restrained, ultra-soft translucent shadow + crisp subtle rim (no heavy dark block).
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), pill_h * 0.5 + 1.5, shadow_a(9));
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 1.0)), pill_h * 0.5, shadow_a(14));
+        p.rect_filled(
+            pill_rect,
+            pill_h * 0.5,
+            if pill_resp.hovered() { rgba(255, 255, 255, 248) } else { rgba(249, 252, 255, 234) },
+        );
+        p.rect_stroke(pill_rect, pill_h * 0.5, Stroke::new(1.0_f32, white_a(230)), StrokeKind::Inside);
 
         let text_col = if st == OrbState::Error { ERROR_RED } else if st == OrbState::Success { OK_GREEN } else { TEXT };
-        let text_x = if has_stop || has_ring { pill_rect.left() + 18.0 } else { pill_rect.center().x };
+        let text_x = if has_stop || has_ring { pill_rect.left() + 13.0 } else { pill_rect.center().x };
         let align = if has_stop || has_ring { Align2::LEFT_CENTER } else { Align2::CENTER_CENTER };
         if let Some(sub) = &sub_text {
-            let shown_sub = truncate_to_width(&p, sub, sub_font.clone(), pill_w - right_slot - 28.0);
-            p.text(Pos2::new(text_x, pill_rect.top() + 13.0), align, label, lbl_font, text_col);
-            p.text(Pos2::new(text_x, pill_rect.bottom() - 12.0), align, shown_sub, sub_font, TEXT_SECONDARY);
+            let shown_sub = smart_shorten_words(sub, 36);
+            p.text(Pos2::new(text_x, pill_rect.top() + 10.5), align, label, lbl_font, text_col);
+            p.text(Pos2::new(text_x, pill_rect.bottom() - 9.5), align, shown_sub, sub_font, TEXT_SECONDARY);
         } else {
             p.text(Pos2::new(text_x, pill_rect.center().y), align, label, lbl_font, text_col);
         }
 
         if has_stop {
             if let Some(resp) = stop_resp.as_ref() {
-                paint_stop_button(&p, stop_center, 20.0, resp.hovered(), resp.is_pointer_button_down_on());
+                paint_stop_button(&p, stop_center, 17.0, resp.hovered(), resp.is_pointer_button_down_on());
             }
         } else if has_ring {
             if self.orb_ctrl.reduced_motion {
-                p.circle_filled(stop_center, 4.5, ACCENT);
+                p.circle_filled(stop_center, 3.8, ACCENT);
             } else {
-                paint_step_ring(&p, stop_center, 7.0, t, ACCENT);
+                paint_step_ring(&p, stop_center, 5.8, t, ACCENT);
             }
         }
 
@@ -3783,6 +3841,34 @@ fn truncate_chars(s: &str, max: usize) -> String {
     } else {
         let cut: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+/// Shortens text cleanly on a word boundary so active messages never slice mid-word.
+fn smart_shorten_words(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    for word in trimmed.split_whitespace() {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > max_chars.saturating_sub(1) {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        trimmed.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+    } else {
+        out + "…"
     }
 }
 

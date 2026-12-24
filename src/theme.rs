@@ -335,9 +335,9 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Generates a silky-smooth 160x160 neutral-tinted-white 7-petal frosted-cloud
-/// blossom texture using continuous floral SDF + smooth internal light folds
-/// (zero hard circles, zero eyeball center, matches the concept board!).
+/// Generates a crisp, refined 160x160 7-lobe translucent blue cloud-blossom
+/// texture with restrained glow, clean silhouette, and layered inner depth
+/// (no excessive bloom, no neon brightness, zero continuous spinning).
 fn build_orb_texture(ctx: &egui::Context) -> egui::TextureHandle {
     const N: usize = 160;
     let mut pixels = vec![Color32::TRANSPARENT; N * N];
@@ -351,39 +351,37 @@ fn build_orb_texture(ctx: &egui::Context) -> egui::TextureHandle {
             let r = (nx * nx + ny * ny).sqrt();
             let a = ny.atan2(nx) - rot;
 
-            // Smooth 7-petal scalloped cloud radius.
+            // Clean, recognizable 7-lobe scalloped silhouette.
             let lobe = (a * 7.0).cos() * 0.5 + 0.5;
-            let petal_r = 0.67 + 0.085 * lobe.powf(0.85);
+            let petal_r = 0.69 + 0.095 * lobe.powf(0.88);
             let sd = r - petal_r;
 
-            // Very soft feathered outer atmospheric bloom + crisp frosted edge.
-            let bloom_a = (1.0 - smoothstep(-0.02, 0.24, sd)) * 0.30;
-            let rim_band = (1.0 - smoothstep(0.0, 0.065, sd.abs())) * 0.85;
-            let body_a = 1.0 - smoothstep(-0.02, 0.015, sd);
+            // Restrained outer halo (tight & refined, NOT a big bright blob).
+            let bloom_a = (1.0 - smoothstep(0.0, 0.12, sd)) * 0.14;
+            let rim_band = (1.0 - smoothstep(0.0, 0.042, sd.abs())) * 0.72;
+            let body_a = 1.0 - smoothstep(-0.018, 0.012, sd);
 
             if body_a <= 0.001 && bloom_a <= 0.001 {
                 continue;
             }
 
-            // Internal smooth luminous gradient folds (cyan top-left -> azure center -> deep cobalt bottom-right).
-            let light_tl = (1.0 - smoothstep(0.0, 1.05, ((nx + 0.24).powi(2) + (ny + 0.28).powi(2)).sqrt())) * 0.95;
-            let depth_br = (1.0 - smoothstep(0.0, 0.92, ((nx - 0.16).powi(2) + (ny - 0.18).powi(2)).sqrt())) * 0.78;
-            let inner_core = (1.0 - smoothstep(0.0, 0.44, ((nx - 0.02).powi(2) + (ny - 0.04).powi(2)).sqrt())) * 0.55;
-            let swirl = ((a * 3.0 + r * 4.5).sin() * 0.5 + 0.5) * smoothstep(0.05, 0.42, r) * (1.0 - smoothstep(0.45, 0.78, r));
+            // Deeper, richer translucent sky-to-cobalt gradient layers for premium depth.
+            let light_tl = (1.0 - smoothstep(0.0, 0.96, ((nx + 0.25).powi(2) + (ny + 0.28).powi(2)).sqrt())) * 0.88;
+            let depth_br = (1.0 - smoothstep(0.0, 0.88, ((nx - 0.18).powi(2) + (ny - 0.20).powi(2)).sqrt())) * 0.82;
+            let inner_core = (1.0 - smoothstep(0.0, 0.42, ((nx - 0.03).powi(2) + (ny - 0.04).powi(2)).sqrt())) * 0.50;
+            let swirl = ((a * 3.0 + r * 4.5).sin() * 0.5 + 0.5) * smoothstep(0.08, 0.42, r) * (1.0 - smoothstep(0.45, 0.76, r));
 
-            // Base luminous sky blue-white shading stored in neutral luminance/channel weights
-            // so `paint_orb_controlled` can cleanly tint it for Idle/Listening/Working/Success/Error.
-            let mut cr = 0.38 + 0.48 * light_tl + 0.14 * swirl - 0.22 * depth_br - 0.16 * inner_core;
-            let mut cg = 0.68 + 0.30 * light_tl + 0.10 * swirl - 0.24 * depth_br - 0.18 * inner_core;
-            let mut cb = 0.96 + 0.04 * light_tl - 0.04 * depth_br;
+            let mut cr = 0.20 + 0.36 * light_tl + 0.10 * swirl - 0.14 * depth_br - 0.12 * inner_core;
+            let mut cg = 0.52 + 0.32 * light_tl + 0.08 * swirl - 0.20 * depth_br - 0.16 * inner_core;
+            let mut cb = 0.92 + 0.08 * light_tl - 0.06 * depth_br;
 
-            // Translucent frosted white outer petal rim + soft halo.
-            let rim_mix = (rim_band * body_a + (1.0 - body_a) * 0.9).clamp(0.0, 1.0) * 0.52;
-            cr = cr * (1.0 - rim_mix) + 0.94 * rim_mix;
-            cg = cg * (1.0 - rim_mix) + 0.98 * rim_mix;
+            // Thin, crisp translucent white rim giving clean separation on light & dark wallpapers.
+            let rim_mix = (rim_band * body_a).clamp(0.0, 1.0) * 0.46;
+            cr = cr * (1.0 - rim_mix) + 0.96 * rim_mix;
+            cg = cg * (1.0 - rim_mix) + 0.99 * rim_mix;
             cb = cb * (1.0 - rim_mix) + 1.00 * rim_mix;
 
-            let out_a = (body_a * 0.96 + bloom_a * (1.0 - body_a)).clamp(0.0, 1.0);
+            let out_a = (body_a * 0.94 + bloom_a * (1.0 - body_a)).clamp(0.0, 1.0);
             pixels[y * N + x] = Color32::from_rgba_unmultiplied(
                 (cr.clamp(0.0, 1.0) * 255.0).round() as u8,
                 (cg.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -393,7 +391,7 @@ fn build_orb_texture(ctx: &egui::Context) -> egui::TextureHandle {
         }
     }
     let img = egui::ColorImage { size: [N, N], pixels };
-    ctx.load_texture("skydesk_orb_sdf", img, egui::TextureOptions::LINEAR)
+    ctx.load_texture("skydesk_orb_sdf_v2", img, egui::TextureOptions::LINEAR)
 }
 
 /// Renders the SkyDesk orb using our silky cached SDF blossom texture — calm, luminous,
@@ -407,31 +405,31 @@ pub fn paint_orb_controlled(painter: &Painter, center: Pos2, diameter: f32, ctrl
         (0.0, 1.0, None)
     } else {
         match st {
-            OrbState::Idle => ((t * 1.15).sin() * 1.1, 1.0 + 0.012 * (t * 1.15).sin(), None),
-            OrbState::Listening => (0.0, 1.0 + 0.042 * (t * 2.5).sin(), None),
-            OrbState::Understanding => (0.0, 1.0 + 0.018 * (t * 1.8).sin(), None),
-            OrbState::Working => (0.0, 1.0 + 0.022 * (t * 2.2).cos(), None),
+            OrbState::Idle => ((t * 1.1).sin() * 0.8, 1.0 + 0.008 * (t * 1.1).sin(), None),
+            OrbState::Listening => (0.0, 1.0 + 0.032 * (t * 2.2).sin(), None),
+            OrbState::Understanding => (0.0, 1.0 + 0.014 * (t * 1.7).sin(), None),
+            OrbState::Working => (0.0, 1.0 + 0.016 * (t * 2.0).cos(), None),
             OrbState::Speaking => {
-                let amp = (0.35 + 0.65 * ctrl.audio_level) * ((t * 5.0).sin() * 0.5 + 0.5);
-                (0.0, 1.0 + 0.045 * amp, None)
+                let amp = (0.35 + 0.65 * ctrl.audio_level) * ((t * 4.8).sin() * 0.5 + 0.5);
+                (0.0, 1.0 + 0.035 * amp, None)
             }
             OrbState::Success => {
-                let p = (se / 0.85).clamp(0.0, 1.0);
-                let rg = if p < 1.0 { Some((p, rgba(0x14, 0x9C, 0x76, ((1.0 - p) * 110.0) as u8))) } else { None };
-                (0.0, 1.0 + 0.045 * (p * std::f32::consts::PI).sin(), rg)
+                let p = (se / 0.80).clamp(0.0, 1.0);
+                let rg = if p < 1.0 { Some((p, rgba(0x12, 0x9B, 0x6C, ((1.0 - p) * 95.0) as u8))) } else { None };
+                (0.0, 1.0 + 0.032 * (p * std::f32::consts::PI).sin(), rg)
             }
             OrbState::Error => {
-                let p = (se / 0.70).clamp(0.0, 1.0);
-                let rg = if p < 1.0 { Some((p, rgba(0xD1, 0x3F, 0x4B, ((1.0 - p) * 95.0) as u8))) } else { None };
-                (0.0, 1.0 + 0.02 * (p * std::f32::consts::PI).sin(), rg)
+                let p = (se / 0.65).clamp(0.0, 1.0);
+                let rg = if p < 1.0 { Some((p, rgba(0xD1, 0x3F, 0x4B, ((1.0 - p) * 85.0) as u8))) } else { None };
+                (0.0, 1.0 + 0.018 * (p * std::f32::consts::PI).sin(), rg)
             }
         }
     };
 
     let c = center + Vec2::new(0.0, float_y);
-    let draw_d = diameter * 1.30 * scale; // includes soft feathered bloom border
+    let draw_d = diameter * 1.18 * scale; // refined tight bloom footprint
     if let Some((p, col)) = ring {
-        painter.circle_stroke(c, diameter * 0.5 * (1.06 + p * 0.42), Stroke::new(1.8_f32 * (1.0 - p * 0.4), col));
+        painter.circle_stroke(c, diameter * 0.44 * (1.06 + p * 0.34), Stroke::new(1.5_f32 * (1.0 - p * 0.4), col));
     }
 
     let tex = ORB_TEX.get_or_init(|| build_orb_texture(painter.ctx()));
