@@ -291,6 +291,65 @@ class UiaBridge:
         except Exception as exc:
             return {"ok": False, "pid": self._pid, "error": f"ExpandCollapsePattern failed on '{name}': {exc}"}
 
+    def fill_form(self, expected_handle: int, fields: list) -> dict:
+        """Batch-fills multiple native Windows UIA controls (ValuePattern/TogglePattern/SelectionItemPattern)
+        in one fast call with zero artificial per-field delays and readback verification.
+        Aborts cleanly if the window handle changed (prevents cascading wrong-field writes!)."""
+        if expected_handle != self._last_handle:
+            return {"ok": False, "error": "Stale window handle — re-run uia_snapshot before filling.", "pid": self._pid}
+        if not isinstance(fields, list) or not fields:
+            return {"ok": False, "error": "fill_form requires non-empty `fields` list.", "pid": self._pid}
+        results = []
+        all_ok = True
+        all_ver = True
+        for idx, item in enumerate(fields):
+            tid = int(item.get("target_id", -1))
+            val = item.get("value")
+            if tid not in self._last_map:
+                all_ok = False
+                all_ver = False
+                results.append({"target_id": tid, "ok": False, "error": "Control ID missing or stale"})
+                if idx == 0:
+                    # Stop immediately if the first field fails to avoid cascading errors!
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "aborted_on_first_field": True,
+                        "pid": self._pid,
+                        "tier": "windows_uia",
+                        "moved_physical_cursor": False,
+                        "results": results,
+                    }
+                continue
+            ctrl, name, _bounds, enabled = self._last_map[tid]
+            if not enabled:
+                all_ok = False
+                all_ver = False
+                results.append({"target_id": tid, "name": name, "ok": False, "error": "disabled"})
+                continue
+            role = (ctrl.element_info.control_type or "").lower()
+            if role == "checkbox":
+                r = self.toggle(expected_handle, tid)
+            elif role in ("radiobutton", "listitem", "tabitem"):
+                r = self.select_item(expected_handle, tid)
+            else:
+                r = self.set_value(expected_handle, tid, str(val if val is not None else ""))
+            ok = bool(r.get("ok"))
+            ver = bool(r.get("verified"))
+            if not ok:
+                all_ok = False
+            if not ver:
+                all_ver = False
+            results.append({"target_id": tid, "name": name, "ok": ok, "verified": ver, "actual": r.get("actual", "")})
+        return {
+            "ok": all_ok,
+            "verified": all_ok and all_ver,
+            "pid": self._pid,
+            "tier": "windows_uia",
+            "moved_physical_cursor": False,
+            "results": results,
+        }
+
     def set_range_value(self, expected_handle: int, target_id: int, value: float) -> dict:
         """Sets a numeric slider/spinner control via UIA RangeValuePattern WITHOUT moving the mouse."""
         if expected_handle != self._last_handle or target_id not in self._last_map:
@@ -462,6 +521,8 @@ def main() -> None:
                 )
             elif cmd == "set_value":
                 res = bridge.set_value(int(req.get("handle", 0)), int(req.get("target_id", -1)), str(req.get("value", "")))
+            elif cmd == "fill_form":
+                res = bridge.fill_form(int(req.get("handle", 0)), req.get("fields") or [])
             elif cmd == "toggle":
                 res = bridge.toggle(int(req.get("handle", 0)), int(req.get("target_id", -1)))
             elif cmd == "select":

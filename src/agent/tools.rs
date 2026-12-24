@@ -234,6 +234,7 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         "uia_snapshot"
         | "uia_invoke"
         | "uia_set_value"
+        | "uia_fill_form"
         | "uia_set_range_value"
         | "uia_toggle"
         | "uia_select"
@@ -286,6 +287,7 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "close_application"
             | "uia_invoke"
             | "uia_set_value"
+            | "uia_fill_form"
             | "uia_toggle"
             | "uia_select"
             | "browser_navigate"
@@ -412,6 +414,21 @@ pub fn execute_tool_with_opts(
             } else {
                 check_cancelled(cancel)?;
                 crate::uia_worker::set_value(handle, target_id, val).and_then(|v| {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                    if ok { Ok((s, ver, vec![])) } else { Err(s) }
+                })
+            }
+        }
+        "uia_fill_form" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let fields = args.get("fields").cloned().unwrap_or_else(|| json!([]));
+            if handle == 0 {
+                Err("uia_fill_form requires valid positive `handle` from uia_snapshot.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                crate::uia_worker::fill_form(handle, fields).and_then(|v| {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                     let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
                     let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;

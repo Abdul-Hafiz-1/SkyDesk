@@ -272,6 +272,10 @@ pub fn set_value(handle: i64, target_id: i64, value: &str) -> Result<Value, Stri
     request(json!({"cmd": "set_value", "handle": handle, "target_id": target_id, "value": value}))
 }
 
+pub fn fill_form(handle: i64, fields: Value) -> Result<Value, String> {
+    request(json!({"cmd": "fill_form", "handle": handle, "fields": fields}))
+}
+
 pub fn toggle(handle: i64, target_id: i64) -> Result<Value, String> {
     request(json!({"cmd": "toggle", "handle": handle, "target_id": target_id}))
 }

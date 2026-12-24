@@ -3,6 +3,13 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CredentialProfile {
+    pub name: String,
+    /// Encrypted via Windows DPAPI in `settings.json`; never logged or displayed in plaintext.
+    pub api_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     /// Mirrors the original "Keep focus in Skydive" setting.
@@ -35,6 +42,12 @@ pub struct AppSettings {
     pub ai_api_key: String,
     /// Optional separate free Google AI Studio key for Gemini Live / Vision.
     pub gemini_api_key: String,
+    /// User-named Gemini credential profiles (DPAPI encrypted; strictly manual selection, never auto-rotated!).
+    #[serde(default)]
+    pub credential_profiles: Vec<CredentialProfile>,
+    /// Active profile name inside `credential_profiles` (empty = use main `ai_api_key`/`gemini_api_key`).
+    #[serde(default)]
+    pub active_credential_profile: String,
     /// Optional custom endpoint override (e.g. Ollama URL).
     pub ai_endpoint: String,
     /// Enforce strict free-tier-only allowlist (cannot be bypassed to paid tiers).
@@ -106,6 +119,8 @@ impl Default for AppSettings {
             ai_model: String::new(),
             ai_api_key: String::new(),
             gemini_api_key: String::new(),
+            credential_profiles: Vec::new(),
+            active_credential_profile: String::new(),
             ai_endpoint: String::new(),
             free_tier_only: true,
             max_daily_requests: 500,
@@ -221,9 +236,13 @@ impl AppSettings {
             Err(_) => Self::default(),
         };
         let had_plain = (!s.ai_api_key.is_empty() && !s.ai_api_key.starts_with("dpapi:"))
-            || (!s.gemini_api_key.is_empty() && !s.gemini_api_key.starts_with("dpapi:"));
+            || (!s.gemini_api_key.is_empty() && !s.gemini_api_key.starts_with("dpapi:"))
+            || s.credential_profiles.iter().any(|p| !p.api_key.is_empty() && !p.api_key.starts_with("dpapi:"));
         s.ai_api_key = crate::security::unprotect_secret(&s.ai_api_key);
         s.gemini_api_key = crate::security::unprotect_secret(&s.gemini_api_key);
+        for p in &mut s.credential_profiles {
+            p.api_key = crate::security::unprotect_secret(&p.api_key);
+        }
         // Migrate legacy plaintext API key to Windows DPAPI automatically.
         if had_plain {
             s.save();
@@ -251,6 +270,9 @@ impl AppSettings {
         let mut copy = self.clone();
         copy.ai_api_key = crate::security::protect_secret(&self.ai_api_key);
         copy.gemini_api_key = crate::security::protect_secret(&self.gemini_api_key);
+        for p in &mut copy.credential_profiles {
+            p.api_key = crate::security::protect_secret(&p.api_key);
+        }
         if let Ok(text) = serde_json::to_string_pretty(&copy) {
             let _ = fs::write(settings_path(), text);
         }

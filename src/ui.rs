@@ -3312,6 +3312,9 @@ impl SkyDeskApp {
                 LiveEvent::FrameError(detail) => {
                     diagnostics::record(0, "screen_frame_err", false, &detail);
                 }
+                LiveEvent::Latency { stage, ms } => {
+                    diagnostics::record(0, "live_latency", true, format!("{stage}={ms}ms"));
+                }
                 LiveEvent::AuthError(detail) => {
                     let msg = format!("Gemini Live authentication error — {detail}");
                     diagnostics::record(0, "live_auth_error", false, &msg);

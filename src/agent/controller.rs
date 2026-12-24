@@ -179,6 +179,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "tile_windows"
             | "uia_invoke"
             | "uia_set_value"
+            | "uia_fill_form"
             | "uia_toggle"
             | "uia_select"
             | "uia_expand_collapse"

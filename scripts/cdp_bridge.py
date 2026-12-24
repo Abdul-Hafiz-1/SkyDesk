@@ -384,11 +384,25 @@ def run_cmd(req: dict) -> dict:
             const countVisible = () => Array.from(document.querySelectorAll('input,select,textarea')).filter(isVis).length;
             const beforeCount = countVisible();
             const results = [];
-            for (const item of items) {{
+            for (let i = 0; i < items.length; i++) {{
+                const item = items[i];
                 const sel = item.selector || '';
                 const el = sel ? document.querySelector(sel) : null;
                 if (!el) {{
                     results.push({{selector: sel, ok: false, error: 'Field not found'}});
+                    if (i === 0) {{
+                        return {{
+                            ok: false,
+                            verified: false,
+                            aborted_on_first_field: true,
+                            results,
+                            before_field_count: beforeCount,
+                            after_field_count: beforeCount,
+                            conditional_fields_added: 0,
+                            missing_required: [],
+                            validation_errors: ['First field selector could not be resolved — aborted batch to prevent cascading errors.'],
+                        }};
+                    }}
                     continue;
                 }}
                 el.scrollIntoView({{block: 'center'}});

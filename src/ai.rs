@@ -90,6 +90,15 @@ pub fn is_enabled(settings: &AppSettings) -> bool {
 }
 
 fn gemini_key(settings: &AppSettings) -> &str {
+    // Respect explicit user-selected DPAPI credential profile first (never auto-rotates!).
+    let prof_name = settings.active_credential_profile.trim();
+    if !prof_name.is_empty() {
+        if let Some(p) = settings.credential_profiles.iter().find(|p| p.name.trim() == prof_name) {
+            if !p.api_key.trim().is_empty() {
+                return p.api_key.trim();
+            }
+        }
+    }
     // When Gemini is selected as the main provider, prefer the visible `ai_api_key` field
     // so pasting a new key there is NEVER shadowed by a stale hidden `gemini_api_key`.
     if settings.ai_provider == "gemini" && !settings.ai_api_key.trim().is_empty() {

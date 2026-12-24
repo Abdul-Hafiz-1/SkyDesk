@@ -57,7 +57,10 @@ import time
 PINNED_MODEL = "models/gemini-live-1"
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
-CHUNK_FRAMES = 1600  # 100 ms @ 16 kHz
+CHUNK_FRAMES = 800  # 50 ms @ 16 kHz (halved from 100 ms for lower framing latency)
+LOCAL_HANGOVER_SECS = 0.40  # 400 ms (reduced from 1.25 s — saves 850 ms every turn!)
+SERVER_SILENCE_DURATION_MS = 500
+SERVER_PREFIX_PADDING_MS = 30
 DEFAULT_MAX_SESSION_MINUTES = 60
 MAX_RECONNECT_ATTEMPTS = 3
 
@@ -77,7 +80,9 @@ SYSTEM_INSTRUCTION = (
     "If a tool fails and returns `[Recovery hint]`, follow that alternative strategy instead of repeating the same call. "
     "To maximize, minimize, restore, or snap a window, ALWAYS call `maximize_window`, `minimize_window`, `restore_window`, or `snap_window` — "
     "NEVER press Win+Up, Win+Q, Win+S, Win+X, or Alt+Space hotkeys! "
-    "CRITICAL RELIABILITY RULE: Issue AT MOST ONE desktop-changing action per turn, then STOP and wait for its tool result and fresh post-action `[Screen snapshot]` before deciding the next action! "
+    "SPEED & BATCHING RULE: For low-risk deterministic workflows and multi-field forms, execute them in ONE fast batch using "
+    "`browser_fill_form`, `uia_fill_form`, or `run_batch` — do NOT pause after every single field! "
+    "Only stop to inspect a fresh `[Screen snapshot]` between uncertain Tier 3 coordinate clicks, drags, or consequential actions. "
     "To open a browser tab, ALWAYS use `browser_open_tab` (never call `open_url` twice). "
     "For numeric inputs, sliders, or +/- counters, ALWAYS prefer `adjust_numeric` or `uia_set_range_value` — NEVER burst-click `+` or `-`! "
     "For scrolling, ALWAYS start with `amount=1` (conservative single notch) and observe the result before scrolling again. "
@@ -739,6 +744,28 @@ SKYDESK_TOOL_DECLARATIONS = [
         },
     },
     {
+        "name": "uia_fill_form",
+        "description": "Batch-fill multiple native Windows form controls (ValuePattern/TogglePattern/SelectionItemPattern) in one fast call with readback verification and zero mouse movement.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "fields": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "target_id": {"type": "INTEGER"},
+                            "value": {"type": "STRING"},
+                        },
+                        "required": ["target_id", "value"],
+                    },
+                },
+            },
+            "required": ["handle", "fields"],
+        },
+    },
+    {
         "name": "uia_set_value",
         "description": "Set text on a native Windows control via UIA ValuePattern without moving the physical mouse.",
         "parameters": {
@@ -849,6 +876,14 @@ def load_gemini_api_key() -> tuple[str, str]:
         try:
             with open(settings_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
+            # Respect explicit user-selected DPAPI credential profile if configured (never auto-rotates accounts!).
+            active_prof = (cfg.get("active_credential_profile") or "").strip()
+            if active_prof and isinstance(cfg.get("credential_profiles"), list):
+                for prof in cfg["credential_profiles"]:
+                    if isinstance(prof, dict) and (prof.get("name") or "").strip() == active_prof:
+                        praw = (prof.get("api_key") or "").strip()
+                        if praw:
+                            return _dpapi_unprotect(praw).strip(), f"dpapi:profile:{active_prof}"
             # When Gemini is selected as the main provider, prefer the visible `ai_api_key` field
             # so pasting a new key in Settings is never shadowed by a stale hidden `gemini_api_key`.
             raw = ""
@@ -872,7 +907,7 @@ def classify_ws_error(msg: str) -> str:
     return "transient"
 
 
-def build_setup_payload(resume_handle: str | None = None) -> dict:
+def build_setup_payload(resume_handle: str | None = None, include_vad: bool = True) -> dict:
     setup: dict = {
         "model": PINNED_MODEL,
         "generationConfig": {
@@ -885,6 +920,15 @@ def build_setup_payload(resume_handle: str | None = None) -> dict:
         "sessionResumption": {"handle": resume_handle} if resume_handle else {},
         "tools": [{"functionDeclarations": SKYDESK_TOOL_DECLARATIONS}],
     }
+    if include_vad:
+        setup["realtimeInputConfig"] = {
+            "automaticActivityDetection": {
+                "disabled": False,
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                "prefixPaddingMs": SERVER_PREFIX_PADDING_MS,
+                "silenceDurationMs": SERVER_SILENCE_DURATION_MS,
+            }
+        }
     return {"setup": setup}
 
 
@@ -975,6 +1019,10 @@ class GeminiLiveWorker:
         self._deferred_frame: tuple | None = None
         self._speech_active = False
         self._last_voice_ts = 0.0
+        self._audio_end_ts = 0.0
+        self._turn_first_resp_reported = False
+        self._turn_first_tool_reported = False
+        self._pre_roll_chunk: bytes | None = None
 
     def set_state(self, state: str, detail: str = "") -> None:
         self.state = state
@@ -1101,12 +1149,8 @@ class GeminiLiveWorker:
         if self.ws is None:
             emit({"event": "frame_error", "detail": "Not connected to Gemini Live."})
             return
-        # Never interleave clientContent between an unanswered toolCall and its toolResponse.
-        if self._pending_tool_calls:
-            self._deferred_frame = (
-                mime, data_b64, window_title, frame_w, frame_h, desktop_x, desktop_y, desktop_w, desktop_h, uia_hint
-            )
-            return
+        # Stream frames continuously even while a tool call executes so the model NEVER goes
+        # visually blind during drags, launches, or form workflows (serialized via _ws_send_lock).
         parts_meta = []
         if window_title:
             parts_meta.append(f"window: {window_title}")
@@ -1262,13 +1306,18 @@ class GeminiLiveWorker:
 
         async def send_audio():
             VOICE_RMS_THRESHOLD = 280.0
-            HANGOVER_SECS = 1.25
+            HANGOVER_SECS = LOCAL_HANGOVER_SECS
             while not self.stop_event.is_set():
                 try:
-                    chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.25)
+                    chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.15)
                 except asyncio.TimeoutError:
                     if self._speech_active and (time.monotonic() - self._last_voice_ts) >= HANGOVER_SECS:
                         self._speech_active = False
+                        self._audio_end_ts = time.monotonic()
+                        self._turn_first_resp_reported = False
+                        self._turn_first_tool_reported = False
+                        vad_ms = int((self._audio_end_ts - self._last_voice_ts) * 1000)
+                        emit({"event": "latency", "stage": "local_vad_end", "vad_end_ms": vad_ms})
                         try:
                             await self._ws_send({"realtimeInput": {"audioStreamEnd": True}})
                         except Exception:
@@ -1279,12 +1328,28 @@ class GeminiLiveWorker:
                 now = time.monotonic()
                 rms = audio_rms_int16(chunk)
                 if rms >= VOICE_RMS_THRESHOLD:
+                    was_active = self._speech_active
                     self._speech_active = True
                     self._last_voice_ts = now
+                    # Send 50 ms pre-roll chunk on speech onset so first consonant is never clipped!
+                    if not was_active and self._pre_roll_chunk is not None:
+                        pre = self._pre_roll_chunk
+                        self._pre_roll_chunk = None
+                        await self._ws_send({
+                            "realtimeInput": {
+                                "mediaChunks": [{"mimeType": f"audio/pcm;rate={INPUT_SAMPLE_RATE}", "data": base64.b64encode(pre).decode("ascii")}]
+                            }
+                        })
                 elif not self._speech_active:
+                    self._pre_roll_chunk = chunk
                     continue
                 elif (now - self._last_voice_ts) >= HANGOVER_SECS:
                     self._speech_active = False
+                    self._audio_end_ts = now
+                    self._turn_first_resp_reported = False
+                    self._turn_first_tool_reported = False
+                    vad_ms = int((self._audio_end_ts - self._last_voice_ts) * 1000)
+                    emit({"event": "latency", "stage": "local_vad_end", "vad_end_ms": vad_ms})
                     await self._ws_send({"realtimeInput": {"audioStreamEnd": True}})
                     continue
                 msg = {
@@ -1317,6 +1382,9 @@ class GeminiLiveWorker:
                             emit({"event": "resumption_updated", "resumable": True})
 
                     if "toolCall" in msg:
+                        if self._audio_end_ts > 0 and not self._turn_first_tool_reported:
+                            self._turn_first_tool_reported = True
+                            emit({"event": "latency", "stage": "first_tool_call", "ms_since_vad_end": int((time.monotonic() - self._audio_end_ts) * 1000)})
                         for fc in msg["toolCall"].get("functionCalls", []):
                             cid = fc.get("id", "")
                             if cid:
@@ -1341,6 +1409,9 @@ class GeminiLiveWorker:
                             if t:
                                 emit({"event": "output_transcript", "text": t})
                         if "modelTurn" in sc:
+                            if self._audio_end_ts > 0 and not self._turn_first_resp_reported:
+                                self._turn_first_resp_reported = True
+                                emit({"event": "latency", "stage": "first_model_response", "ms_since_vad_end": int((time.monotonic() - self._audio_end_ts) * 1000)})
                             for part in sc["modelTurn"].get("parts", []):
                                 inline = part.get("inlineData") or {}
                                 mime = (inline.get("mimeType") or "").lower()

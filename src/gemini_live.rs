@@ -33,6 +33,7 @@ pub enum LiveEvent {
     Ack { id: Option<u64>, ok: bool, detail: String },
     FrameAck { frames_sent: u64, mime: String },
     FrameError(String),
+    Latency { stage: String, ms: u64 },
     Exited,
 }
 
@@ -87,6 +88,14 @@ pub fn parse_live_event(line: &str) -> Option<LiveEvent> {
         "frame_error" => Some(LiveEvent::FrameError(
             v.get("detail").and_then(|x| x.as_str()).unwrap_or("Frame error").to_string(),
         )),
+        "latency" => Some(LiveEvent::Latency {
+            stage: v.get("stage").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ms: v
+                .get("ms_since_vad_end")
+                .or_else(|| v.get("vad_end_ms"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+        }),
         _ => None,
     }
 }
