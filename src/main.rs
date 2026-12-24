@@ -11,6 +11,7 @@ mod diagnostics;
 mod engine;
 mod gemini_live;
 mod http;
+mod hud;
 mod info_tools;
 mod input_monitor;
 mod providers;

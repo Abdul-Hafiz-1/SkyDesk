@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import wave
 
 
@@ -132,8 +133,16 @@ class TtsEngine:
                         / 32768.0
                     )
                 sd.play(pcm, samplerate=sr, blocking=False)
+                t_start = time.monotonic()
+                win = max(1, int(sr * 0.06))
                 while sd.get_stream() is not None and sd.get_stream().active:
-                    if self._stop.wait(0.04):
+                    idx = int((time.monotonic() - t_start) * sr)
+                    seg = pcm[idx : idx + win]
+                    if len(seg) > 0:
+                        rms = float(np.sqrt(np.mean(seg * seg)))
+                        lvl = min(1.0, max(0.0, rms / 0.22))
+                        emit(f"LEVEL:{lvl:.3f}")
+                    if self._stop.wait(0.085):
                         sd.stop()
                         emit(f"STOPPED:{req_id}")
                         return

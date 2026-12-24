@@ -5,6 +5,10 @@ use crate::cursor_overlay;
 use crate::diagnostics;
 use crate::engine::{self, Action};
 use crate::gemini_live::{GeminiLiveProcess, LiveEvent};
+use crate::hud::{
+    self, AudioLevelSample, HudInputs, HudLayout, HudMessage, HudMessageSlot, HudPresentation,
+    HudTokens, MessageLayoutCache, MessagePriority, MessageSource,
+};
 use crate::input_monitor;
 use crate::providers;
 use crate::router::{self, IntentCategory};
@@ -30,8 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WINDOW_W: f32 = 820.0;
 pub const WINDOW_H: f32 = 540.0;
-pub const COMPACT_W: f32 = 380.0;
-pub const COMPACT_H: f32 = 160.0;
+pub const COMPACT_W: f32 = 280.0;
+pub const COMPACT_H: f32 = 112.0;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(420);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,8 +170,13 @@ pub struct SkyDeskApp {
     live_tool_tx: Sender<LiveToolMsg>,
     live_tool_rx: Receiver<LiveToolMsg>,
     live_in_buf: String,
+    live_in_updated_at: Option<Instant>,
     live_intent: agent::intent_engine::IncrementalIntent,
     live_out_buf: String,
+    live_out_updated_at: Option<Instant>,
+    live_speaking_state: bool,
+    mic_audio: AudioLevelSample,
+    tts_audio: AudioLevelSample,
     screen_sched: ScreenScheduler,
     screen_hint_tx: Sender<(String, String)>,
     screen_hint_rx: Receiver<(String, String)>,
@@ -180,12 +189,16 @@ pub struct SkyDeskApp {
 
     working: Option<u64>,
     working_since: Option<Instant>,
+    last_completed_at: Option<Instant>,
+    last_cancelled_at: Option<Instant>,
+    last_error_at: Option<Instant>,
     active_cancel: Option<Arc<AtomicBool>>,
     active_pause: Option<Arc<AtomicBool>>,
     task_ledger: agent::ledger::TaskLedger,
     approvals: agent::approval::ApprovalQueue,
-    live_caption: Option<String>,
-    live_caption_sender: String,
+    hud_msg: HudMessageSlot,
+    msg_layout_cache: MessageLayoutCache,
+    last_compact_size: Option<Vec2>,
     subtitle_dark_theme: bool,
     last_lum_sample: Option<Instant>,
     pending_confirm: Option<String>,
@@ -279,8 +292,13 @@ impl SkyDeskApp {
             live_tool_tx,
             live_tool_rx,
             live_in_buf: String::new(),
+            live_in_updated_at: None,
             live_intent: agent::intent_engine::IncrementalIntent::default(),
             live_out_buf: String::new(),
+            live_out_updated_at: None,
+            live_speaking_state: false,
+            mic_audio: AudioLevelSample::default(),
+            tts_audio: AudioLevelSample::default(),
             screen_sched: ScreenScheduler::default(),
             screen_hint_tx,
             screen_hint_rx,
@@ -292,12 +310,16 @@ impl SkyDeskApp {
             voice_started_at: None,
             working: None,
             working_since: None,
+            last_completed_at: None,
+            last_cancelled_at: None,
+            last_error_at: None,
             active_cancel: None,
             active_pause: None,
             task_ledger: if is_shot { agent::ledger::TaskLedger::default() } else { agent::ledger::TaskLedger::load().unwrap_or_default() },
             approvals: agent::approval::ApprovalQueue::default(),
-            live_caption: None,
-            live_caption_sender: "SkyDesk".to_string(),
+            hud_msg: HudMessageSlot::default(),
+            msg_layout_cache: MessageLayoutCache::default(),
+            last_compact_size: None,
             subtitle_dark_theme: true,
             last_lum_sample: None,
             pending_confirm: None,
@@ -390,8 +412,14 @@ impl SkyDeskApp {
                 self.nav_page = NavPage::About;
             }
             "caption" => {
-                self.live_caption = Some("Hello everyone — I'll be right back in five minutes.".to_string());
-                self.live_caption_sender = "Screen Message".to_string();
+                self.set_hud_message(
+                    "Hello everyone — I'll be right back in five minutes.",
+                    "Screen Message",
+                    MessageSource::UserCaption,
+                    MessagePriority::High,
+                    None,
+                    true,
+                );
             }
             "compact" => {
                 self.compact_hud = true;
@@ -406,6 +434,7 @@ impl SkyDeskApp {
             "compact_understanding" => {
                 self.compact_hud = true;
                 self.live_in_buf = "Open OBS Studio and...".to_string();
+                self.live_in_updated_at = Some(Instant::now());
                 self.shot_orb_override = Some(OrbState::Understanding);
             }
             "compact_working" => {
@@ -438,17 +467,76 @@ impl SkyDeskApp {
                 self.compact_hud = true;
                 self.shot_orb_override = Some(OrbState::Error);
             }
+            "compact_short" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Success);
+                self.subtitle_dark_theme = false;
+                self.set_hud_message("Done — Notepad is open.", "SkyDesk", MessageSource::Runtime, MessagePriority::Normal, None, false);
+            }
             "compact_caption" => {
                 self.compact_hud = true;
                 self.shot_orb_override = Some(OrbState::Working);
                 self.subtitle_dark_theme = false;
-                self.live_caption = Some("I am opening the My Photos folder for you and positioning it cleanly.".to_string());
+                self.set_hud_message(
+                    "I am opening the My Photos folder for you and positioning it cleanly.",
+                    "SkyDesk",
+                    MessageSource::Runtime,
+                    MessagePriority::Normal,
+                    None,
+                    true,
+                );
             }
             "compact_caption_dark" => {
                 self.compact_hud = true;
                 self.shot_orb_override = Some(OrbState::Idle);
                 self.subtitle_dark_theme = true;
-                self.live_caption = Some("I am opening the My Photos folder for you and positioning it cleanly.".to_string());
+                self.set_hud_message(
+                    "I am opening the My Photos folder for you and positioning it cleanly.",
+                    "Screen Message",
+                    MessageSource::UserCaption,
+                    MessagePriority::High,
+                    None,
+                    true,
+                );
+            }
+            "compact_long" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Working);
+                self.subtitle_dark_theme = false;
+                self.set_hud_message(
+                    "I am opening OBS Studio from your installed desktop shortcuts, verifying that the main window is visible on your primary display, checking audio input devices, and preparing the recording profile cleanly before starting capture.",
+                    "SkyDesk",
+                    MessageSource::Runtime,
+                    MessagePriority::Normal,
+                    None,
+                    true,
+                );
+            }
+            "compact_path" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Error);
+                self.subtitle_dark_theme = false;
+                self.set_hud_message(
+                    r"Could not launch C:\Users\Administrator\Documents\VeryLongProjectFolderName\SubDirectory\ReleaseBuilds\skydesk.exe",
+                    "Error",
+                    MessageSource::Error,
+                    MessagePriority::Critical,
+                    None,
+                    true,
+                );
+            }
+            "compact_unicode" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Success);
+                self.subtitle_dark_theme = false;
+                self.set_hud_message(
+                    "完了しました — Saved café naïve résumé & verified 中文 日本語 output cleanly.",
+                    "SkyDesk",
+                    MessageSource::Runtime,
+                    MessagePriority::Normal,
+                    None,
+                    true,
+                );
             }
             "menu" => self.menu = Some(MenuKind::Main),
             "reasoning" => self.menu = Some(MenuKind::Reasoning),
@@ -468,6 +556,22 @@ impl SkyDeskApp {
     fn active_task_index(&self) -> Option<usize> {
         let id = self.working?;
         self.tasks.iter().position(|t| t.id == id)
+    }
+
+    fn set_hud_message(
+        &mut self,
+        text: impl Into<String>,
+        sender: impl Into<String>,
+        source: MessageSource,
+        priority: MessagePriority,
+        ttl: Option<Duration>,
+        dismissible: bool,
+    ) {
+        let now = Instant::now();
+        self.hud_msg.set(
+            HudMessage::new(text, sender, source, priority, ttl, dismissible, now),
+            now,
+        );
     }
 
     fn set_activity(&mut self, kind: ActivityKind, text: impl Into<String>) {
@@ -558,6 +662,8 @@ impl SkyDeskApp {
                     }
                     if is_current {
                         diagnostics::record(task_id, "task_done", true, &result);
+                        self.last_completed_at = Some(Instant::now());
+                        self.last_error_at = None;
                         self.set_activity(ActivityKind::Success, result);
                         engine::play_cue("done");
                         if self.settings.save_recordings {
@@ -590,6 +696,16 @@ impl SkyDeskApp {
                     }
                     if is_current {
                         diagnostics::record(task_id, "task_failed", false, &error);
+                        self.last_error_at = Some(Instant::now());
+                        self.last_completed_at = None;
+                        self.set_hud_message(
+                            format!("Could not complete: {error}"),
+                            "Error",
+                            MessageSource::Error,
+                            MessagePriority::Critical,
+                            Some(hud::ERROR_MSG_TTL),
+                            true,
+                        );
                         self.conversations.record_error(&error, Some(task_id));
                         self.conversations.save();
                         self.set_activity(ActivityKind::Error, format!("Could not complete: {error}"));
@@ -618,8 +734,14 @@ impl SkyDeskApp {
                     } else {
                         "Done.".to_string()
                     };
-                    self.live_caption = Some(shown.clone());
-                    self.live_caption_sender = "SkyDesk AI".to_string();
+                    self.set_hud_message(
+                        shown.clone(),
+                        "SkyDesk AI",
+                        MessageSource::Runtime,
+                        MessagePriority::Normal,
+                        Some(hud::RUNTIME_MSG_TTL),
+                        true,
+                    );
                     if self.settings.tts_enabled {
                         if self.tts.is_none() {
                             self.tts = voice::LocalTts::spawn();
@@ -634,6 +756,8 @@ impl SkyDeskApp {
                     }
                     if is_current {
                         diagnostics::record(task_id, "ai_reply", true, truncate_chars(&shown, 100));
+                        self.last_completed_at = Some(Instant::now());
+                        self.last_error_at = None;
                         self.conversations.record_assistant(&shown, Some(task_id));
                         self.conversations.save();
                         self.set_activity(ActivityKind::Success, shown);
@@ -660,17 +784,26 @@ impl SkyDeskApp {
                         self.conversations.active_mut().last_result_items = items;
                     }
                     self.conversations.save();
-                    self.live_caption = Some(reply.clone());
-                    self.live_caption_sender = if provider.is_empty() {
+                    let sender_lbl = if provider.is_empty() {
                         "SkyDesk".to_string()
                     } else {
                         format!("SkyDesk ({provider})")
                     };
+                    self.set_hud_message(
+                        reply.clone(),
+                        sender_lbl,
+                        MessageSource::Runtime,
+                        MessagePriority::Normal,
+                        Some(hud::RUNTIME_MSG_TTL),
+                        true,
+                    );
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                         task.status = TaskStatus::Done;
                         task.log.push(format!("{}  ✓ {reply}", now_label()));
                     }
                     if is_current {
+                        self.last_completed_at = Some(Instant::now());
+                        self.last_error_at = None;
                         self.set_activity(ActivityKind::Success, reply.clone());
                     }
                     if self.settings.tts_enabled {
@@ -700,6 +833,9 @@ impl SkyDeskApp {
                     }
                     if is_current {
                         diagnostics::record(task_id, "task_cancelled", false, &message);
+                        self.last_cancelled_at = Some(Instant::now());
+                        self.last_completed_at = None;
+                        self.hud_msg.clear_active_transient();
                         self.set_activity(ActivityKind::Warn, message);
                     }
                     self.save_tasks();
@@ -729,10 +865,14 @@ impl SkyDeskApp {
                 VoiceEvent::Ready => {
                     self.voice_state = VoiceState::Listening;
                     self.voice_started_at = Some(Instant::now());
+                    self.last_error_at = None;
                     engine::play_cue("start");
                     if self.working.is_none() {
                         self.set_activity(ActivityKind::Info, "Listening — speak a command.");
                     }
+                }
+                VoiceEvent::Level(lvl) => {
+                    self.mic_audio.record(lvl, Instant::now());
                 }
                 VoiceEvent::Text(text) => {
                     let text = text.trim().to_string();
@@ -746,13 +886,20 @@ impl SkyDeskApp {
                             if let Some(tts) = self.tts.as_mut() {
                                 tts.stop();
                             }
+                            self.tts_audio.clear();
                             self.set_activity(ActivityKind::Info, "Speech interrupted.");
                         }
                         continue;
                     }
                     self.draft = text.clone();
-                    self.live_caption = Some(text.clone());
-                    self.live_caption_sender = "You".to_string();
+                    self.set_hud_message(
+                        text.clone(),
+                        "You",
+                        MessageSource::Voice,
+                        MessagePriority::Normal,
+                        Some(hud::CAPTION_MSG_TTL),
+                        true,
+                    );
                     self.set_activity(ActivityKind::Info, format!("Heard “{text}”"));
                     // Allow instant mid-task steering/interruption while dictating.
                     self.submit_draft(ctx);
@@ -761,6 +908,8 @@ impl SkyDeskApp {
                     self.voice = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
+                    self.mic_audio.clear();
+                    self.last_error_at = Some(Instant::now());
                     self.set_activity(
                         ActivityKind::Error,
                         format!("Voice unavailable — {err}. Type a command instead, or click the mic to retry."),
@@ -771,6 +920,8 @@ impl SkyDeskApp {
                         self.voice = None;
                         self.voice_state = VoiceState::Unavailable;
                         self.voice_started_at = None;
+                        self.mic_audio.clear();
+                        self.last_error_at = Some(Instant::now());
                         self.set_activity(
                             ActivityKind::Error,
                             "Voice unavailable — the speech process ended. Check microphone privacy settings, then click the mic to retry.",
@@ -959,6 +1110,13 @@ impl SkyDeskApp {
         }
         self.voice_state = VoiceState::Off;
         self.voice_started_at = None;
+        self.live_speaking_state = false;
+        self.live_in_buf.clear();
+        self.live_in_updated_at = None;
+        self.live_out_buf.clear();
+        self.live_out_updated_at = None;
+        self.mic_audio.clear();
+        self.tts_audio.clear();
     }
 
     fn stop_all(&mut self, ctx: &Context, message: &str) {
@@ -986,6 +1144,10 @@ impl SkyDeskApp {
                 }
             }
         }
+        self.last_cancelled_at = Some(Instant::now());
+        self.last_completed_at = None;
+        self.last_error_at = None;
+        self.hud_msg.clear_active_transient();
         self.last_esc_press = None;
         self.esc_hint_until = None;
         engine::play_cue("stop");
@@ -1051,19 +1213,37 @@ impl SkyDeskApp {
             self.pending_confirm = Some(raw.clone());
             self.draft.clear();
             let msg = format!("Confirm risky action “{}”? Say or type 'confirm' to proceed, or 'cancel'.", truncate_chars(&raw, 40));
-            self.live_caption = Some(msg.clone());
-            self.live_caption_sender = "Safety Gate".to_string();
+            self.set_hud_message(
+                msg.clone(),
+                "Safety Gate",
+                MessageSource::System,
+                MessagePriority::High,
+                Some(hud::SYSTEM_MSG_TTL),
+                true,
+            );
             self.set_activity(ActivityKind::Warn, msg);
             return;
         }
+
+        // New user request resets stale error/completion indicators cleanly.
+        self.last_error_at = None;
+        self.last_completed_at = None;
+        self.last_cancelled_at = None;
 
         // 10-category router: instant local math & greetings (zero cloud calls!).
         let routed = router::route(&raw);
         if routed.category == IntentCategory::Mathematics || (routed.category == IntentCategory::Conversation && routed.local_reply.is_some()) {
             if let Some(reply) = routed.local_reply {
                 self.draft.clear();
-                self.live_caption = Some(reply.clone());
-                self.live_caption_sender = "SkyDesk".to_string();
+                self.set_hud_message(
+                    reply.clone(),
+                    "SkyDesk",
+                    MessageSource::Runtime,
+                    MessagePriority::Normal,
+                    Some(hud::RUNTIME_MSG_TTL),
+                    true,
+                );
+                self.last_completed_at = Some(Instant::now());
                 self.set_activity(ActivityKind::Success, reply.clone());
                 if self.settings.tts_enabled {
                     if self.tts.is_none() {
@@ -1161,8 +1341,14 @@ impl SkyDeskApp {
                     (ActivityKind::Info, help)
                 }
                 Action::ShowText(msg) => {
-                    self.live_caption = Some(msg.clone());
-                    self.live_caption_sender = "Screen Message".to_string();
+                    self.set_hud_message(
+                        msg.clone(),
+                        "Screen Message",
+                        MessageSource::UserCaption,
+                        MessagePriority::High,
+                        None,
+                        true,
+                    );
                     if let Some(t) = self.tasks.last_mut() {
                         t.log.push(format!("{}  ✓ Shown on screen: {msg}", now_label()));
                         t.status = TaskStatus::Done;
@@ -1472,9 +1658,12 @@ impl SkyDeskApp {
             }
             ui.add_space(4.0);
         }
-        let Some(text) = self.live_caption.clone() else {
+        let now = Instant::now();
+        self.hud_msg.expire(now);
+        let Some(entry) = self.hud_msg.get(now).cloned() else {
             return;
         };
+        let text = entry.text;
         let width = ui.available_width();
         let height = 46.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -1482,7 +1671,7 @@ impl SkyDeskApp {
         p.rect_filled(rect, 13.0, rgba(0xEA, 0xF5, 0xFF, 245));
         p.rect_stroke(rect, 13.0, Stroke::new(1.0_f32, rgba(45, 134, 247, 110)), StrokeKind::Inside);
 
-        let sender = self.live_caption_sender.to_uppercase();
+        let sender = entry.sender.to_uppercase();
         p.text(
             rect.left_top() + Vec2::new(12.0, 7.0),
             Align2::LEFT_TOP,
@@ -1512,7 +1701,8 @@ impl SkyDeskApp {
         }
         paint_close_x(&p, close_rect.center(), TEXT_SECONDARY);
         if close_resp.clicked() {
-            self.live_caption = None;
+            self.hud_msg.dismiss();
+            self.msg_layout_cache.clear();
         }
         ui.add_space(4.0);
     }
@@ -1522,6 +1712,7 @@ impl SkyDeskApp {
             return;
         }
         self.compact_hud = compact;
+        self.last_compact_size = None;
         if compact {
             self.show_settings = false;
             self.menu = None;
@@ -1531,104 +1722,225 @@ impl SkyDeskApp {
         }
     }
 
-    fn compute_orb_state(&self) -> OrbState {
-        if let Some(ov) = self.shot_orb_override {
-            return ov;
-        }
-        if !self.live_out_buf.trim().is_empty() {
-            return OrbState::Speaking;
-        }
-        if self.working.is_some() {
-            return OrbState::Working;
-        }
-        if !self.live_in_buf.trim().is_empty() {
-            return OrbState::Understanding;
-        }
-        if matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting) {
-            return OrbState::Listening;
-        }
-        if self.activity_kind == ActivityKind::Error {
-            return OrbState::Error;
-        }
-        if self.activity_kind == ActivityKind::Success
-            && self.last_submit.map(|s| s.elapsed() < Duration::from_secs(3)).unwrap_or(false)
-        {
-            return OrbState::Success;
-        }
-        OrbState::Idle
+    fn compute_hud_presentation(&self, now: Instant) -> HudPresentation {
+        let inputs = HudInputs {
+            now,
+            runtime_working: self.working.is_some(),
+            active_task_title: self
+                .active_task_index()
+                .and_then(|i| self.tasks.get(i))
+                .map(|tk| tk.title.clone()),
+            last_completed_at: self.last_completed_at,
+            last_cancelled_at: self.last_cancelled_at,
+            last_error_at: self.last_error_at,
+            voice_starting: self.voice_state == VoiceState::Starting,
+            voice_listening: self.voice_state == VoiceState::Listening,
+            voice_unavailable: self.voice_state == VoiceState::Unavailable,
+            live_in_active: !self.live_in_buf.trim().is_empty(),
+            live_in_updated_at: self.live_in_updated_at,
+            live_out_active: !self.live_out_buf.trim().is_empty(),
+            live_out_updated_at: self.live_out_updated_at,
+            live_state_speaking: self.live_speaking_state,
+            tts_enabled: self.settings.tts_enabled,
+            local_tts_speaking: self.tts.as_ref().is_some_and(|t| t.speaking),
+            screen_live_active: self.screen_live_active,
+            mic_rms: self.mic_audio.fresh(now),
+            tts_rms: self.tts_audio.fresh(now),
+            shot_override: self.shot_orb_override,
+        };
+        HudPresentation::compute(&inputs, &self.hud_msg)
     }
 
-    fn render_compact_hud(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
-        let full = ui.max_rect();
-        let orb_target = self.compute_orb_state();
-        let fake_audio = if orb_target == OrbState::Speaking {
-            0.55 + 0.45 * (t * 4.5).sin().abs()
-        } else if orb_target == OrbState::Listening {
-            0.40 + 0.40 * (t * 3.2).sin().abs()
+    fn current_work_area_logical(&self, ctx: &Context) -> (f32, f32) {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        #[cfg(windows)]
+        {
+            let mons = screen_perception::list_monitor_work_areas();
+            let chosen = mons.iter().find(|(_, _, primary)| *primary).or_else(|| mons.first());
+            if let Some((_, [l, t, r, b], _)) = chosen {
+                return (((r - l) as f32 / ppp).max(320.0), ((b - t) as f32 / ppp).max(240.0));
+            }
+        }
+        let (sw, sh) = win::screen_size();
+        ((sw as f32 / ppp).max(320.0), (sh as f32 / ppp).max(240.0))
+    }
+
+    fn render_compact_hud(&mut self, ui: &mut Ui, ctx: &Context, t: f32, pres: &HudPresentation) {
+        let tokens = HudTokens::COMPACT;
+        let real_audio = if pres.state == OrbState::Listening {
+            pres.mic_audio_level
+        } else if pres.state == OrbState::Speaking {
+            pres.tts_audio_level
         } else {
-            0.0
+            None
         };
-        self.orb_ctrl.update(t, orb_target, fake_audio);
+        self.orb_ctrl.update_real_audio(t, pres.state, real_audio);
+
+        let p = ui.painter().clone();
+        let lbl_font = font_semibold(11.8);
+        let sub_font = font_prop(9.8);
+        let lw = text_width(&p, pres.label, lbl_font.clone());
+        let sw = pres
+            .sub_label
+            .as_ref()
+            .map(|s| text_width(&p, &smart_shorten_words(s, 34), sub_font.clone()))
+            .unwrap_or(0.0);
+        let pill_content_w = lw.max(sw);
+
+        let work_area = self.current_work_area_logical(ctx);
+        let max_msg_w = (tokens.msg_max_w - tokens.msg_pad_x * 2.0)
+            .min((work_area.0 - tokens.outer_pad_x * 2.0 - tokens.msg_pad_x * 2.0).max(120.0))
+            .max(120.0);
+        let msg_font = font_prop(tokens.msg_font_size);
+
+        // Adaptive contrast matched against desktop behind the compact HUD.
+        let (bg_col, fg_col, rim_col, muted_fg) = if self.subtitle_dark_theme {
+            (
+                rgba(0x12, 0x1A, 0x28, 228),
+                rgba(0xF3, 0xF7, 0xFC, 255),
+                white_a(34),
+                rgba(0xB4, 0xC6, 0xE2, 240),
+            )
+        } else {
+            (
+                rgba(0xF7, 0xFA, 0xFE, 238),
+                TEXT,
+                white_a(235),
+                TEXT_SECONDARY,
+            )
+        };
+
+        let max_lines = if pres.message_expanded {
+            tokens.msg_expanded_max_lines
+        } else {
+            tokens.msg_max_lines
+        };
+
+        let msg_layout = pres.message.as_ref().map(|text| {
+            let (galley, total_lines, clipped) =
+                self.msg_layout_cache.layout(&p, text, msg_font.clone(), fg_col, max_msg_w, max_lines);
+            (galley, total_lines, clipped)
+        });
+        let show_expand = msg_layout
+            .as_ref()
+            .is_some_and(|(_, total, clipped)| *clipped || (pres.message_expanded && *total > tokens.msg_max_lines));
+        let show_dismiss = msg_layout.is_some() && pres.message_dismissible;
+        let measured_msg_size = msg_layout.as_ref().map(|(g, _, _)| g.size());
+
+        let layout = HudLayout::compute(
+            tokens,
+            pres,
+            pill_content_w,
+            measured_msg_size,
+            show_expand,
+            show_dismiss,
+            work_area,
+        );
+
+        // Content-aware dynamic window resize (sent ONLY when changed > 1.5 px, never steals focus).
+        let need_resize = self
+            .last_compact_size
+            .map(|prev| (prev - layout.window_size).abs().max_elem() > 1.5)
+            .unwrap_or(true);
+        if need_resize {
+            self.last_compact_size = Some(layout.window_size);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(layout.window_size));
+        }
+
+        let full = ui.max_rect();
+        // Shift horizontally to stay centered if the OS window hasn't finished resizing for a frame.
+        let offset_x = (full.width() - layout.window_size.x) * 0.5;
+        let shift = Vec2::new(offset_x, 0.0);
 
         let drag_resp = ui.interact(full, Id::new("compact_drag"), Sense::drag());
         if drag_resp.drag_started() && !self.is_screenshot_mode() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
-        // Unified compact 3-tier vertical composition:
-        //   1. Refined blue assistant orb (46 px)
-        //   2. Compact translucent status pill directly beneath
-        //   3. Optional 1-to-2-line wrapped active message (NEVER horizontally clipped!)
-        let top_y = full.top() + if self.screen_live_active { 22.0 } else { 8.0 };
-        let hero_rect = Rect::from_min_size(
-            Pos2::new(full.left(), top_y),
-            Vec2::new(full.width(), 88.0),
-        );
-        ui.scope_builder(
-            UiBuilder::new().max_rect(hero_rect).layout(Layout::top_down(Align::Min)),
-            |ui| {
-                ui.set_width(hero_rect.width());
-                self.pill_row(ui, ctx, t);
-            },
-        );
-
-        // Optional subtle screen-share dot indicator only when actually streaming frames.
-        if self.screen_live_active {
-            let p = ui.painter().clone();
+        // 1. Optional "Screen live" badge strictly when real frame streaming is active.
+        if let Some(br) = layout.badge_rect.map(|r| r.translate(shift)) {
             let badge_txt = "● Screen live";
             let b_font = font_semibold(9.5);
             let bw = text_width(&p, badge_txt, b_font.clone()) + 14.0;
-            let badge_rect = Rect::from_center_size(
-                Pos2::new(full.center().x, full.top() + 10.0),
-                Vec2::new(bw, 16.0),
-            );
-            p.rect_filled(badge_rect, 8.0, rgba(0xD1, 0x3F, 0x4B, 224));
-            p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
+            let badge_r = Rect::from_center_size(br.center(), Vec2::new(bw, br.height()));
+            p.rect_filled(badge_r, 8.0, rgba(0xD1, 0x3F, 0x4B, 224));
+            p.text(badge_r.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
         }
 
-        // Auto-wrapping 1-to-2-line status/caption message visually anchored beneath the pill.
-        if let Some(raw_text) = self.live_caption.clone() {
-            let clean = smart_shorten_words(&raw_text, 118);
-            let p = ui.painter().clone();
-            let font = font_prop(11.0);
-            let max_text_w = (full.width() - 48.0).max(160.0);
-            let galley = p.layout(clean, font.clone(), TEXT, max_text_w);
-            let text_size = galley.size();
-            let pad_x = 14.0;
-            let pad_y = 6.0;
-            let cap_w = (text_size.x + pad_x * 2.0).clamp(96.0, full.width() - 16.0);
-            let cap_h = (text_size.y + pad_y * 2.0).clamp(24.0, 46.0);
-            let msg_top = top_y + 84.0;
-            let cap_rect = Rect::from_min_size(
-                Pos2::new(full.center().x - cap_w * 0.5, msg_top),
-                Vec2::new(cap_w, cap_h),
-            );
+        // 2. Refined cloud-blossom orb (centralized tokens, real audio-reactive animation).
+        let orb_center = layout.orb_center + shift;
+        paint_orb_controlled(&p, orb_center, tokens.orb.base_diameter, &self.orb_ctrl, t);
+
+        let orb_resp = ui
+            .interact(layout.orb_hit_rect.translate(shift), Id::new("hero_orb"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if pres.state.is_active() { "Stop" } else { "Speak to SkyDesk" });
+        let orb_clicked = orb_resp.clicked();
+
+        // 3. Unified translucent status pill anchored beneath the orb.
+        let pill_rect = layout.pill_rect.translate(shift);
+        let pill_resp = ui.interact(pill_rect, Id::new("task_pill"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let stop_resp = layout.stop_rect.map(|r| {
+            let sr = r.translate(shift);
+            (
+                sr,
+                ui.interact(sr, Id::new("pill_stop"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Stop SkyDesk"),
+            )
+        });
+        let stop_clicked = stop_resp.as_ref().map(|(_, r)| r.clicked()).unwrap_or(false);
+        let pill_clicked = pill_resp.clicked() && !stop_clicked;
+
+        let pill_radius = pill_rect.height() * 0.5;
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), pill_radius + 1.5, shadow_a(9));
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 1.0)), pill_radius, shadow_a(14));
+        p.rect_filled(
+            pill_rect,
+            pill_radius,
+            if pill_resp.hovered() { rgba(255, 255, 255, 248) } else { rgba(249, 252, 255, 234) },
+        );
+        p.rect_stroke(pill_rect, pill_radius, Stroke::new(1.0_f32, white_a(230)), StrokeKind::Inside);
+
+        let text_col = if pres.state == OrbState::Error {
+            ERROR_RED
+        } else if pres.state == OrbState::Success {
+            OK_GREEN
+        } else {
+            TEXT
+        };
+        let has_right = pres.show_stop || pres.show_working_ring;
+        let text_x = if has_right { pill_rect.left() + 13.0 } else { pill_rect.center().x };
+        let align = if has_right { Align2::LEFT_CENTER } else { Align2::CENTER_CENTER };
+        if let Some(sub) = &pres.sub_label {
+            let shown_sub = smart_shorten_words(sub, 34);
+            p.text(Pos2::new(text_x, pill_rect.top() + 11.0), align, pres.label, lbl_font, text_col);
+            p.text(Pos2::new(text_x, pill_rect.bottom() - 10.0), align, shown_sub, sub_font, TEXT_SECONDARY);
+        } else {
+            p.text(Pos2::new(text_x, pill_rect.center().y), align, pres.label, lbl_font, text_col);
+        }
+
+        if let Some((sr, resp)) = stop_resp.as_ref() {
+            if pres.show_stop {
+                paint_stop_button(&p, sr.center(), 17.0, resp.hovered(), resp.is_pointer_button_down_on());
+            } else if pres.show_working_ring {
+                if self.orb_ctrl.reduced_motion {
+                    p.circle_filled(sr.center(), 3.8, ACCENT);
+                } else {
+                    paint_step_ring(&p, sr.center(), 5.8, t, ACCENT);
+                }
+            }
+        }
+
+        // 4. Dynamic 1-to-3-line word-wrapped message capsule (expandable up to 8 lines, dismissible).
+        if let (Some(mr_raw), Some((galley, _, _))) = (layout.message_rect, msg_layout) {
+            let cap_rect = mr_raw.translate(shift);
             if !self.is_screenshot_mode()
                 && self.last_lum_sample.map(|s| s.elapsed() > Duration::from_millis(600)).unwrap_or(true)
             {
                 let sx = cap_rect.left().round() as i32;
                 let sy = (cap_rect.bottom() + 4.0).round() as i32;
-                if let Some(lum) = win::sample_rect_luminance(sx.max(0), sy.max(0), cap_w as i32, 24) {
+                if let Some(lum) = win::sample_rect_luminance(sx.max(0), sy.max(0), cap_rect.width() as i32, 24) {
                     if lum < 110.0 {
                         self.subtitle_dark_theme = false;
                     } else if lum > 146.0 {
@@ -1637,53 +1949,87 @@ impl SkyDeskApp {
                 }
                 self.last_lum_sample = Some(Instant::now());
             }
-            let (bg_col, fg_col, rim_col) = if self.subtitle_dark_theme {
-                (rgba(0x12, 0x1A, 0x28, 228), rgba(0xF3, 0xF7, 0xFC, 255), white_a(34))
-            } else {
-                (rgba(0xF7, 0xFA, 0xFE, 238), TEXT, white_a(235))
-            };
+
             let radius = 12.0_f32;
             p.rect_filled(cap_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), radius + 1.5, shadow_a(10));
             p.rect_filled(cap_rect.translate(Vec2::new(0.0, 1.0)), radius, shadow_a(14));
             p.rect_filled(cap_rect, radius, bg_col);
             p.rect_stroke(cap_rect, radius, Stroke::new(1.0_f32, rim_col), StrokeKind::Inside);
 
-            // Re-layout cleanly with the contrast-matched foreground color & center each wrapped line.
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = max_text_w;
-            job.halign = Align::Center;
-            job.append(
-                &galley.job.text,
-                0.0,
-                egui::TextFormat {
-                    font_id: font,
-                    color: fg_col,
-                    ..Default::default()
-                },
-            );
-            let centered = p.layout_job(job);
-            let draw_pos = Pos2::new(
-                cap_rect.center().x,
-                cap_rect.center().y - centered.size().y * 0.5,
-            );
-            p.galley(draw_pos, centered, fg_col);
+            let text_area_top = cap_rect.top() + tokens.msg_pad_y;
+            let inline_dismiss = layout.dismiss_rect.is_some() && layout.expand_rect.is_none();
+            let text_cx = if inline_dismiss {
+                cap_rect.center().x - 10.0
+            } else {
+                cap_rect.center().x
+            };
+            let draw_pos = Pos2::new(text_cx, text_area_top);
+            p.galley(draw_pos, galley, fg_col);
+
+            if let Some(er_raw) = layout.expand_rect {
+                let er = er_raw.translate(shift);
+                let resp = ui.interact(er, Id::new("hud_msg_expand"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let lbl = if pres.message_expanded { "Show less" } else { "Show more" };
+                p.text(
+                    Pos2::new(er.left(), er.center().y),
+                    Align2::LEFT_CENTER,
+                    lbl,
+                    font_semibold(9.6),
+                    if resp.hovered() { ACCENT_HOVER } else { ACCENT },
+                );
+                if resp.clicked() {
+                    self.hud_msg.toggle_expanded();
+                    self.msg_layout_cache.clear();
+                }
+            }
+            if let Some(dr_raw) = layout.dismiss_rect {
+                let dr = dr_raw.translate(shift);
+                let resp = ui
+                    .interact(dr, Id::new("hud_msg_dismiss"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss message");
+                if resp.hovered() {
+                    p.circle_filled(dr.center(), 8.0, if self.subtitle_dark_theme { white_a(28) } else { ink_a(18) });
+                }
+                paint_close_x(&p, dr.center(), muted_fg);
+                if resp.clicked() {
+                    self.hud_msg.dismiss();
+                    self.msg_layout_cache.clear();
+                }
+            }
+        }
+
+        if stop_clicked {
+            self.stop_all(ctx, "Stopped. Voice and desktop actions are off.");
+        } else if orb_clicked {
+            if matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting) {
+                self.stop_voice_internal();
+                self.set_activity(ActivityKind::Info, "Voice stopped.");
+            } else {
+                self.start_voice(ctx);
+            }
+        } else if pill_clicked {
+            self.set_compact_hud(ctx, false);
+            self.nav_page = NavPage::Home;
+            self.show_settings = false;
+            self.menu = None;
+            self.focus_requested = true;
         }
     }
 
-    fn render_root(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
+    fn render_root(&mut self, ui: &mut Ui, ctx: &Context, t: f32, pres: &HudPresentation) {
         if self.compact_hud {
-            self.render_compact_hud(ui, ctx, t);
+            self.render_compact_hud(ui, ctx, t, pres);
             return;
         }
-        let orb_target = self.compute_orb_state();
-        let fake_audio = if orb_target == OrbState::Speaking {
-            0.55 + 0.45 * (t * 4.5).sin().abs()
-        } else if orb_target == OrbState::Listening {
-            0.40 + 0.40 * (t * 3.2).sin().abs()
+        let real_audio = if pres.state == OrbState::Listening {
+            pres.mic_audio_level
+        } else if pres.state == OrbState::Speaking {
+            pres.tts_audio_level
         } else {
-            0.0
+            None
         };
-        self.orb_ctrl.update(t, orb_target, fake_audio);
+        self.orb_ctrl.update_real_audio(t, pres.state, real_audio);
 
         let full = ui.max_rect();
         let bg = ui.interact(full, Id::new("root_bg"), Sense::click());
@@ -2091,7 +2437,7 @@ impl SkyDeskApp {
         let st = self.orb_ctrl.state;
         let active = st.is_active();
         let label = st.label();
-        let sub_text = if st == OrbState::Working && self.live_caption.is_none() {
+        let sub_text = if st == OrbState::Working && self.hud_msg.get(Instant::now()).is_none() {
             self.active_task_index()
                 .and_then(|i| self.tasks.get(i))
                 .map(|tk| tk.title.clone())
@@ -2099,9 +2445,9 @@ impl SkyDeskApp {
             None
         };
 
-        // Refined 46 px orb tightly paired with the unified status pill directly beneath it.
+        // Refined orb tightly paired with the unified status pill directly beneath it.
         let orb_center = Pos2::new(row.center().x, row.top() + 24.0);
-        paint_orb_controlled(&p, orb_center, 46.0, &self.orb_ctrl, t);
+        paint_orb_controlled(&p, orb_center, hud::OrbMetrics::COMPACT.base_diameter, &self.orb_ctrl, t);
 
         let orb_resp = ui
             .interact(Rect::from_center_size(orb_center, Vec2::splat(48.0)), Id::new("hero_orb"), Sense::click_and_drag())
@@ -3262,32 +3608,52 @@ impl SkyDeskApp {
                                 self.voice_started_at = Some(Instant::now());
                                 engine::play_cue("start");
                             }
+                            self.live_speaking_state = false;
+                            self.tts_audio.clear();
                             self.voice_state = VoiceState::Listening;
                             self.set_activity(ActivityKind::Info, "Gemini Live listening — speak naturally.");
                         }
                         "speaking" => {
-                            self.voice_state = VoiceState::Listening;
+                            // Separate speaker output state from mic listening state!
+                            self.live_speaking_state = true;
                             self.set_activity(ActivityKind::Info, "Gemini Live speaking…");
                         }
                         "connecting" | "reconnecting" => {
+                            self.live_speaking_state = false;
                             self.voice_state = VoiceState::Starting;
                             self.set_activity(ActivityKind::Info, format!("Gemini Live {state}…"));
                         }
                         "stopped" => {
+                            self.live_speaking_state = false;
                             self.voice_state = VoiceState::Off;
                             self.voice_started_at = None;
+                            self.mic_audio.clear();
+                            self.tts_audio.clear();
                         }
                         "error" => {
+                            self.live_speaking_state = false;
                             self.voice_state = VoiceState::Unavailable;
+                            self.last_error_at = Some(Instant::now());
+                            self.mic_audio.clear();
+                            self.tts_audio.clear();
                             self.set_activity(ActivityKind::Error, format!("Gemini Live error: {detail}"));
                         }
                         _ => {}
+                    }
+                }
+                LiveEvent::AudioLevel { is_output, level } => {
+                    let now = Instant::now();
+                    if is_output {
+                        self.tts_audio.record(level, now);
+                    } else {
+                        self.mic_audio.record(level, now);
                     }
                 }
                 LiveEvent::InputTranscript(text) => {
                     // Flush any prior assistant fragment before starting a new user utterance.
                     if !self.live_out_buf.trim().is_empty() {
                         let out_full = std::mem::take(&mut self.live_out_buf);
+                        self.live_out_updated_at = None;
                         self.conversations.record_assistant(out_full.trim(), None);
                         self.conversations.save();
                     }
@@ -3295,8 +3661,15 @@ impl SkyDeskApp {
                         self.live_in_buf.push(' ');
                     }
                     self.live_in_buf.push_str(text.trim());
-                    self.live_caption = Some(self.live_in_buf.clone());
-                    self.live_caption_sender = "You (Live)".to_string();
+                    self.live_in_updated_at = Some(Instant::now());
+                    self.set_hud_message(
+                        self.live_in_buf.clone(),
+                        "You (Live)",
+                        MessageSource::Voice,
+                        MessagePriority::Normal,
+                        Some(hud::CAPTION_MSG_TTL),
+                        true,
+                    );
 
                     // Incremental execution-first pipeline: as soon as a safe reversible app-launch
                     // phrase is recognized mid-utterance (e.g. "Open OBS Studio and then..."),
@@ -3343,6 +3716,7 @@ impl SkyDeskApp {
                 LiveEvent::OutputTranscript(text) => {
                     if !self.live_in_buf.trim().is_empty() {
                         let in_full = std::mem::take(&mut self.live_in_buf);
+                        self.live_in_updated_at = None;
                         self.conversations.record_user(in_full.trim(), None);
                         self.conversations.save();
                     }
@@ -3350,11 +3724,22 @@ impl SkyDeskApp {
                         self.live_out_buf.push(' ');
                     }
                     self.live_out_buf.push_str(text.trim());
-                    self.live_caption = Some(self.live_out_buf.clone());
-                    self.live_caption_sender = "Gemini Live".to_string();
+                    self.live_out_updated_at = Some(Instant::now());
+                    self.set_hud_message(
+                        self.live_out_buf.clone(),
+                        "Gemini Live",
+                        MessageSource::Tts,
+                        MessagePriority::Normal,
+                        Some(hud::CAPTION_MSG_TTL),
+                        true,
+                    );
                 }
                 LiveEvent::TurnComplete => {
                     self.live_intent.reset();
+                    self.live_in_updated_at = None;
+                    self.live_out_updated_at = None;
+                    self.live_speaking_state = false;
+                    self.tts_audio.clear();
                     if !self.live_in_buf.trim().is_empty() {
                         let in_full = std::mem::take(&mut self.live_in_buf);
                         self.conversations.record_user(in_full.trim(), None);
@@ -3367,6 +3752,9 @@ impl SkyDeskApp {
                     }
                 }
                 LiveEvent::Interrupted => {
+                    self.live_out_updated_at = None;
+                    self.live_speaking_state = false;
+                    self.tts_audio.clear();
                     if !self.live_out_buf.trim().is_empty() {
                         let out_full = std::mem::take(&mut self.live_out_buf);
                         self.conversations.record_assistant(out_full.trim(), None);
@@ -3652,8 +4040,22 @@ impl SkyDeskApp {
                     self.live = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
-                    self.live_caption = Some(format!("Gemini Live stopped: {detail}"));
-                    self.live_caption_sender = "Gemini Live Error".to_string();
+                    self.live_speaking_state = false;
+                    self.live_in_buf.clear();
+                    self.live_in_updated_at = None;
+                    self.live_out_buf.clear();
+                    self.live_out_updated_at = None;
+                    self.mic_audio.clear();
+                    self.tts_audio.clear();
+                    self.last_error_at = Some(Instant::now());
+                    self.set_hud_message(
+                        format!("Gemini Live stopped: {detail}"),
+                        "Gemini Live Error",
+                        MessageSource::Error,
+                        MessagePriority::Critical,
+                        Some(hud::ERROR_MSG_TTL),
+                        true,
+                    );
                     self.set_activity(ActivityKind::Warn, msg);
                 }
                 LiveEvent::FrameAck { frames_sent, mime } => {
@@ -3671,10 +4073,19 @@ impl SkyDeskApp {
                     self.live = None;
                     self.voice_state = VoiceState::Unavailable;
                     self.voice_started_at = None;
+                    self.live_speaking_state = false;
+                    self.live_in_buf.clear();
+                    self.live_in_updated_at = None;
+                    self.live_out_buf.clear();
+                    self.live_out_updated_at = None;
+                    self.mic_audio.clear();
+                    self.tts_audio.clear();
+                    self.last_error_at = Some(Instant::now());
                     self.set_activity(ActivityKind::Error, msg);
                 }
                 LiveEvent::Error(detail) => {
                     diagnostics::record(0, "live_error", false, &detail);
+                    self.last_error_at = Some(Instant::now());
                     self.set_activity(ActivityKind::Error, format!("Gemini Live: {detail}"));
                 }
                 LiveEvent::Ack { ok, detail, .. } if !ok && !detail.is_empty() => {
@@ -3684,6 +4095,13 @@ impl SkyDeskApp {
                     if self.live.is_some() {
                         diagnostics::record(0, "live_exited", false, "Gemini Live worker exited");
                         self.live = None;
+                        self.live_speaking_state = false;
+                        self.live_in_buf.clear();
+                        self.live_in_updated_at = None;
+                        self.live_out_buf.clear();
+                        self.live_out_updated_at = None;
+                        self.mic_audio.clear();
+                        self.tts_audio.clear();
                         if matches!(self.voice_state, VoiceState::Starting | VoiceState::Listening) {
                             self.voice_state = VoiceState::Off;
                             self.voice_started_at = None;
@@ -3782,17 +4200,24 @@ impl SkyDeskApp {
                 voice::TtsEvent::Started { id, .. } => {
                     diagnostics::record(0, "tts_started", true, format!("id={id} speaking"));
                 }
+                voice::TtsEvent::Level(lvl) => {
+                    self.tts_audio.record(lvl, Instant::now());
+                }
                 voice::TtsEvent::Finished(id) => {
+                    self.tts_audio.clear();
                     diagnostics::record(0, "tts_finished", true, format!("id={id} completed"));
                 }
                 voice::TtsEvent::Stopped(id) => {
+                    self.tts_audio.clear();
                     diagnostics::record(0, "tts_stopped", true, format!("id={id} interrupted/stopped"));
                 }
                 voice::TtsEvent::Error { id, message } => {
+                    self.tts_audio.clear();
                     diagnostics::record(0, "tts_error", false, format!("id={id} {message}"));
                     self.set_activity(ActivityKind::Warn, format!("Speech error: {message}"));
                 }
                 voice::TtsEvent::Exited => {
+                    self.tts_audio.clear();
                     diagnostics::record(0, "tts_exited", false, "TTS worker exited");
                     self.tts = None;
                 }
@@ -3813,17 +4238,26 @@ impl eframe::App for SkyDeskApp {
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);
 
+        let now = Instant::now();
+        self.hud_msg.expire(now);
+        let pres = self.compute_hud_presentation(now);
+
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
-                self.render_root(ui, ctx, t);
+                self.render_root(ui, ctx, t, &pres);
             });
         self.render_overlays(ctx, t);
 
-        let animating = self.working.is_some()
-            || matches!(self.voice_state, VoiceState::Starting | VoiceState::Listening)
+        // Idle CPU hygiene: NEVER spin a 30 FPS repaint loop while Ready & settled!
+        let active_anim = pres.wants_animation_frames(self.orb_ctrl.reduced_motion)
+            || self.orb_ctrl.needs_repaint()
             || self.last_submit.map(|s| s.elapsed().as_secs_f32() < 0.6).unwrap_or(false);
-        ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 33 }));
+        if active_anim {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if let Some(delay) = pres.next_expiry {
+            ctx.request_repaint_after(delay + Duration::from_millis(24));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3983,10 +4417,16 @@ fn configure_fonts(ctx: &Context) {
     let has_semibold = add("seguisb", &[&p("seguisb.ttf"), &p("segoeuib.ttf")]);
     let has_consolas = add("consolas", &[&p("consola.ttf")]);
     let _ = add("symbols", &[&p("seguisym.ttf")]);
+    let has_cjk = add("cjk", &[&p("YuGothR.ttc"), &p("msyh.ttc"), &p("malgun.ttf"), &p("simsun.ttc")]);
 
     if has_segoe {
         if let Some(list) = fonts.families.get_mut(&FF::Proportional) {
             list.insert(0, "segoe".to_string());
+        }
+    }
+    if has_cjk {
+        if let Some(list) = fonts.families.get_mut(&FF::Proportional) {
+            list.push("cjk".to_string());
         }
     }
     if has_consolas {

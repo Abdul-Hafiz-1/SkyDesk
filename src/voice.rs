@@ -12,6 +12,7 @@ use std::thread;
 pub enum VoiceEvent {
     Status(String),
     Ready,
+    Level(f32),
     Text(String),
     Error(String),
     Exited,
@@ -97,12 +98,13 @@ try {
         Error,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq)]
     pub enum TtsEvent {
         Ready(String),
         Pong(u64, String),
         Status { backend: String, voice: String },
         Started { id: u64, preview: String },
+        Level(f32),
         Finished(u64),
         Stopped(u64),
         Error { id: u64, message: String },
@@ -133,6 +135,8 @@ try {
             } else {
                 Some(TtsEvent::Started { id: 0, preview: rest.trim().to_string() })
             }
+        } else if let Some(rest) = t.strip_prefix("LEVEL:") {
+            rest.trim().parse::<f32>().ok().map(|v| TtsEvent::Level(v.clamp(0.0, 1.0)))
         } else if t == "FINISHED" {
             Some(TtsEvent::Finished(0))
         } else if let Some(rest) = t.strip_prefix("FINISHED:") {
@@ -311,6 +315,7 @@ try {
                     TtsEvent::Pong(_, b) => {
                         self.backend = b.clone();
                     }
+                    TtsEvent::Level(_) => {}
                 }
                 out.push(ev);
             }
@@ -434,6 +439,12 @@ pub fn spawn(ctx: egui::Context, engine: &str, mic_device: Option<i32>) -> Resul
             }
             let event = if line == "READY" {
                 VoiceEvent::Ready
+            } else if let Some(rest) = line.strip_prefix("LEVEL:") {
+                if let Ok(lvl) = rest.trim().parse::<f32>() {
+                    VoiceEvent::Level(lvl.clamp(0.0, 1.0))
+                } else {
+                    continue;
+                }
             } else if let Some(rest) = line.strip_prefix("STATUS:") {
                 VoiceEvent::Status(rest.trim().to_string())
             } else if let Some(rest) = line.strip_prefix("TEXT:") {
@@ -493,6 +504,7 @@ mod tests {
             Some(TtsEvent::Started { id: 0, preview: "Legacy text".to_string() })
         );
         assert_eq!(parse_tts_event("FINISHED:3"), Some(TtsEvent::Finished(3)));
+        assert_eq!(parse_tts_event("LEVEL:0.42"), Some(TtsEvent::Level(0.42)));
         assert_eq!(parse_tts_event("STOPPED:3"), Some(TtsEvent::Stopped(3)));
         assert_eq!(
             parse_tts_event("ERROR:3:SAPI failed"),

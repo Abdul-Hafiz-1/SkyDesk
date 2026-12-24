@@ -77,6 +77,7 @@ def main() -> None:
     silence_blocks = 0
     noise_floor = 0.004
     max_blocks = int(MAX_UTTERANCE_SECS * 1000 / BLOCK_MS)
+    last_level_ts = 0.0
 
     try:
         stream_kwargs = dict(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK_SAMPLES)
@@ -88,6 +89,12 @@ def main() -> None:
                 data, _overflow = stream.read(BLOCK_SAMPLES)
                 chunk = data[:, 0].copy()
                 rms = float(np.sqrt(np.mean(chunk * chunk)))
+                now_ts = time.monotonic()
+                if now_ts - last_level_ts >= 0.085:
+                    # Normalized perceptual mic level (0..1) for real audio-reactive orb animation.
+                    norm_lvl = min(1.0, max(0.0, (rms - noise_floor) / 0.08))
+                    emit(f"LEVEL:{norm_lvl:.3f}")
+                    last_level_ts = now_ts
 
                 thresh = max(ENERGY_THRESHOLD, noise_floor * 3.2)
                 is_voice = rms >= thresh

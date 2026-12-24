@@ -22,6 +22,7 @@ pub enum LiveEvent {
     State { state: String, detail: String },
     InputTranscript(String),
     OutputTranscript(String),
+    AudioLevel { is_output: bool, level: f32 },
     TurnComplete,
     Interrupted,
     ToolCall { call_id: String, name: String, args: Value },
@@ -54,6 +55,10 @@ pub fn parse_live_event(line: &str) -> Option<LiveEvent> {
         "output_transcript" => Some(LiveEvent::OutputTranscript(
             v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         )),
+        "audio_level" => Some(LiveEvent::AudioLevel {
+            is_output: v.get("kind").and_then(|x| x.as_str()) == Some("out"),
+            level: v.get("level").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+        }),
         "turn_complete" => Some(LiveEvent::TurnComplete),
         "interrupted" => Some(LiveEvent::Interrupted),
         "tool_call" => Some(LiveEvent::ToolCall {

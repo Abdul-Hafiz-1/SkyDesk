@@ -124,6 +124,8 @@ pub struct OrbController {
     pub tint: [f32; 3],
     pub state_elapsed: f32,
     pub audio_level: f32,
+    /// True ONLY when `audio_level` comes from a fresh real microphone/TTS RMS measurement.
+    pub has_real_audio: bool,
     pub reduced_motion: bool,
     last_t: f32,
 }
@@ -136,6 +138,7 @@ impl Default for OrbController {
             tint: OrbState::Idle.target_tint(),
             state_elapsed: 0.0,
             audio_level: 0.0,
+            has_real_audio: false,
             reduced_motion: query_reduced_motion(),
             last_t: 0.0,
         }
@@ -150,7 +153,7 @@ impl OrbController {
         }
     }
 
-    pub fn update(&mut self, t: f32, target: OrbState, audio_level: f32) {
+    pub fn update_real_audio(&mut self, t: f32, target: OrbState, real_audio: Option<f32>) {
         let dt = (t - self.last_t).clamp(0.0, 0.1);
         self.last_t = t;
         self.set_state(target);
@@ -163,8 +166,22 @@ impl OrbController {
         for i in 0..3 {
             self.tint[i] += (tt[i] - self.tint[i]) * k;
         }
-        let al = audio_level.clamp(0.0, 1.0);
-        self.audio_level += (al - self.audio_level) * (1.0 - (-dt * 12.0).exp());
+        match real_audio {
+            Some(lvl) => {
+                self.has_real_audio = true;
+                let al = lvl.clamp(0.0, 1.0);
+                self.audio_level += (al - self.audio_level) * (1.0 - (-dt * 14.0).exp());
+            }
+            None => {
+                self.has_real_audio = false;
+                self.audio_level += (0.0 - self.audio_level) * (1.0 - (-dt * 8.0).exp());
+            }
+        }
+    }
+
+    pub fn update(&mut self, t: f32, target: OrbState, audio_level: f32) {
+        let sample = if audio_level > 0.0 { Some(audio_level) } else { None };
+        self.update_real_audio(t, target, sample);
     }
 
     /// True only when ongoing animation requires continuous repaints.
@@ -405,29 +422,43 @@ pub fn paint_orb_controlled(painter: &Painter, center: Pos2, diameter: f32, ctrl
         (0.0, 1.0, None)
     } else {
         match st {
-            OrbState::Idle => ((t * 1.1).sin() * 0.8, 1.0 + 0.008 * (t * 1.1).sin(), None),
-            OrbState::Listening => (0.0, 1.0 + 0.032 * (t * 2.2).sin(), None),
-            OrbState::Understanding => (0.0, 1.0 + 0.014 * (t * 1.7).sin(), None),
-            OrbState::Working => (0.0, 1.0 + 0.016 * (t * 2.0).cos(), None),
+            // Almost completely still in Ready (no continuous spinning or pulsing).
+            OrbState::Idle => (0.0, 1.0, None),
+            // Real microphone RMS when available; restrained calm breathing fallback when unavailable.
+            OrbState::Listening => {
+                let s = if ctrl.has_real_audio {
+                    1.0 + 0.035 * ctrl.audio_level
+                } else {
+                    1.0 + 0.014 * ((t * 1.6).sin() * 0.5 + 0.5)
+                };
+                (0.0, s, None)
+            }
+            OrbState::Understanding => (0.0, 1.0 + 0.012 * (t * 1.6).sin(), None),
+            OrbState::Working => (0.0, 1.0 + 0.014 * (t * 1.8).cos(), None),
+            // Real TTS / playback RMS ONLY — never synthesize an imaginary waveform!
             OrbState::Speaking => {
-                let amp = (0.35 + 0.65 * ctrl.audio_level) * ((t * 4.8).sin() * 0.5 + 0.5);
-                (0.0, 1.0 + 0.035 * amp, None)
+                let s = if ctrl.has_real_audio {
+                    1.0 + 0.035 * ctrl.audio_level
+                } else {
+                    1.0
+                };
+                (0.0, s, None)
             }
             OrbState::Success => {
                 let p = (se / 0.80).clamp(0.0, 1.0);
                 let rg = if p < 1.0 { Some((p, rgba(0x12, 0x9B, 0x6C, ((1.0 - p) * 95.0) as u8))) } else { None };
-                (0.0, 1.0 + 0.032 * (p * std::f32::consts::PI).sin(), rg)
+                (0.0, 1.0 + 0.028 * (p * std::f32::consts::PI).sin(), rg)
             }
             OrbState::Error => {
                 let p = (se / 0.65).clamp(0.0, 1.0);
                 let rg = if p < 1.0 { Some((p, rgba(0xD1, 0x3F, 0x4B, ((1.0 - p) * 85.0) as u8))) } else { None };
-                (0.0, 1.0 + 0.018 * (p * std::f32::consts::PI).sin(), rg)
+                (0.0, 1.0 + 0.016 * (p * std::f32::consts::PI).sin(), rg)
             }
         }
     };
 
     let c = center + Vec2::new(0.0, float_y);
-    let draw_d = diameter * 1.18 * scale; // refined tight bloom footprint
+    let draw_d = diameter * crate::hud::OrbMetrics::COMPACT.bloom_factor * scale;
     if let Some((p, col)) = ring {
         painter.circle_stroke(c, diameter * 0.44 * (1.06 + p * 0.34), Stroke::new(1.5_f32 * (1.0 - p * 0.4), col));
     }
@@ -464,6 +495,7 @@ pub fn paint_orb(painter: &Painter, center: Pos2, diameter: f32, energy_amount: 
         tint: st.target_tint(),
         state_elapsed: 0.5,
         audio_level: 0.0,
+        has_real_audio: false,
         reduced_motion: false,
         last_t: time,
     };

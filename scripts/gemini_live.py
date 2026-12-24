@@ -1021,6 +1021,7 @@ class AudioPlayer:
         self._lock = threading.Lock()
         self._stream = None
         self.active = False
+        self.last_rms = 0.0
 
     def start(self) -> None:
         import sounddevice as sd
@@ -1036,6 +1037,19 @@ class AudioPlayer:
                 else:
                     chunk = b""
                 self.active = len(self._buf) > 0
+            if take >= 2:
+                samples = array.array("h")
+                samples.frombytes(chunk[: take - (take % 2)])
+                if samples:
+                    acc = 0.0
+                    for s in samples[::4]:
+                        acc += float(s) * float(s)
+                    cnt = max(1, len(samples[::4]))
+                    self.last_rms = min(1.0, math.sqrt(acc / cnt) / 7000.0)
+                else:
+                    self.last_rms = 0.0
+            else:
+                self.last_rms = 0.0
             if take < need:
                 chunk += b"\x00" * (need - take)
             outdata[:] = chunk
@@ -1387,6 +1401,7 @@ class GeminiLiveWorker:
         async def send_audio():
             VOICE_RMS_THRESHOLD = 280.0
             HANGOVER_SECS = LOCAL_HANGOVER_SECS
+            last_in_lvl_ts = 0.0
             while not self.stop_event.is_set():
                 try:
                     chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.15)
@@ -1407,6 +1422,10 @@ class GeminiLiveWorker:
                     continue
                 now = time.monotonic()
                 rms = audio_rms_int16(chunk)
+                if now - last_in_lvl_ts >= 0.085:
+                    norm_in = min(1.0, max(0.0, rms / 4200.0))
+                    emit({"event": "audio_level", "kind": "in", "level": round(norm_in, 3)})
+                    last_in_lvl_ts = now
                 if rms >= VOICE_RMS_THRESHOLD:
                     was_active = self._speech_active
                     self._speech_active = True
@@ -1520,9 +1539,14 @@ class GeminiLiveWorker:
                 raise RuntimeError(f"WS closed (code={code}): {reason}") from exc
 
         async def watchdog():
+            last_out_lvl_ts = 0.0
             while not self.stop_event.is_set():
-                await asyncio.sleep(1.0)
-                elapsed = time.monotonic() - (self.session_started_at or time.monotonic())
+                await asyncio.sleep(0.09)
+                now = time.monotonic()
+                if self.player.active and (now - last_out_lvl_ts) >= 0.085:
+                    emit({"event": "audio_level", "kind": "out", "level": round(self.player.last_rms, 3)})
+                    last_out_lvl_ts = now
+                elapsed = now - (self.session_started_at or now)
                 rem = self.max_session_secs - elapsed
                 if rem <= 300 and not self.warned_limit and rem > 0:
                     self.warned_limit = True
