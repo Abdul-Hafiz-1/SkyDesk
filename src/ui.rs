@@ -4,6 +4,7 @@ use crate::conversation::{self, ConversationStore};
 use crate::cursor_overlay;
 use crate::diagnostics;
 use crate::engine::{self, Action};
+use crate::execution;
 use crate::gemini_live::{GeminiLiveProcess, LiveEvent};
 use crate::hud::{
     self, AudioLevelSample, HudInputs, HudLayout, HudMessage, HudMessageSlot, HudPresentation,
@@ -199,6 +200,7 @@ pub struct SkyDeskApp {
     hud_msg: HudMessageSlot,
     msg_layout_cache: MessageLayoutCache,
     last_compact_size: Option<Vec2>,
+    last_exec_event_seq: u64,
     subtitle_dark_theme: bool,
     last_lum_sample: Option<Instant>,
     pending_confirm: Option<String>,
@@ -320,6 +322,7 @@ impl SkyDeskApp {
             hud_msg: HudMessageSlot::default(),
             msg_layout_cache: MessageLayoutCache::default(),
             last_compact_size: None,
+            last_exec_event_seq: 0,
             subtitle_dark_theme: true,
             last_lum_sample: None,
             pending_confirm: None,
@@ -1076,7 +1079,12 @@ impl SkyDeskApp {
             security::reset_kill_switch();
             agent::controller::global().reset_cancel();
             self.set_activity(ActivityKind::Info, "Connecting Gemini Live (models/gemini-live-1, free-tier)…");
-            match GeminiLiveProcess::spawn(ctx.clone(), self.settings.mic_device, self.settings.gemini_live_max_minutes) {
+            match GeminiLiveProcess::spawn_with_model(
+                ctx.clone(),
+                self.settings.mic_device,
+                self.settings.gemini_live_max_minutes,
+                &self.settings.live_model,
+            ) {
                 Ok(proc) => {
                     self.live = Some(proc);
                 }
@@ -1122,6 +1130,7 @@ impl SkyDeskApp {
     fn stop_all(&mut self, ctx: &Context, message: &str) {
         security::engage_kill_switch();
         agent::controller::global().trigger_cancel();
+        execution::global().cancel_all("Emergency stop");
         self.screen_sched.exit_precision_mode();
         cursor_overlay::send(cursor_overlay::CursorCmd::CancelAndHide);
         if let Some(tts) = self.tts.as_mut() {
@@ -2160,8 +2169,57 @@ impl SkyDeskApp {
                     Pos2::new(content.left() + pad, content.bottom() - pad - composer_h),
                     Pos2::new(content.right() - pad, content.bottom() - pad),
                 );
+                let feed_top = if let Some(exec_task) = execution::global().active_task() {
+                    let bar_rect = Rect::from_min_max(
+                        Pos2::new(content.left() + pad, content.top() + 10.0),
+                        Pos2::new(content.right() - pad, content.top() + 46.0),
+                    );
+                    p.rect_filled(bar_rect, 10.0, if dark { rgba(0x1B, 0x2A, 0x42, 235) } else { rgba(0xE8, 0xF3, 0xFF, 240) });
+                    p.rect_stroke(bar_rect, 10.0, Stroke::new(1.0_f32, rgba(0x1D, 0x84, 0xF5, 90)), StrokeKind::Inside);
+                    let status_txt = truncate_chars(
+                        &format!("{} — {}", exec_task.objective, exec_task.concise_status()),
+                        62,
+                    );
+                    p.text(
+                        Pos2::new(bar_rect.left() + 12.0, bar_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        status_txt,
+                        font_prop(11.0),
+                        ink,
+                    );
+                    let is_paused = exec_task.state == execution::ExecutionState::Paused
+                        || exec_task.state == execution::ExecutionState::NeedsUserInput;
+                    let btn_w = 56.0;
+                    let cancel_r = Rect::from_center_size(
+                        Pos2::new(bar_rect.right() - 36.0, bar_rect.center().y),
+                        Vec2::new(btn_w, 22.0),
+                    );
+                    let pause_r = Rect::from_center_size(
+                        Pos2::new(cancel_r.left() - 34.0, bar_rect.center().y),
+                        Vec2::new(btn_w, 22.0),
+                    );
+                    let pr = ui.interact(pause_r, Id::new("exec_pause_resume"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    p.rect_filled(pause_r, 6.0, if pr.hovered() { ACCENT_HOVER } else { ACCENT });
+                    p.text(pause_r.center(), Align2::CENTER_CENTER, if is_paused { "Resume" } else { "Pause" }, font_semibold(10.0), WHITE);
+                    if pr.clicked() {
+                        if is_paused {
+                            let _ = execution::global().resume_task(&exec_task.id, exec_task.state == execution::ExecutionState::NeedsUserInput);
+                        } else {
+                            let _ = execution::global().pause_task(&exec_task.id);
+                        }
+                    }
+                    let cr = ui.interact(cancel_r, Id::new("exec_cancel"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    p.rect_filled(cancel_r, 6.0, if cr.hovered() { ERROR_RED } else { rgba(0xD1, 0x3F, 0x4B, 210) });
+                    p.text(cancel_r.center(), Align2::CENTER_CENTER, "Cancel", font_semibold(10.0), WHITE);
+                    if cr.clicked() {
+                        let _ = execution::global().cancel_task(&exec_task.id, "Cancelled from UI");
+                    }
+                    bar_rect.bottom() + 8.0
+                } else {
+                    content.top() + 12.0
+                };
                 let feed_rect = Rect::from_min_max(
-                    Pos2::new(content.left() + pad, content.top() + 12.0),
+                    Pos2::new(content.left() + pad, feed_top),
                     Pos2::new(content.right() - pad, composer_rect.top() - 10.0),
                 );
                 self.render_activity_timeline(ui, ctx, feed_rect, t, dark, ink, ink_sec, border_col);
@@ -3124,8 +3182,17 @@ impl SkyDeskApp {
                             combo_row(ui, "Speech engine", "set_voice_engine", &mut s.voice_engine, &[
                                 ("parakeet", "Parakeet TDT 0.6B v2 (local CPU)"),
                                 ("sapi", "Windows Speech (built-in)"),
-                                ("gemini_live", "Gemini Live (gemini-live-1, free tier)"),
+                                ("gemini_live", "Gemini Live (free tier)"),
                             ]);
+                            combo_row(ui, "Gemini Live model", "set_live_model", &mut s.live_model, &[
+                                ("models/gemini-live-1", "Gemini Live 1 (Recommended GA)"),
+                                ("models/gemini-4-live", "Gemini 4 Live (Legacy compatible)"),
+                                ("models/gemini-3.8-live", "Gemini 3.8 Live (Predecessor)"),
+                            ]);
+                            if let Some(prof) = crate::live_models::lookup(&s.live_model) {
+                                ui.label(RichText::new(format!("Transport: {} · {}", prof.transport, prof.notes)).font(font_prop(10.0)).color(ink_sec));
+                            }
+                            ui.label(RichText::new("gemini-live-duplex-1 uses Live Interactions API (billed/min) and is disabled under zero-cost policy.").font(font_prop(9.6)).color(TEXT_TERTIARY));
                             switch_row(ui, "set_tts", "Spoken replies (TTS)", "Uses local Piper voice with Windows SAPI fallback.", &mut s.tts_enabled);
                             switch_row(ui, "set_save_rec", "Save task recordings", "Stores local desktop-control recordings on this PC.", &mut s.save_recordings);
                             switch_row(ui, "set_rec_mic", "Include microphone", "Applies when task recordings are enabled.", &mut s.recording_mic);
@@ -3240,6 +3307,15 @@ impl SkyDeskApp {
                         }
                         SettingsSection::Performance => {
                             let sync = crate::desktop_state::snapshot();
+                            let active_model = self.live.as_ref().map(|l| l.active_model.as_str()).unwrap_or(&self.settings.live_model);
+                            let live_state = self.live.as_ref().map(|l| l.state.as_str()).unwrap_or("disconnected");
+                            ui.label(RichText::new(format!("Model: {active_model} · BidiGenerateContent WS · state={live_state}")).font(font_mono(10.4)).color(ink));
+                            ui.label(RichText::new(format!("Contained panics: {} · Crash log: {}", crate::error::panic_count(), crate::error::crash_log_path().display())).font(font_mono(10.0)).color(ink_sec));
+                            if let Some(last_err) = diagnostics::last_error_summary() {
+                                ui.label(RichText::new(format!("Last error: {}", truncate_chars(&last_err, 96))).font(font_mono(10.0)).color(ERROR_RED));
+                            }
+                            let fm = screen_perception::frame_metrics();
+                            ui.label(RichText::new(format!("Frames: captured={} · sent={} · acked={} · last={}B · obs_id={} · rev={}", fm.captured, fm.transmitted, fm.acked, fm.last_frame_bytes, fm.last_observation_id, fm.desktop_revision)).font(font_mono(10.0)).color(ink_sec));
                             ui.label(RichText::new(diagnostics::format_perf_summary()).font(font_mono(10.8)).color(ink));
                             ui.label(RichText::new(format!("DesktopState rev={} · sync_events={} · stale_rejections={} · dialogs={}", sync.state_revision, sync.sync_events_total, sync.stale_rejections, sync.open_dialog_count)).font(font_mono(10.5)).color(ink_sec));
                             ui.add_space(6.0);
@@ -3766,6 +3842,27 @@ impl SkyDeskApp {
                 LiveEvent::ToolCall { call_id, name, args } => {
                     diagnostics::record(0, "live_tool_call", true, format!("{name} id={call_id}"));
 
+                    // High-level independent local computer-use delegation protocol:
+                    // returns immediately while local DAG workers execute autonomously!
+                    if execution::is_delegation_tool(&name) {
+                        let opts = execution::worker::WorkerExecOptions {
+                            cursor_speed: self.settings.cursor_speed.clone(),
+                            typing_mode: self.settings.typing_mode.clone(),
+                            typing_delay_ms: self.settings.typing_delay_ms,
+                            scroll_default_notches: self.settings.scroll_default_notches,
+                            auto_approve_low_risk: !self.settings.confirm_risky_actions,
+                        };
+                        let res_json = match execution::execute_delegation_tool(&name, &args, opts) {
+                            Ok(v) => v,
+                            Err(e) => serde_json::json!({"ok": false, "error": e}),
+                        };
+                        diagnostics::record(0, "exec_delegation_call", res_json["ok"].as_bool().unwrap_or(false), format!("{name}"));
+                        if let Some(live) = self.live.as_mut() {
+                            let _ = live.send_tool_result(&call_id, &name, res_json);
+                        }
+                        continue;
+                    }
+
                     // Route `plan_task` & `update_step` through the SAME persistent TaskLedger as typed commands!
                     if name == "plan_task" {
                         let parsed_steps: Vec<(String, String, bool)> = args
@@ -4059,6 +4156,7 @@ impl SkyDeskApp {
                     self.set_activity(ActivityKind::Warn, msg);
                 }
                 LiveEvent::FrameAck { frames_sent, mime } => {
+                    screen_perception::record_frame_acked();
                     diagnostics::record(0, "screen_frame_sent", true, format!("frame #{frames_sent} ({mime})"));
                 }
                 LiveEvent::FrameError(detail) => {
@@ -4158,6 +4256,7 @@ impl SkyDeskApp {
                     });
                 }
                 if let Some(live) = self.live.as_mut() {
+                    screen_perception::record_frame_captured(frame.byte_len);
                     if let Err(e) = live.send_frame(
                         frame.mime,
                         &frame.base64,
@@ -4171,6 +4270,8 @@ impl SkyDeskApp {
                         &live_hint,
                     ) {
                         diagnostics::record(0, "screen_send_err", false, &e);
+                    } else {
+                        screen_perception::record_frame_transmitted();
                     }
                 }
             }
@@ -4224,6 +4325,66 @@ impl SkyDeskApp {
             }
         }
     }
+
+    fn poll_execution_events(&mut self) {
+        let evs = execution::global().recent_events(self.last_exec_event_seq, 12);
+        for ev in evs {
+            self.last_exec_event_seq = self.last_exec_event_seq.max(ev.seq);
+            match ev.kind {
+                execution::TaskEventKind::TaskCreated
+                | execution::TaskEventKind::PlanCreated
+                | execution::TaskEventKind::WorkerStarted
+                | execution::TaskEventKind::ActionCompleted
+                | execution::TaskEventKind::ObservationUpdated
+                | execution::TaskEventKind::TaskResumed
+                | execution::TaskEventKind::TaskRedirected => {
+                    self.set_activity(ActivityKind::Info, ev.message);
+                }
+                execution::TaskEventKind::RecoveryStarted
+                | execution::TaskEventKind::UserInterventionDetected
+                | execution::TaskEventKind::ApprovalRequired
+                | execution::TaskEventKind::TaskPaused
+                | execution::TaskEventKind::TaskCancelled => {
+                    self.set_activity(ActivityKind::Warn, ev.message.clone());
+                    if matches!(ev.kind, execution::TaskEventKind::ApprovalRequired) {
+                        self.set_hud_message(
+                            ev.message,
+                            "Approval Needed",
+                            MessageSource::System,
+                            MessagePriority::Critical,
+                            None,
+                            true,
+                        );
+                    }
+                }
+                execution::TaskEventKind::TaskCompleted => {
+                    self.last_completed_at = Some(Instant::now());
+                    self.set_activity(ActivityKind::Success, ev.message.clone());
+                    self.set_hud_message(
+                        ev.message,
+                        "SkyDesk",
+                        MessageSource::Runtime,
+                        MessagePriority::Normal,
+                        Some(hud::RUNTIME_MSG_TTL),
+                        true,
+                    );
+                }
+                execution::TaskEventKind::TaskFailed => {
+                    self.last_error_at = Some(Instant::now());
+                    self.set_activity(ActivityKind::Error, ev.message.clone());
+                    self.set_hud_message(
+                        ev.message,
+                        "Error",
+                        MessageSource::Error,
+                        MessagePriority::Critical,
+                        Some(hud::ERROR_MSG_TTL),
+                        true,
+                    );
+                }
+                execution::TaskEventKind::ActionStarted => {}
+            }
+        }
+    }
 }
 
 impl eframe::App for SkyDeskApp {
@@ -4235,6 +4396,7 @@ impl eframe::App for SkyDeskApp {
         self.poll_live(ctx);
         self.poll_screen_perception();
         self.poll_tts();
+        self.poll_execution_events();
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);
 
@@ -4250,8 +4412,10 @@ impl eframe::App for SkyDeskApp {
         self.render_overlays(ctx, t);
 
         // Idle CPU hygiene: NEVER spin a 30 FPS repaint loop while Ready & settled!
+        let active_exec = execution::global().active_task().is_some();
         let active_anim = pres.wants_animation_frames(self.orb_ctrl.reduced_motion)
             || self.orb_ctrl.needs_repaint()
+            || active_exec
             || self.last_submit.map(|s| s.elapsed().as_secs_f32() < 0.6).unwrap_or(false);
         if active_anim {
             ctx.request_repaint_after(Duration::from_millis(16));

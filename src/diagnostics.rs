@@ -11,7 +11,46 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 300;
+const MAX_JSONL_BYTES: u64 = 1_048_576; // 1 MB rolling cap
 static NEXT_TURN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CORR_ID: AtomicU64 = AtomicU64::new(1000);
+
+pub fn new_correlation_id() -> u64 {
+    NEXT_CORR_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn append_jsonl_disk(ev: &DiagEvent) {
+    let path = crate::settings::data_dir().join("diagnostics.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_JSONL_BYTES {
+            let _ = std::fs::rename(&path, path.with_extension("jsonl.prev"));
+        }
+    }
+    let line = serde_json::json!({
+        "ts": ev.timestamp_secs,
+        "cid": ev.turn_id,
+        "stage": ev.stage,
+        "ok": ev.ok,
+        "detail": ev.detail,
+    });
+    if let Ok(s) = serde_json::to_string(&line) {
+        use std::io::Write;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| writeln!(f, "{s}"));
+    }
+}
+
+pub fn last_error_summary() -> Option<String> {
+    let guard = events().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|e| !e.ok)
+        .map(|e| format!("[cid={} {}] {}", e.turn_id, e.stage, e.detail))
+}
 
 #[derive(Debug, Clone)]
 pub struct DiagEvent {
@@ -42,13 +81,15 @@ pub fn record(turn_id: u64, stage: &str, ok: bool, detail: impl AsRef<str>) {
     if guard.len() >= MAX_EVENTS {
         guard.pop_front();
     }
-    guard.push_back(DiagEvent {
+    let ev = DiagEvent {
         turn_id,
         timestamp_secs: ts,
         stage: stage.to_string(),
         detail: safe,
         ok,
-    });
+    };
+    append_jsonl_disk(&ev);
+    guard.push_back(ev);
 }
 
 pub fn recent(limit: usize) -> Vec<DiagEvent> {

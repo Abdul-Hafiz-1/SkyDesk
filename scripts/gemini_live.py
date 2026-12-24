@@ -54,6 +54,11 @@ import sys
 import threading
 import time
 
+ALLOWED_BIDI_MODELS = (
+    "models/gemini-live-1",
+    "models/gemini-4-live",
+    "models/gemini-3.8-live",
+)
 PINNED_MODEL = "models/gemini-live-1"
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
@@ -74,6 +79,10 @@ SYSTEM_INSTRUCTION = (
     "Use the provided tools for real desktop actions, current weather, web search, "
     "webpage reading, browser control, and file inspection. "
     "For multi-step requests, ALWAYS call `plan_task` first and update steps with `update_step` as postconditions are verified. "
+    "For complex autonomous multi-step workflows (e.g. comparing docs with local files, parallel inspections, build/verify loops), "
+    "delegate the DAG to SkyDesk's independent local execution engine via `delegate_task`, keep conversing naturally while workers run, "
+    "and supervise with `get_task_status`, `get_task_progress`, `pause_task`, `resume_task`, `cancel_task`, `redirect_task`, "
+    "`request_observation`, and `verify_task_result`. "
     "To open a folder, use `open_folder`. To CREATE/COPY/MOVE/RENAME/INSPECT files, ALWAYS use direct filesystem tools "
     "(`create_folder`, `copy_file`, `move_file`, `rename_file`, `get_file_metadata`, `open_file`) — NEVER drag files inside File Explorer! "
     "For browsers, use semantic CDP tools (`browser_open_tab`, `browser_close_tab`, `browser_find_element`, `browser_select_option`, `browser_toggle_checkbox`, `browser_fill_form`, `browser_upload_file`, `browser_extract_content`, `scroll_to_element`) before coordinates! "
@@ -103,6 +112,154 @@ SYSTEM_INSTRUCTION = (
 
 # OpenAPI-subset function declarations mapped directly to SkyDesk's Rust tool executor.
 SKYDESK_TOOL_DECLARATIONS = [
+    {
+        "name": "delegate_task",
+        "description": "Delegate a multi-step DAG workflow to SkyDesk's independent local computer-use execution engine. Independent steps (e.g. filesystem + browser inspections) run in parallel while conflicting desktop inputs serialize automatically. Returns immediately so Gemini stays conversationally responsive.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "objective": {"type": "STRING"},
+                "user_request": {"type": "STRING"},
+                "constraints": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": {"type": "STRING"},
+                            "description": {"type": "STRING"},
+                            "tool": {"type": "STRING"},
+                            "args": {"type": "OBJECT"},
+                            "depends_on": {"type": "ARRAY", "items": {"type": "STRING"}},
+                            "expected_evidence": {"type": "STRING"},
+                            "max_retries": {"type": "INTEGER"},
+                            "requires_approval": {"type": "BOOLEAN"},
+                        },
+                        "required": ["description", "tool"],
+                    },
+                },
+            },
+            "required": ["objective", "steps"],
+        },
+    },
+    {
+        "name": "get_task_status",
+        "description": "Inspect the current state, steps, verification evidence, approval requests, or errors of a delegated task.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "get_task_progress",
+        "description": "Read structured progress events emitted by the local execution engine after `after_seq`.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task_id": {"type": "STRING"},
+                "after_seq": {"type": "INTEGER"},
+                "limit": {"type": "INTEGER"},
+            },
+        },
+    },
+    {
+        "name": "pause_task",
+        "description": "Pause a running delegated task safely.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "resume_task",
+        "description": "Resume a paused delegated task (optionally approving a pending gated step).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task_id": {"type": "STRING"},
+                "approve_pending": {"type": "BOOLEAN"},
+            },
+        },
+    },
+    {
+        "name": "cancel_task",
+        "description": "Cancel a delegated task and stop pending steps immediately.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task_id": {"type": "STRING"},
+                "reason": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "redirect_task",
+        "description": "Update remaining unstarted steps of an active task (e.g. switch browser/target) while preserving completed verified steps.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task_id": {"type": "STRING"},
+                "instruction": {"type": "STRING"},
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": {"type": "STRING"},
+                            "description": {"type": "STRING"},
+                            "tool": {"type": "STRING"},
+                            "args": {"type": "OBJECT"},
+                            "depends_on": {"type": "ARRAY", "items": {"type": "STRING"}},
+                            "expected_evidence": {"type": "STRING"},
+                        },
+                        "required": ["description", "tool"],
+                    },
+                },
+            },
+            "required": ["instruction", "steps"],
+        },
+    },
+    {
+        "name": "request_observation",
+        "description": "Capture a synchronized live DesktopStateManager observation and attach it to the delegated task.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "verify_task_result",
+        "description": "Audit actual verification evidence across every step of a delegated task before reporting completion.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "chess_read_board",
+        "description": "Read an active browser chessboard via CDP DOM data (orientation, side to move, FEN, legal move count). Never assumes White is at bottom.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "chess_legal_moves",
+        "description": "Return all strictly FIDE-legal UCI moves for the current board position (or given FEN). Never invent moves visually.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"fen": {"type": "STRING"}},
+        },
+    },
+    {
+        "name": "chess_make_move",
+        "description": "Validate a UCI move (e.g. e2e4) via SkyDesk's FIDE rules engine, execute via CDP, read back the DOM board, and verify piece movement + turn change.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "move": {"type": "STRING"},
+                "expected_fen": {"type": "STRING"},
+            },
+            "required": ["move"],
+        },
+    },
     {
         "name": "plan_task",
         "description": "Save a structured multi-step plan in SkyDesk's persistent TaskLedger before executing complex tasks.",
@@ -1102,6 +1259,7 @@ class GeminiLiveWorker:
         self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         self.player = AudioPlayer()
         self.frames_sent = 0
+        self.frames_dropped_stale = 0
         self.frame_bytes_sent = 0
         self.reconnect_count = 0
         self.screen_paused = False
@@ -1109,6 +1267,8 @@ class GeminiLiveWorker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._session_task: asyncio.Task | None = None
         self._ws_send_lock: asyncio.Lock | None = None
+        self._frame_send_busy = False
+        self._latest_frame: tuple | None = None
         self._pending_tool_calls: set[str] = set()
         self._deferred_frame: tuple | None = None
         self._speech_active = False
@@ -1243,39 +1403,62 @@ class GeminiLiveWorker:
         if self.ws is None:
             emit({"event": "frame_error", "detail": "Not connected to Gemini Live."})
             return
-        # Stream frames continuously even while a tool call executes so the model NEVER goes
-        # visually blind during drags, launches, or form workflows (serialized via _ws_send_lock).
-        parts_meta = []
-        if window_title:
-            parts_meta.append(f"window: {window_title}")
-        if frame_w > 0 and frame_h > 0:
-            parts_meta.append(f"frame: {frame_w}x{frame_h}")
-        if desktop_w > 0 and desktop_h > 0:
-            parts_meta.append(
-                f"desktop: {desktop_w}x{desktop_h} at offset {desktop_x},{desktop_y} "
-                f"(ALWAYS pass norm_x 0..1000, norm_y 0..1000 — Rust maps to exact physical pixels)"
+        # Single-slot latest-frame coalescing: NEVER accumulate an unbounded backlog of stale frames!
+        if self._frame_send_busy:
+            if self._latest_frame is not None:
+                self.frames_dropped_stale += 1
+            self._latest_frame = (
+                mime, data_b64, window_title, frame_w, frame_h, desktop_x, desktop_y, desktop_w, desktop_h, uia_hint
             )
-        note = f"[Screen snapshot | {' | '.join(parts_meta)}]" if parts_meta else "[Screen snapshot]"
-        if uia_hint:
-            note += f"\n{uia_hint}"
-        msg = {
-            "clientContent": {
-                "turns": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"inlineData": {"mimeType": mime, "data": data_b64}},
-                            {"text": note},
+            return
+
+        self._frame_send_busy = True
+        try:
+            cur = (mime, data_b64, window_title, frame_w, frame_h, desktop_x, desktop_y, desktop_w, desktop_h, uia_hint)
+            while cur is not None:
+                (
+                    c_mime, c_b64, c_title, c_fw, c_fh, c_dx, c_dy, c_dw, c_dh, c_hint
+                ) = cur
+                parts_meta = []
+                if c_title:
+                    parts_meta.append(f"window: {c_title}")
+                if c_fw > 0 and c_fh > 0:
+                    parts_meta.append(f"frame: {c_fw}x{c_fh}")
+                if c_dw > 0 and c_dh > 0:
+                    parts_meta.append(
+                        f"desktop: {c_dw}x{c_dh} at offset {c_dx},{c_dy} "
+                        f"(ALWAYS pass norm_x 0..1000, norm_y 0..1000 — Rust maps to exact physical pixels)"
+                    )
+                note = f"[Screen snapshot | {' | '.join(parts_meta)}]" if parts_meta else "[Screen snapshot]"
+                if c_hint:
+                    note += f"\n{c_hint}"
+                msg = {
+                    "clientContent": {
+                        "turns": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"inlineData": {"mimeType": c_mime, "data": c_b64}},
+                                    {"text": note},
+                                ],
+                            }
                         ],
+                        "turnComplete": False,
                     }
-                ],
-                "turnComplete": False,
-            }
-        }
-        await self._ws_send(msg)
-        self.frames_sent += 1
-        self.frame_bytes_sent += len(data_b64)
-        emit({"event": "frame_ack", "frames_sent": self.frames_sent, "mime": mime})
+                }
+                await self._ws_send(msg)
+                self.frames_sent += 1
+                self.frame_bytes_sent += len(c_b64)
+                emit({
+                    "event": "frame_ack",
+                    "frames_sent": self.frames_sent,
+                    "frames_dropped_stale": self.frames_dropped_stale,
+                    "mime": c_mime,
+                })
+                cur = self._latest_frame
+                self._latest_frame = None
+        finally:
+            self._frame_send_busy = False
 
     async def send_text(self, text: str) -> None:
         if self.ws is None:
@@ -1699,6 +1882,7 @@ class GeminiLiveWorker:
 
 
 def main() -> None:
+    global PINNED_MODEL
     try:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
         sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
@@ -1709,7 +1893,14 @@ def main() -> None:
     parser.add_argument("--no-audio", action="store_true", help="Disable mic/speaker streams for headless tests")
     parser.add_argument("--device", type=int, default=None, help="Microphone input device index")
     parser.add_argument("--max-session-minutes", type=int, default=DEFAULT_MAX_SESSION_MINUTES)
+    parser.add_argument("--model", type=str, default=PINNED_MODEL)
     args = parser.parse_args()
+
+    req_model = (args.model or PINNED_MODEL).strip()
+    if req_model not in ALLOWED_BIDI_MODELS:
+        emit({"event": "auth_error", "detail": f"Model '{req_model}' is incompatible with BidiGenerateContent or disabled under zero-cost policy. Allowed: {', '.join(ALLOWED_BIDI_MODELS)}"})
+        return
+    PINNED_MODEL = req_model
 
     worker = GeminiLiveWorker(
         max_session_minutes=args.max_session_minutes,

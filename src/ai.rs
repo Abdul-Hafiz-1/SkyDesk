@@ -2,8 +2,8 @@
 //! Enforces strict ongoing free-tier-only access via `crate::providers`:
 //! - **Approved:** Groq (`openai/gpt-oss-20b`), Google AI Studio Gemini (`gemini-2.5-flash`), OpenRouter (`:free`), Ollama (local CPU).
 //! - **Excluded:** Cerebras (card + $5/30-day trial only) and Grok/xAI (credit-based/paid).
-//! - Enforces hard 4.5 s timeout, error classification (429/401/403/400/5xx), cooldowns,
-//!   daily request budgets, automatic waterfall fallback, and secret redaction.
+//! - Enforces per-provider timeouts (`4.5 s` local Ollama fast-fail, `8.0 s` cloud), error classification,
+//!   cooldowns, daily request budgets, waterfall fallback, and secret redaction.
 
 use crate::http;
 use crate::providers::{self, ProviderErrorKind};
@@ -15,7 +15,8 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Instant;
 
-const HARD_TIMEOUT_MS: i32 = 12_000;
+const OLLAMA_TIMEOUT_MS: i32 = 4_500;
+const HARD_TIMEOUT_MS: i32 = 8_000;
 
 fn gemini_thinking_budget(model: &str, reasoning: &str) -> Option<u32> {
     if !model.starts_with("gemini-2.5-flash") {
@@ -246,7 +247,7 @@ pub fn ask_agent_step(
                     "options": {"temperature": temp, "num_predict": max_tokens},
                     "messages": msgs
                 });
-                http::post_json_status(endpoint, None, &body.to_string(), HARD_TIMEOUT_MS)
+                http::post_json_status(endpoint, None, &body.to_string(), OLLAMA_TIMEOUT_MS)
             }
             "gemini" => {
                 let key = gemini_key(settings);

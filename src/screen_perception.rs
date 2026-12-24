@@ -49,6 +49,45 @@ impl CaptureMode {
 
 static ACTIVE_MONITOR_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_OBS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAMES_CAPTURED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAMES_TRANSMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAMES_ACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FRAME_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Explicit 6-stage visual pipeline telemetry (never conflates capture with model understanding!).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FramePipelineMetrics {
+    pub captured: u64,
+    pub transmitted: u64,
+    pub acked: u64,
+    pub last_frame_bytes: u64,
+    pub last_observation_id: u64,
+    pub desktop_revision: u64,
+}
+
+pub fn record_frame_captured(byte_len: usize) {
+    FRAMES_CAPTURED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LAST_FRAME_BYTES.store(byte_len as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn record_frame_transmitted() {
+    FRAMES_TRANSMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn record_frame_acked() {
+    FRAMES_ACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn frame_metrics() -> FramePipelineMetrics {
+    FramePipelineMetrics {
+        captured: FRAMES_CAPTURED.load(std::sync::atomic::Ordering::Relaxed),
+        transmitted: FRAMES_TRANSMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        acked: FRAMES_ACKED.load(std::sync::atomic::Ordering::Relaxed),
+        last_frame_bytes: LAST_FRAME_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        last_observation_id: last_observation_id(),
+        desktop_revision: crate::desktop_state::current_revision(),
+    }
+}
 
 pub fn set_active_monitor_index(idx: usize) {
     ACTIVE_MONITOR_IDX.store(idx, std::sync::atomic::Ordering::Relaxed);

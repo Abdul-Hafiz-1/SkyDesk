@@ -22,6 +22,32 @@ use std::time::{Duration, Instant};
 pub const MAX_AGENT_STEPS: usize = 12;
 pub const MAX_AGENT_DURATION: Duration = Duration::from_secs(90);
 
+/// Task-aware execution budgets replacing rigid one-size-fits-all global limits.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskBudget {
+    pub max_steps: usize,
+    pub max_duration: Duration,
+}
+
+impl TaskBudget {
+    pub fn for_category(category: &str) -> Self {
+        match category {
+            "list_running" | "snap_window" | "window_state" => Self {
+                max_steps: 6,
+                max_duration: Duration::from_secs(30),
+            },
+            "form" | "browser_ui" | "filesystem" | "workflow" => Self {
+                max_steps: 20,
+                max_duration: Duration::from_secs(180),
+            },
+            _ => Self {
+                max_steps: 14,
+                max_duration: Duration::from_secs(120),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     Status(String),
@@ -286,12 +312,15 @@ pub fn run_turn_controlled(
 
     let user_input = effective_input.as_str();
 
+    let budget = TaskBudget::for_category(&task_category);
     diagnostics::record(
         turn_id,
         "agent_start",
         true,
         format!(
-            "cat={task_category} intent_ms={intent_ms} input_len={} raw_hist={} kept_hist={} est_tok={} mem={:.1}MB app={}",
+            "cat={task_category} budget={}steps/{}s intent_ms={intent_ms} input_len={} raw_hist={} kept_hist={} est_tok={} mem={:.1}MB app={}",
+            budget.max_steps,
+            budget.max_duration.as_secs(),
             user_input.len(),
             init_stats.raw_items,
             init_stats.kept_items,
@@ -301,7 +330,7 @@ pub fn run_turn_controlled(
         ),
     );
 
-    for step in 0..MAX_AGENT_STEPS {
+    for step in 0..budget.max_steps {
         // Respect pause/resume cleanly without losing progress.
         while pause.load(Ordering::Relaxed) {
             if cancel.load(Ordering::Relaxed) || security::is_killed() {
@@ -340,12 +369,13 @@ pub fn run_turn_controlled(
             emit(AgentEvent::Cancelled(msg));
             return;
         }
-        if started.elapsed() > MAX_AGENT_DURATION {
-            ledger.blocker = Some("Reached 90 s task duration limit.".to_string());
+        if started.elapsed() > budget.max_duration {
+            ledger.blocker = Some(format!("Reached {} s task duration budget.", budget.max_duration.as_secs()));
             ledger.save();
             emit(AgentEvent::LedgerUpdated(ledger.clone()));
             let msg = format!(
-                "Stopped: task duration limit reached (90s). {}",
+                "Stopped: task duration budget reached ({}s). {}",
+                budget.max_duration.as_secs(),
                 ledger.honest_summary()
             );
             diagnostics::record(turn_id, "timeout", false, &msg);
@@ -361,7 +391,7 @@ pub fn run_turn_controlled(
             format!(
                 "Step {}/{} ({}/{} verified)…",
                 step + 1,
-                MAX_AGENT_STEPS,
+                budget.max_steps,
                 ledger.completed_count(),
                 ledger.steps.len()
             )
@@ -496,6 +526,25 @@ pub fn run_turn_controlled(
                 continue;
             }
 
+            // Route high-level delegation tools through the SAME ExecutionOrchestrator as Gemini Live!
+            if crate::execution::is_delegation_tool(&rtc.name) {
+                let opts = crate::execution::worker::WorkerExecOptions {
+                    cursor_speed: settings.cursor_speed.clone(),
+                    typing_mode: settings.typing_mode.clone(),
+                    typing_delay_ms: settings.typing_delay_ms,
+                    scroll_default_notches: settings.scroll_default_notches,
+                    auto_approve_low_risk: !settings.confirm_risky_actions,
+                };
+                let payload = match crate::execution::execute_delegation_tool(&rtc.name, &rtc.arguments, opts) {
+                    Ok(v) => v,
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                };
+                diagnostics::record(turn_id, "delegation_unified", payload["ok"].as_bool().unwrap_or(false), format!("{}", rtc.name));
+                local_history.push((Role::Tool, format!("Delegation `{}` result: {payload}", rtc.name)));
+                loop_guard.record(sig, payload["ok"].as_bool().unwrap_or(false));
+                continue;
+            }
+
             let call = ToolCall {
                 id: format!("t{turn_id}_s{}", step + 1),
                 name: rtc.name,
@@ -538,25 +587,67 @@ pub fn run_turn_controlled(
                 } else {
                     None
                 };
-                let r = tools::execute_tool_with_opts(
-                    &call,
-                    &settings.cursor_speed,
-                    &settings.typing_mode,
-                    settings.typing_delay_ms,
-                    settings.scroll_default_notches,
-                    cancel,
-                    !settings.confirm_risky_actions,
-                );
+                let r = match crate::error::run_contained(
+                    &format!("runtime:{}", call.name),
+                    turn_id,
+                    crate::error::FailureClass::ToolExecutionError,
+                    || {
+                        Ok(tools::execute_tool_with_opts(
+                            &call,
+                            &settings.cursor_speed,
+                            &settings.typing_mode,
+                            settings.typing_delay_ms,
+                            settings.scroll_default_notches,
+                            cancel,
+                            !settings.confirm_risky_actions,
+                        ))
+                    },
+                ) {
+                    Ok(ok_r) => ok_r,
+                    Err(err) => ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        execution_id: exec_id,
+                        executed: false,
+                        observed: false,
+                        verification_state: "failed".into(),
+                        ok: false,
+                        verified: false,
+                        tier: "contained_error".into(),
+                        moved_physical_cursor: false,
+                        observation_id: 0,
+                        output: err.display_short(),
+                        items: vec![],
+                        elapsed_ms: 0,
+                    },
+                };
                 if let Some(g) = guard {
-                    if tools::needs_post_action_observation(&call.name) && r.ok {
+                    // Adaptive observation: skip blind settle sleep for already-verified semantic tools
+                    // (DOM/UIA/adapter/filesystem readback), settling ONLY when unverified or Tier 3 visual!
+                    let need_visual_settle = tools::needs_post_action_observation(&call.name)
+                        && r.ok
+                        && (!r.verified || r.tier == "shared_pointer");
+                    if need_visual_settle {
                         thread::sleep(Duration::from_millis(settings.action_settle_ms.clamp(120, 1200)));
-                        let (obs, _frame) = crate::screen_perception::capture_post_action_observation(
+                        let (obs, frame_opt) = crate::screen_perception::capture_post_action_observation(
                             exec_id,
                             settings.screen_share_monitor,
                             crate::screen_perception::DEFAULT_MAX_FRAME_DIM,
                             crate::screen_perception::DEFAULT_JPEG_QUALITY,
                             true,
                         );
+                        if let Some(fr) = frame_opt.as_ref() {
+                            crate::screen_perception::record_frame_captured(fr.byte_len);
+                            diagnostics::record(
+                                turn_id,
+                                "obs_frame_meta",
+                                true,
+                                format!(
+                                    "seq={} {}x{} {}B diff={:.1} vision_to_rest_model=false",
+                                    fr.seq, fr.width, fr.height, fr.byte_len, fr.diff_score
+                                ),
+                            );
+                        }
                         g.finish(obs.observation_id, obs.capture_ok);
                         crate::agent::controller::global().record_observation(exec_id, obs.observation_id, true);
                         let mut rr = r;

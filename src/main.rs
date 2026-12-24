@@ -1,19 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adapters;
 mod agent;
 mod ai;
 mod app_registry;
 mod browser;
+mod chess;
 mod conversation;
 mod cursor_overlay;
 mod desktop_state;
 mod diagnostics;
 mod engine;
+mod error;
+mod execution;
 mod gemini_live;
 mod http;
 mod hud;
 mod info_tools;
 mod input_monitor;
+mod live_models;
 mod providers;
 mod router;
 mod screen_perception;
@@ -123,6 +128,80 @@ fn maybe_run_probe() -> bool {
         let _ = std::fs::write(out_path, serde_json::to_string_pretty(&res).unwrap_or_default());
         return true;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-exec") {
+        // Usage: skydesk.exe --probe-exec <out.json>
+        // Exercises the real local ExecutionOrchestrator (parallel independent workers,
+        // DAG dependencies, desktop observation sync, pause/redirect/cancel, verification).
+        let out_path = args.get(2).map(|s| s.as_str()).unwrap_or("probe_exec.json");
+        desktop_state::start_event_monitor();
+        let t0 = std::time::Instant::now();
+        let orch = execution::ExecutionOrchestrator::new(false);
+        let specs = vec![
+            execution::planner::StepSpec {
+                id: "clock".into(),
+                description: "Read local system time".into(),
+                tool: "get_current_time".into(),
+                args: serde_json::json!({}),
+                depends_on: vec![],
+                expected_evidence: "timestamp".into(),
+                max_retries: Some(1),
+                requires_approval: Some(false),
+            },
+            execution::planner::StepSpec {
+                id: "dir".into(),
+                description: "Inspect temp directory".into(),
+                tool: "list_directory".into(),
+                args: serde_json::json!({"path": std::env::temp_dir().to_string_lossy().to_string()}),
+                depends_on: vec![],
+                expected_evidence: "entries".into(),
+                max_retries: Some(1),
+                requires_approval: Some(false),
+            },
+            execution::planner::StepSpec {
+                id: "apps".into(),
+                description: "List running desktop windows".into(),
+                tool: "application_list_running".into(),
+                args: serde_json::json!({}),
+                depends_on: vec!["clock".into(), "dir".into()],
+                expected_evidence: "windows".into(),
+                max_retries: Some(1),
+                requires_approval: Some(false),
+            },
+        ];
+        let payload = match orch.delegate_task(
+            "Check clock and temp dir in parallel, then list running apps".into(),
+            "Live parallel delegation probe".into(),
+            vec![],
+            specs,
+            execution::worker::WorkerExecOptions::default(),
+        ) {
+            Ok(tid) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if orch.get_task(&tid).is_some_and(|t| t.state.is_terminal()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let obs = orch.request_observation(Some(&tid));
+                let ver = orch.verify_task_result(&tid).unwrap_or(serde_json::json!({}));
+                let task = orch.get_task(&tid);
+                let evs = orch.task_events(&tid, 40);
+                serde_json::json!({
+                    "ok": task.as_ref().is_some_and(|t| t.state == execution::ExecutionState::Completed),
+                    "total_ms": t0.elapsed().as_millis() as u64,
+                    "task_id": tid,
+                    "task": task,
+                    "verification": ver,
+                    "observation": obs,
+                    "events_count": evs.len(),
+                })
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        };
+        let _ = std::fs::write(out_path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return true;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--probe-dialog") {
         // Usage: skydesk.exe --probe-dialog <out.json> [title_filter] [click_button]
         let out_path = args.get(2).map(|s| s.as_str()).unwrap_or("probe_dialog.json");
@@ -150,6 +229,7 @@ fn maybe_run_probe() -> bool {
 }
 
 fn main() {
+    error::install_panic_hook();
     win::enable_per_monitor_dpi_aware();
     if maybe_run_probe() {
         return;

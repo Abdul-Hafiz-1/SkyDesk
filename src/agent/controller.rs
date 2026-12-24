@@ -227,6 +227,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "browser_fill_form"
             | "browser_upload_file"
             | "browser_drag_drop"
+            | "chess_make_move"
             | "scroll_to_element"
             | "upload_file_dialog"
             | "create_folder"

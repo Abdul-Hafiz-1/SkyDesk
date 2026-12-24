@@ -1195,12 +1195,17 @@ impl ApplicationRegistry {
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_default();
+            let shortcut_stem = Path::new(&target.shortcut_target)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             let d_low = target.display_name.to_lowercase();
 
             let matching_running: Vec<win::DetailedWindow> = before_windows
                 .iter()
                 .filter(|w| {
-                    (!exe_stem.is_empty() && w.exe_stem == exe_stem)
+                    (!exe_stem.is_empty() && w.exe_stem.eq_ignore_ascii_case(&exe_stem))
+                        || (!shortcut_stem.is_empty() && w.exe_stem.eq_ignore_ascii_case(&shortcut_stem))
                         || (!target.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&target.exe_path))
                         || (!target.shortcut_target.is_empty() && w.exe_path.eq_ignore_ascii_case(&target.shortcut_target))
                         || (d_low.len() >= 4 && w.title.to_lowercase().contains(&d_low))
@@ -1309,23 +1314,36 @@ impl ApplicationRegistry {
                         for a in Self::split_windows_args(&raw_args) {
                             cmd.arg(a);
                         }
+                        // Detach stdio so child GUI apps (e.g. OBS) NEVER hold parent stdout/stderr pipes open!
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
                         cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
                     }
                     "start_menu_lnk" => {
                         let mut cmd = Command::new("cmd.exe");
                         cmd.args(["/C", "start", "", &exe]);
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
                         create_no_window(&mut cmd);
                         cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
                     }
                     "uwp_apps_folder" => {
                         let mut cmd = Command::new("explorer.exe");
                         cmd.arg(&exe);
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
                         create_no_window(&mut cmd);
                         cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
                     }
                     _ => {
                         let mut cmd = Command::new("cmd.exe");
                         cmd.args(["/C", "start", "", &exe]);
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
                         create_no_window(&mut cmd);
                         cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
                     }

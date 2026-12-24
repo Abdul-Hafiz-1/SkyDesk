@@ -62,6 +62,8 @@ pub struct AppSettings {
     pub human_yield: bool,
     /// Speech engine: "parakeet" (local CPU, default) | "sapi" (Windows Speech) | "gemini_live" (free-tier real-time audio).
     pub voice_engine: String,
+    /// Explicit Gemini Live model ID (default: `models/gemini-live-1`). Never silently switches on error.
+    pub live_model: String,
     /// Maximum Gemini Live session duration in minutes (1..=60).
     pub gemini_live_max_minutes: u32,
     /// Continuous live screen awareness (default false for privacy; user toggles on).
@@ -128,6 +130,7 @@ impl Default for AppSettings {
             virtual_cursor: true,
             human_yield: true,
             voice_engine: "parakeet".to_string(),
+            live_model: crate::live_models::DEFAULT_LIVE_MODEL.to_string(),
             gemini_live_max_minutes: 60,
             screen_share_enabled: false,
             screen_share_interval_ms: 2000,
@@ -262,6 +265,9 @@ impl AppSettings {
         s.free_tier_only = true;
         if s.ai_provider == "grok" || s.ai_provider == "cerebras" {
             s.ai_provider = "off".to_string();
+        }
+        if crate::live_models::validate_selection(&s.live_model).is_err() {
+            s.live_model = crate::live_models::DEFAULT_LIVE_MODEL.to_string();
         }
         s
     }

@@ -922,6 +922,136 @@ def run_cmd(req: dict) -> dict:
             return {"ok": False, "method": "cdp", "error": "drag_drop failed."}
         return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
 
+    if cmd == "chess_read_board":
+        js = r"""(() => {
+            const board = document.querySelector('[data-chessboard], #board, .chessboard, .board');
+            if (!board) return {ok: false, error: 'No chessboard element found in active tab.'};
+            const orientation = (board.getAttribute('data-orientation') || (board.classList.contains('orientation-black') ? 'black' : 'white')).toLowerCase();
+            const turn = (board.getAttribute('data-turn') || 'w').toLowerCase();
+            const castling = board.getAttribute('data-castling') || 'KQkq';
+            const ep = board.getAttribute('data-en-passant') || '-';
+            const cells = board.querySelectorAll('[data-square]');
+            if (!cells.length) return {ok: false, error: 'Chessboard found, but no [data-square] cells exist.'};
+            const map = {};
+            const normPiece = (raw) => {
+                if (!raw) return '';
+                const s = raw.trim();
+                if (s.length === 1 && 'pnbrqkPNBRQK'.includes(s)) return s;
+                if (s.length === 2 && (s[0] === 'w' || s[0] === 'b')) {
+                    const p = s[1].toLowerCase();
+                    if ('pnbrqk'.includes(p)) return s[0] === 'w' ? p.toUpperCase() : p;
+                }
+                return '';
+            };
+            cells.forEach(c => {
+                const sq = (c.getAttribute('data-square') || '').toLowerCase();
+                let pc = normPiece(c.getAttribute('data-piece'));
+                if (!pc) {
+                    const inner = c.querySelector('[data-piece]');
+                    if (inner) pc = normPiece(inner.getAttribute('data-piece'));
+                }
+                if (sq) map[sq] = pc;
+            });
+            const files = ['a','b','c','d','e','f','g','h'];
+            const ranks = [];
+            for (let r = 8; r >= 1; r--) {
+                let empty = 0, row = '';
+                for (const f of files) {
+                    const p = map[f + r] || '';
+                    if (!p) empty++;
+                    else { if (empty > 0) { row += empty; empty = 0; } row += p; }
+                }
+                if (empty > 0) row += empty;
+                ranks.push(row);
+            }
+            const placement = ranks.join('/');
+            const fen = `${placement} ${turn === 'b' ? 'b' : 'w'} ${castling} ${ep} 0 1`;
+            return {
+                ok: true,
+                orientation,
+                turn: turn === 'b' ? 'b' : 'w',
+                placement,
+                fen,
+                squares_count: cells.length,
+                url: location.href,
+                title: document.title,
+            };
+        })()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "chess_read_board failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "chess_make_move":
+        from_sq = (req.get("from") or "").strip().lower()
+        to_sq = (req.get("to") or "").strip().lower()
+        promo = (req.get("promotion") or "").strip().lower()
+        if len(from_sq) != 2 or len(to_sq) != 2:
+            return {"ok": False, "method": "cdp", "error": "chess_make_move requires algebraic `from` and `to` squares."}
+        js = f"""(() => {{
+            const fromEl = document.querySelector('[data-square={json.dumps(from_sq)}]');
+            const toEl = document.querySelector('[data-square={json.dumps(to_sq)}]');
+            if (!fromEl || !toEl) return {{ok: false, error: 'Source or target square not found in DOM.'}};
+            fromEl.scrollIntoView({{block: 'center'}});
+            fromEl.click();
+            if ({json.dumps(bool(promo))}) {{
+                window.__skydesk_promo = {json.dumps(promo)};
+            }}
+            toEl.click();
+            const board = document.querySelector('[data-chessboard], #board, .chessboard, .board');
+            const turn = board ? (board.getAttribute('data-turn') || 'w').toLowerCase() : 'w';
+            const castling = board ? (board.getAttribute('data-castling') || 'KQkq') : 'KQkq';
+            const ep = board ? (board.getAttribute('data-en-passant') || '-') : '-';
+            const orientation = board ? (board.getAttribute('data-orientation') || 'white').toLowerCase() : 'white';
+            const cells = board ? board.querySelectorAll('[data-square]') : [];
+            const map = {{}};
+            const normPiece = (raw) => {{
+                if (!raw) return '';
+                const s = raw.trim();
+                if (s.length === 1 && 'pnbrqkPNBRQK'.includes(s)) return s;
+                if (s.length === 2 && (s[0] === 'w' || s[0] === 'b')) {{
+                    const p = s[1].toLowerCase();
+                    if ('pnbrqk'.includes(p)) return s[0] === 'w' ? p.toUpperCase() : p;
+                }}
+                return '';
+            }};
+            cells.forEach(c => {{
+                const sq = (c.getAttribute('data-square') || '').toLowerCase();
+                let pc = normPiece(c.getAttribute('data-piece'));
+                if (!pc) {{
+                    const inner = c.querySelector('[data-piece]');
+                    if (inner) pc = normPiece(inner.getAttribute('data-piece'));
+                }}
+                if (sq) map[sq] = pc;
+            }});
+            const files = ['a','b','c','d','e','f','g','h'];
+            const ranks = [];
+            for (let r = 8; r >= 1; r--) {{
+                let empty = 0, row = '';
+                for (const f of files) {{
+                    const p = map[f + r] || '';
+                    if (!p) empty++;
+                    else {{ if (empty > 0) {{ row += empty; empty = 0; }} row += p; }}
+                }}
+                if (empty > 0) row += empty;
+                ranks.push(row);
+            }}
+            const placement = ranks.join('/');
+            return {{
+                ok: true,
+                from: {json.dumps(from_sq)},
+                to: {json.dumps(to_sq)},
+                orientation,
+                turn: turn === 'b' ? 'b' : 'w',
+                placement,
+                fen: `${{placement}} ${{turn === 'b' ? 'b' : 'w'}} ${{castling}} ${{ep}} 0 1`,
+            }};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "chess_make_move failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
     if cmd == "wait_for":
         selector = req.get("selector") or ""
         contains = req.get("contains") or ""

@@ -57,11 +57,23 @@ fn default_tier() -> String {
     "local".to_string()
 }
 
-/// Compact tool schema text injected into the AI system prompt so every provider
-/// shares one normalized tool contract.
+/// Authoritative, contradiction-free tool contract & routing policy injected into
+/// every reasoning provider (REST or Live).
 pub fn tool_catalog_prompt() -> &'static str {
-    r##"Available tools (invoke one or more sequentially as JSON):
-Task Planning (ALWAYS plan multi-step instructions first and keep progress accurate):
+    r##"Available tools — AUTHORITATIVE EXECUTION POLICY:
+1. Browser tasks: CDP/DOM semantic tools -> UIA -> visual fallback.
+2. Native Windows tasks: UIA semantic controls -> Win32 APIs -> visual fallback.
+3. Structured apps (e.g. chess): Application adapter (`chess_*`) -> semantic -> visual fallback.
+4. Unknown/custom interfaces: Observe first -> act -> verify before continuing.
+5. MULTI-STEP EFFICIENCY: For deterministic multi-step workflows, delegate ONCE with `delegate_task` (DAG with parallel independent branches) OR batch with `run_batch` / `browser_fill_form` / `uia_fill_form`. Do NOT call the model between deterministic local steps! Reserve single-step observe-before-act ONLY for uncertain Tier 3 coordinate clicks/drags or consequential actions.
+
+Task Delegation & Supervision (preferred for multi-step workflows):
+- delegate_task {"objective": "...", "steps": [{"id": "s1", "description": "...", "tool": "...", "args": {}, "depends_on": []}]} -> runs DAG independently (parallel safe workers!)
+- get_task_status {"task_id": ""} -> inspect state, verification, approvals, errors
+- get_task_progress {"after_seq": 0} -> structured progress events
+- pause_task {"task_id": ""} | resume_task {"task_id": "", "approve_pending": false} | cancel_task {"task_id": "", "reason": "..."}
+- redirect_task {"task_id": "", "instruction": "...", "steps": [...]} -> update unstarted steps keeping completed work
+- verify_task_result {"task_id": ""} -> audit actual evidence across every step
 - plan_task {"steps": [{"description": "...", "expected": "...", "risky": false}]}
 - update_step {"step_id": 1, "status": "completed|failed|blocked", "observation": "...", "verified": true}
 
@@ -78,7 +90,7 @@ Desktop & Semantic UI Automation (NO physical mouse movement when pattern suppor
 - uia_set_range_value {"handle": 123, "target_id": 1, "value": 5} -> UIA RangeValuePattern for sliders/spinners (no burst clicks!)
 - capture_screen {} -> capture primary display PNG
 
-Input (full virtual-desktop coordinates, multi-monitor & DPI safe — ONE action at a time, observe before next!):
+Input fallback (full virtual-desktop coords, multi-monitor & DPI safe — observe after uncertain visual actions!):
 - move_mouse {"x": 500, "y": 300}
 - click {"x": 500, "y": 300} OR {"label": "Save"}
 - double_click {"x": 500, "y": 300}
@@ -88,7 +100,7 @@ Input (full virtual-desktop coordinates, multi-monitor & DPI safe — ONE action
 - press_key {"key": "enter"}
 - hotkey {"keys": "ctrl+s"}
 - press_keys {"keys": "ctrl+s"}
-- scroll {"direction": "down", "amount": 1} -> conservative 1-notch default (observe before scrolling again!)
+- scroll {"direction": "down", "amount": 1} -> conservative 1-notch default (check result before extra scrolling)
 - adjust_numeric {"selector": "#qty", "delta": 1} -> semantic numeric +/- with readback & direction check
 - verify_screen_change {} -> capture fresh screen thumbnail & report visual change score
 
@@ -132,6 +144,9 @@ Browser (Tier 1 CDP semantic — NO physical mouse movement; falls back to UIA/W
 - upload_file_dialog {"file_path": "C:/path/to/file.png"} -> fills & confirms native Windows Open/Upload dialog (#32770) via UIA
 - scroll_to_element {"selector": "#btn"} OR {"text": "Submit"} -> scrolls until visible, checks occlusion, stops automatically
 - browser_element_state {"selector": "#btn"} -> checks exists/visible/interactable/obstructed
+- chess_read_board {} -> read live CDP chessboard orientation, turn, FEN, legal count
+- chess_legal_moves {"fen": ""} -> all strictly FIDE-legal UCI moves (never guess visually!)
+- chess_make_move {"move": "e2e4", "expected_fen": ""} -> validates move legally, executes via CDP, verifies post-move FEN & turn
 - get_desktop_context {} -> compact active window, bounds, monitor, open windows, CDP tabs, and task progress
 - run_batch {"steps": [{"name": "browser_open_tab", "arguments": {"url": "..."}}, ...]} -> runs 1-10 local steps in ONE fast round-trip with adaptive verification
 
@@ -1067,6 +1082,85 @@ pub fn execute_tool_with_opts(
             let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
             if ok { Ok((security::fence_untrusted_data("browser_content", &s), true, vec![])) } else { Err(s) }
         }),
+        "chess_read_board" => crate::browser::chess_read_board().and_then(|v| {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !ok {
+                return Err(serde_json::to_string(&v).unwrap_or_default());
+            }
+            let fen = v.get("fen").and_then(|x| x.as_str()).unwrap_or("");
+            let board = crate::chess::Board::from_fen(fen)?;
+            let mut out = v.clone();
+            out["status"] = json!(board.status());
+            out["legal_moves_count"] = json!(board.legal_moves().len());
+            out["obs_rev"] = json!(crate::desktop_state::current_revision());
+            Ok((serde_json::to_string(&out).unwrap_or_default(), true, vec![]))
+        }),
+        "chess_legal_moves" => {
+            let fen_opt = call.arguments.get("fen").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let fen = if let Some(f) = fen_opt {
+                f.to_string()
+            } else {
+                let v = crate::browser::chess_read_board()?;
+                if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                    return Err(serde_json::to_string(&v).unwrap_or_default());
+                }
+                v.get("fen").and_then(|x| x.as_str()).unwrap_or("").to_string()
+            };
+            let board = crate::chess::Board::from_fen(&fen)?;
+            let moves: Vec<String> = board.legal_moves().into_iter().map(|m| m.to_uci()).collect();
+            let payload = json!({
+                "ok": true,
+                "fen": board.to_fen(),
+                "turn": if board.side_to_move == crate::chess::Color::White { "white" } else { "black" },
+                "status": board.status(),
+                "legal_moves": moves,
+            });
+            Ok((payload.to_string(), true, vec![]))
+        },
+        "chess_make_move" => {
+            let uci = call.arguments.get("move").or_else(|| call.arguments.get("uci")).and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            let expected_fen = call.arguments.get("expected_fen").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let live_before = crate::browser::chess_read_board()?;
+            if live_before.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                return Err(serde_json::to_string(&live_before).unwrap_or_default());
+            }
+            let cur_fen = live_before.get("fen").and_then(|x| x.as_str()).unwrap_or("");
+            let board = crate::chess::Board::from_fen(cur_fen)?;
+            if let Some(exp) = expected_fen {
+                let exp_b = crate::chess::Board::from_fen(exp)?;
+                board.reconcile_with_observed_placement(&exp_b.placement_fen())?;
+            }
+            // Validate strictly via FIDE rules engine BEFORE touching browser!
+            let expected_after = board.apply_uci(&uci)?;
+            let mv = crate::chess::ChessMove::from_uci(&uci).ok_or_else(|| format!("Bad move: {uci}"))?;
+            let from_sq = crate::chess::square_name(mv.from);
+            let to_sq = crate::chess::square_name(mv.to);
+            let promo = mv.promotion.map(|p| match p {
+                crate::chess::PieceKind::Queen => "q",
+                crate::chess::PieceKind::Rook => "r",
+                crate::chess::PieceKind::Bishop => "b",
+                crate::chess::PieceKind::Knight => "n",
+                _ => "q",
+            });
+            let after_dom = crate::browser::chess_make_move(&from_sq, &to_sq, promo)?;
+            let got_placement = after_dom.get("placement").and_then(|x| x.as_str()).unwrap_or("");
+            let verified = got_placement == expected_after.placement_fen();
+            let payload = json!({
+                "ok": verified,
+                "verified": verified,
+                "move": uci,
+                "fen_before": board.to_fen(),
+                "expected_placement": expected_after.placement_fen(),
+                "observed_placement": got_placement,
+                "turn_after": after_dom.get("turn"),
+                "status_after": expected_after.status(),
+            });
+            if verified {
+                Ok((payload.to_string(), true, vec![]))
+            } else {
+                Err(format!("Move '{uci}' was not accepted/reflected by board DOM: {payload}"))
+            }
+        },
         "browser_drag_drop" => {
             let src = args.get("source_selector").and_then(|v| v.as_str()).unwrap_or("");
             let dst = args.get("dest_selector").and_then(|v| v.as_str()).unwrap_or("");

@@ -26,20 +26,40 @@ fn script_path() -> Option<PathBuf> {
 pub fn call(payload: Value) -> Result<Value, String> {
     let script = script_path().ok_or_else(|| "scripts/cdp_bridge.py not found.".to_string())?;
     let arg = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("python");
-    cmd.arg("-u").arg(script).arg(arg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let mut last_err = String::new();
+    // Bounded single retry on transient CDP socket drops (never retries mutating calls blindly).
+    let cmd_name = payload.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+    let max_tries = if matches!(cmd_name, "detect" | "inspect" | "inspect_form" | "extract_content" | "find_element" | "chess_read_board") {
+        2
+    } else {
+        1
+    };
+    for attempt in 0..max_tries {
+        let mut cmd = Command::new("python");
+        cmd.arg("-u").arg(&script).arg(&arg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if stdout.is_empty() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    last_err = if err.is_empty() { "CDP bridge returned empty output.".to_string() } else { err };
+                } else {
+                    return serde_json::from_str::<Value>(&stdout)
+                        .map_err(|e| format!("Bad CDP bridge JSON: {e}"));
+                }
+            }
+            Err(e) => last_err = format!("Could not invoke CDP bridge: {e}"),
+        }
+        if attempt + 1 < max_tries {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
     }
-    let out = cmd.output().map_err(|e| format!("Could not invoke CDP bridge: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout.is_empty() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "CDP bridge returned empty output.".to_string() } else { err });
-    }
-    serde_json::from_str::<Value>(&stdout).map_err(|e| format!("Bad CDP bridge JSON: {e}"))
+    Err(last_err)
 }
 
 pub fn detect() -> Result<Value, String> {
@@ -141,6 +161,18 @@ pub fn toggle_checkbox(selector: &str, checked: Option<bool>) -> Result<Value, S
     let mut payload = json!({"cmd": "toggle_checkbox", "selector": selector});
     if let Some(c) = checked {
         payload["checked"] = json!(c);
+    }
+    call(payload)
+}
+
+pub fn chess_read_board() -> Result<Value, String> {
+    call(json!({"cmd": "chess_read_board"}))
+}
+
+pub fn chess_make_move(from_sq: &str, to_sq: &str, promotion: Option<&str>) -> Result<Value, String> {
+    let mut payload = json!({"cmd": "chess_make_move", "from": from_sq, "to": to_sq});
+    if let Some(p) = promotion {
+        payload["promotion"] = json!(p);
     }
     call(payload)
 }

@@ -125,16 +125,29 @@ pub struct GeminiLiveProcess {
     pub rx: Receiver<LiveEvent>,
     next_id: AtomicU64,
     pub state: String,
+    pub active_model: String,
 }
 
 impl GeminiLiveProcess {
     pub fn spawn(ctx: egui::Context, mic_device: Option<i32>, max_session_minutes: u32) -> Result<Self, String> {
+        Self::spawn_with_model(ctx, mic_device, max_session_minutes, crate::live_models::DEFAULT_LIVE_MODEL)
+    }
+
+    pub fn spawn_with_model(
+        ctx: egui::Context,
+        mic_device: Option<i32>,
+        max_session_minutes: u32,
+        model_id: &str,
+    ) -> Result<Self, String> {
+        let profile = crate::live_models::validate_selection(model_id)?;
         let script = script_path().ok_or_else(|| "scripts/gemini_live.py not found.".to_string())?;
         let mins = max_session_minutes.clamp(1, 60);
         let mut cmd = Command::new("python");
         cmd.arg("-u")
             .arg(script)
             .arg("--auto-connect")
+            .arg("--model")
+            .arg(profile.id)
             .arg("--max-session-minutes")
             .arg(mins.to_string());
         if let Some(idx) = mic_device {
@@ -180,13 +193,14 @@ impl GeminiLiveProcess {
             });
         }
 
-        crate::diagnostics::record(0, "gemini_live_spawn", true, format!("max_mins={mins}"));
+        crate::diagnostics::record(0, "gemini_live_spawn", true, format!("model={} max_mins={mins}", profile.id));
         Ok(Self {
             child,
             stdin,
             rx,
             next_id: AtomicU64::new(1),
             state: "connecting".to_string(),
+            active_model: profile.id.to_string(),
         })
     }
 
