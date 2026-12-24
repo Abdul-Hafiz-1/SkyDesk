@@ -168,6 +168,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "press_keys"
             | "adjust_numeric"
             | "open_application"
+            | "application_open"
+            | "application_activate"
             | "open_folder"
             | "maximize_window"
             | "minimize_window"

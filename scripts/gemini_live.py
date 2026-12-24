@@ -174,14 +174,69 @@ SKYDESK_TOOL_DECLARATIONS = [
     },
     {
         "name": "snap_window",
-        "description": "Snap a window to left, right, top, bottom, or center of the screen without pressing the Win key.",
+        "description": "Snap a window accurately to any corner, half, center, maximize, or custom rect using DWM-compensated monitor work-area bounds (no Win key, no dragging).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"},
-                "side": {"type": "STRING", "description": "left | right | top | bottom | center"},
+                "side": {"type": "STRING", "description": "top-left | top-right | bottom-left | bottom-right | left | right | top | bottom | center | maximize | custom"},
+                "monitor": {"type": "INTEGER", "description": "Optional 0-based monitor index for cross-monitor moves"},
+                "x": {"type": "INTEGER", "description": "Custom left coordinate (when side=custom)"},
+                "y": {"type": "INTEGER", "description": "Custom top coordinate (when side=custom)"},
+                "width": {"type": "INTEGER", "description": "Custom width (when side=custom)"},
+                "height": {"type": "INTEGER", "description": "Custom height (when side=custom)"},
             },
             "required": ["side"],
+        },
+    },
+    {
+        "name": "application_search",
+        "description": "Search installed and running Windows applications (Start Menu, Registry, Store/UWP, live windows) by name, partial name, or description.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}, "limit": {"type": "INTEGER"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "application_resolve",
+        "description": "Resolve a natural, misspelled, unusual, or semantic application name (e.g. 'my browser', 'anti gravity', 'code editor', 'app I used earlier') with confidence and disambiguation.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "application_open",
+        "description": "Resolve and open any installed or running Windows app (exact/fuzzy/Store/UWP/semantic). Preserves window state if already running; verifies usable window if launched.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"app": {"type": "STRING"}},
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "application_list_running",
+        "description": "List usable running top-level windows with PID, HWND, exe stem, monitor index, DPI, state, and rect.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "application_activate",
+        "description": "Activate an already-running application window preserving its exact maximized/restored/minimized state.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"app": {"type": "STRING"}},
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "find_ui_element",
+        "description": "Find a UI control from a natural description (e.g. 'search bar at the top', 'address bar', 'settings button in sidebar', 'button at bottom-right', 'first result'). Uses CDP -> UIA -> visual fallback.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
         },
     },
     {

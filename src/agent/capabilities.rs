@@ -262,10 +262,42 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         name: "snap_window",
         domain: CapabilityDomain::WindowMgmt,
-        purpose: "Snap window to left/right/top/bottom/center without pressing the Win key.",
+        purpose: "Snap window to top-left/top-right/bottom-left/bottom-right/left/right/top/bottom/center/maximize/custom using DWM-compensated monitor work-area bounds.",
         semantic: true, mutating: true, requires_confirm_possible: false,
-        verification: "GetWindowRect matches target region",
+        verification: "DWMWA_EXTENDED_FRAME_BOUNDS measured against target rect",
         fallbacks: &[],
+    },
+    Capability {
+        name: "application_resolve",
+        domain: CapabilityDomain::WindowMgmt,
+        purpose: "Multi-stage app resolver (exact/normalized/fuzzy/semantic/disambiguation) across Start Menu, Registry, Store apps, and running windows.",
+        semantic: true, mutating: false, requires_confirm_possible: false,
+        verification: "confidence score + candidate list returned",
+        fallbacks: &["application_search"],
+    },
+    Capability {
+        name: "application_open",
+        domain: CapabilityDomain::WindowMgmt,
+        purpose: "Resolve any app by natural name, activate preserving state if running, else launch via exe/shortcut/UWP AppID and verify window.",
+        semantic: true, mutating: true, requires_confirm_possible: false,
+        verification: "existing or new usable HWND verified",
+        fallbacks: &["application_resolve", "open_application"],
+    },
+    Capability {
+        name: "application_list_running",
+        domain: CapabilityDomain::WindowMgmt,
+        purpose: "List usable running top-level windows with PID, HWND, exe stem, monitor, DPI, state, and rect.",
+        semantic: true, mutating: false, requires_confirm_possible: false,
+        verification: "live EnumWindows snapshot",
+        fallbacks: &["get_open_windows"],
+    },
+    Capability {
+        name: "find_ui_element",
+        domain: CapabilityDomain::WindowsUia,
+        purpose: "Adaptive natural-language UI targeting (CDP -> UIA AutomationId/Name/Role/ClassName/Region/Ordinal -> visual fallback).",
+        semantic: true, mutating: false, requires_confirm_possible: false,
+        verification: "scored element candidate with strategy and confidence",
+        fallbacks: &["uia_snapshot", "browser_find_element"],
     },
     // --- Visual Fallback ---
     Capability {
@@ -441,7 +473,7 @@ pub fn tool_catalog_for_task(app: AppKind, user_input: &str) -> String {
     let mut out = String::from(
         "Core JSON format (no markdown fences): {\"thought\":\"...\",\"tool_call\":{\"name\":\"...\",\"arguments\":{...}},\"final_reply\":\"\"}\n\
          When done: {\"thought\":\"\",\"tool_call\":null,\"final_reply\":\"concise honest answer\"}\n\
-         Always available: plan_task, update_step, run_batch, get_desktop_context, open_application, maximize_window, minimize_window, restore_window, snap_window, close_application, switch_application.\n",
+         Always available: plan_task, update_step, run_batch, get_desktop_context, application_search, application_resolve, application_open, application_list_running, application_activate, find_ui_element, open_application, maximize_window, minimize_window, restore_window, snap_window, close_application, switch_application.\n",
     );
     if is_browser {
         out.push_str(

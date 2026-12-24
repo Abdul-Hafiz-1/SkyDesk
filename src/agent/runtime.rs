@@ -59,6 +59,13 @@ pub fn run_turn_controlled(
     let (mut local_history, init_stats) =
         crate::agent::context::compact_history(history, crate::agent::context::DEFAULT_CONTEXT_CHAR_BUDGET);
     let mut model_calls: u32 = 0;
+    let mut recoveries: u32 = 0;
+    let app_resolve_ms: u64;
+    let mut first_model_ms: u64 = 0;
+    let mut first_tool_ms: u64 = 0;
+    let mut first_action_ms: u64 = 0;
+    let mut first_verified_ms: u64 = 0;
+    let task_category: String;
     let mut last_est_tokens: usize = init_stats.est_tokens;
     {
         let mut mem = crate::agent::context::global_memory().lock().unwrap_or_else(|e| e.into_inner());
@@ -74,12 +81,217 @@ pub fn run_turn_controlled(
     ledger.save();
     emit(AgentEvent::LedgerUpdated(ledger.clone()));
 
+    // Check cancellation before running even the execution-first fast path.
+    if cancel.load(Ordering::Relaxed) || security::is_killed() {
+        ledger.blocker = Some("Cancelled by user.".to_string());
+        ledger.save();
+        emit(AgentEvent::LedgerUpdated(ledger.clone()));
+        emit(AgentEvent::Cancelled("Cancelled before any action ran.".to_string()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Execution-First IntentExecutionEngine (high-confidence reversible ops)
+    // -----------------------------------------------------------------------
+    let t_intent = Instant::now();
+    let fast = crate::agent::intent_engine::recognize_fast_intent(user_input);
+    let intent_ms = t_intent.elapsed().as_millis() as u64;
+    let mut effective_input = user_input.to_string();
+
+    match fast {
+        crate::agent::intent_engine::FastIntent::ListRunning => {
+            task_category = "list_running".into();
+            let wins = {
+                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                reg.list_running()
+            };
+            first_action_ms = started.elapsed().as_millis() as u64;
+            first_verified_ms = first_action_ms;
+            let lines: Vec<String> = wins.iter().map(|w| format!("• {} [{}] ({})", w.title, w.state, w.exe_stem)).collect();
+            let reply = if lines.is_empty() {
+                "No usable desktop windows are currently open.".to_string()
+            } else {
+                format!("Open windows ({}):\n{}", wins.len(), lines.join("\n"))
+            };
+            ledger.finished = true;
+            ledger.save();
+            diagnostics::record_task_perf_full(diagnostics::TaskPerf {
+                turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
+                intent_ms, app_resolve_ms: 0, first_model_ms, first_tool_ms, first_action_ms,
+                first_verified_ms, model_calls: 0, recoveries: 0, est_tokens: last_est_tokens,
+                mem_mb: win::process_memory_mb(),
+            });
+            emit(AgentEvent::Finished { reply, provider: "local_fast_path".into(), items: vec![] });
+            return;
+        }
+        crate::agent::intent_engine::FastIntent::SnapWindow { title, position, .. } => {
+            task_category = "snap_window".into();
+            emit(AgentEvent::Status(format!("Snapping window to {position}…")));
+            let call = ToolCall {
+                id: format!("t{turn_id}_fast"),
+                name: "snap_window".into(),
+                arguments: serde_json::json!({ "title": title.unwrap_or_default(), "side": position }),
+            };
+            let res = tools::execute_tool_with_opts(
+                &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
+                settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
+            );
+            first_action_ms = started.elapsed().as_millis() as u64;
+            if res.verified {
+                first_verified_ms = first_action_ms;
+            }
+            ledger.finished = res.ok;
+            ledger.save();
+            diagnostics::record_task_perf_full(diagnostics::TaskPerf {
+                turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
+                intent_ms, app_resolve_ms: 0, first_model_ms: 0, first_tool_ms: first_action_ms,
+                first_action_ms, first_verified_ms, model_calls: 0, recoveries: 0,
+                est_tokens: last_est_tokens, mem_mb: win::process_memory_mb(),
+            });
+            emit(AgentEvent::ToolFinished(res.clone()));
+            if res.ok {
+                emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
+            } else {
+                emit(AgentEvent::Failed(res.output));
+            }
+            return;
+        }
+        crate::agent::intent_engine::FastIntent::WindowState { title, action, .. } => {
+            task_category = "window_state".into();
+            let tname = match action {
+                "maximize" => "maximize_window",
+                "minimize" => "minimize_window",
+                _ => "restore_window",
+            };
+            let call = ToolCall {
+                id: format!("t{turn_id}_fast"),
+                name: tname.into(),
+                arguments: serde_json::json!({ "title": title.unwrap_or_default() }),
+            };
+            let res = tools::execute_tool_with_opts(
+                &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
+                settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
+            );
+            first_action_ms = started.elapsed().as_millis() as u64;
+            if res.verified {
+                first_verified_ms = first_action_ms;
+            }
+            ledger.finished = res.ok;
+            ledger.save();
+            diagnostics::record_task_perf_full(diagnostics::TaskPerf {
+                turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
+                intent_ms, app_resolve_ms: 0, first_model_ms: 0, first_tool_ms: first_action_ms,
+                first_action_ms, first_verified_ms, model_calls: 0, recoveries: 0,
+                est_tokens: last_est_tokens, mem_mb: win::process_memory_mb(),
+            });
+            emit(AgentEvent::ToolFinished(res.clone()));
+            if res.ok {
+                emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
+            } else {
+                emit(AgentEvent::Failed(res.output));
+            }
+            return;
+        }
+        crate::agent::intent_engine::FastIntent::ActivateApp { app_query, .. } => {
+            task_category = "activate_app".into();
+            let call = ToolCall {
+                id: format!("t{turn_id}_fast"),
+                name: "application_activate".into(),
+                arguments: serde_json::json!({ "app": app_query }),
+            };
+            let res = tools::execute_tool_with_opts(
+                &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
+                settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
+            );
+            first_action_ms = started.elapsed().as_millis() as u64;
+            if res.verified {
+                first_verified_ms = first_action_ms;
+            }
+            ledger.finished = res.ok;
+            ledger.save();
+            diagnostics::record_task_perf_full(diagnostics::TaskPerf {
+                turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
+                intent_ms, app_resolve_ms: first_action_ms, first_model_ms: 0,
+                first_tool_ms: first_action_ms, first_action_ms, first_verified_ms,
+                model_calls: 0, recoveries: 0, est_tokens: last_est_tokens,
+                mem_mb: win::process_memory_mb(),
+            });
+            emit(AgentEvent::ToolFinished(res.clone()));
+            if res.ok {
+                emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
+            } else {
+                emit(AgentEvent::Failed(res.output));
+            }
+            return;
+        }
+        crate::agent::intent_engine::FastIntent::OpenApp { app_query, remainder, .. } => {
+            task_category = if remainder.is_some() { "progressive_app_task".into() } else { "open_app".into() };
+            emit(AgentEvent::Status(format!("Resolving & opening “{app_query}”…")));
+            let t_res = Instant::now();
+            let open_res = {
+                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                reg.open_app(&app_query, cancel)
+            };
+            app_resolve_ms = t_res.elapsed().as_millis() as u64;
+            first_action_ms = started.elapsed().as_millis() as u64;
+            if open_res.verified {
+                first_verified_ms = first_action_ms;
+            }
+            diagnostics::record(
+                turn_id,
+                "intent_fast_open",
+                open_res.ok,
+                format!("query='{app_query}' action={} stage={} conf={:.2} verified={} {}ms",
+                    open_res.action, open_res.stage, open_res.confidence, open_res.verified, app_resolve_ms),
+            );
+            if open_res.action == "clarify" {
+                ledger.blocker = Some(open_res.message.clone());
+                ledger.save();
+                emit(AgentEvent::Finished { reply: open_res.message, provider: "local_fast_path".into(), items: vec![] });
+                return;
+            }
+            if let Some(rem) = remainder {
+                if open_res.ok {
+                    // Progressive continuation: app is already open/active, hand remainder to LLM!
+                    completed_steps.push(format!("open {} [{}]", open_res.display_name, open_res.launch_method));
+                    local_history.push((
+                        Role::Tool,
+                        format!("Already opened/activated {} ({}, verified={}). Now continue with: {}",
+                            open_res.display_name, open_res.window_title, open_res.verified, rem),
+                    ));
+                    effective_input = rem;
+                }
+            } else {
+                ledger.finished = open_res.ok;
+                ledger.save();
+                diagnostics::record_task_perf_full(diagnostics::TaskPerf {
+                    turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
+                    intent_ms, app_resolve_ms, first_model_ms: 0, first_tool_ms: first_action_ms,
+                    first_action_ms, first_verified_ms, model_calls: 0, recoveries: 0,
+                    est_tokens: last_est_tokens, mem_mb: win::process_memory_mb(),
+                });
+                if open_res.ok {
+                    emit(AgentEvent::Finished { reply: open_res.message, provider: "local_fast_path".into(), items: vec![] });
+                } else {
+                    emit(AgentEvent::Failed(open_res.message));
+                }
+                return;
+            }
+        }
+        crate::agent::intent_engine::FastIntent::FullAgent { category } => {
+            task_category = category.into();
+            app_resolve_ms = 0;
+        }
+    }
+
+    let user_input = effective_input.as_str();
+
     diagnostics::record(
         turn_id,
         "agent_start",
         true,
         format!(
-            "input_len={} raw_hist={} kept_hist={} est_tok={} mem={:.1}MB app={}",
+            "cat={task_category} intent_ms={intent_ms} input_len={} raw_hist={} kept_hist={} est_tok={} mem={:.1}MB app={}",
             user_input.len(),
             init_stats.raw_items,
             init_stats.kept_items,
@@ -209,6 +421,9 @@ pub fn run_turn_controlled(
             }
         };
         provider_used = prov;
+        if first_model_ms == 0 {
+            first_model_ms = started.elapsed().as_millis() as u64;
+        }
         diagnostics::record(
             turn_id,
             "ai_response",
@@ -362,6 +577,15 @@ pub fn run_turn_controlled(
                 }
             };
             let _ = &mut res;
+            if first_tool_ms == 0 {
+                first_tool_ms = started.elapsed().as_millis() as u64;
+            }
+            if first_action_ms == 0 && is_mut {
+                first_action_ms = started.elapsed().as_millis() as u64;
+            }
+            if first_verified_ms == 0 && res.ok && res.verified {
+                first_verified_ms = started.elapsed().as_millis() as u64;
+            }
             loop_guard.record(sig, res.ok);
             diagnostics::record(
                 turn_id,
@@ -410,13 +634,34 @@ pub fn run_turn_controlled(
                 Role::Assistant,
                 format!("Called tool `{}` with {}", call.name, call.arguments),
             ));
-            local_history.push((
-                Role::Tool,
-                format!(
-                    "Tool `{}` result (tier={}, moved_physical_cursor={}, ok={}, verified={}): {}",
-                    res.name, res.tier, res.moved_physical_cursor, res.ok, res.verified, res.output
-                ),
-            ));
+            if !res.ok {
+                let fail_cat = crate::agent::intent_engine::classify_failure(&res.output);
+                let strategy = fail_cat.recovery_strategy(&res.name);
+                recoveries += 1;
+                diagnostics::record(
+                    turn_id,
+                    "recovery_hint",
+                    false,
+                    format!("cat={} tool={} strategy={strategy}", fail_cat.as_str(), res.name),
+                );
+                local_history.push((
+                    Role::Tool,
+                    format!(
+                        "Tool `{}` failed [category={}]: {}. RECOVERY: {strategy}",
+                        res.name,
+                        fail_cat.as_str(),
+                        res.output
+                    ),
+                ));
+            } else {
+                local_history.push((
+                    Role::Tool,
+                    format!(
+                        "Tool `{}` result (tier={}, moved_physical_cursor={}, ok={}, verified={}): {}",
+                        res.name, res.tier, res.moved_physical_cursor, res.ok, res.verified, res.output
+                    ),
+                ));
+            }
             // Prevent unbounded in-memory growth of local_history across long multi-step turns.
             if local_history.len() > 28 {
                 let keep_from = local_history.len() - 16;
@@ -445,13 +690,21 @@ pub fn run_turn_controlled(
             let mut mem = crate::agent::context::global_memory().lock().unwrap_or_else(|e| e.into_inner());
             mem.record_partial_task(&ledger.objective, &ledger.honest_summary());
         }
-        diagnostics::record_task_perf(
+        diagnostics::record_task_perf_full(diagnostics::TaskPerf {
             turn_id,
-            started.elapsed().as_millis() as u64,
+            category: task_category.clone(),
+            total_ms: started.elapsed().as_millis() as u64,
+            intent_ms,
+            app_resolve_ms,
+            first_model_ms,
+            first_tool_ms,
+            first_action_ms,
+            first_verified_ms,
             model_calls,
-            last_est_tokens,
-            win::process_memory_mb(),
-        );
+            recoveries,
+            est_tokens: last_est_tokens,
+            mem_mb: win::process_memory_mb(),
+        });
         emit(AgentEvent::LedgerUpdated(ledger.clone()));
         diagnostics::record(turn_id, "agent_finished", true, format!("steps={} provider={}", step + 1, provider_used));
         emit(AgentEvent::Finished {

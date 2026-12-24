@@ -87,8 +87,16 @@ pub fn format_recent(limit: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct TaskPerf {
     pub turn_id: u64,
+    pub category: String,
     pub total_ms: u64,
+    pub intent_ms: u64,
+    pub app_resolve_ms: u64,
+    pub first_model_ms: u64,
+    pub first_tool_ms: u64,
+    pub first_action_ms: u64,
+    pub first_verified_ms: u64,
     pub model_calls: u32,
+    pub recoveries: u32,
     pub est_tokens: usize,
     pub mem_mb: f64,
 }
@@ -96,15 +104,33 @@ pub struct TaskPerf {
 static PERF: OnceLock<Mutex<VecDeque<TaskPerf>>> = OnceLock::new();
 
 fn perf_log() -> &'static Mutex<VecDeque<TaskPerf>> {
-    PERF.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
+    PERF.get_or_init(|| Mutex::new(VecDeque::with_capacity(128)))
 }
 
 pub fn record_task_perf(turn_id: u64, total_ms: u64, model_calls: u32, est_tokens: usize, mem_mb: f64) {
+    record_task_perf_full(TaskPerf {
+        turn_id,
+        category: "general".into(),
+        total_ms,
+        intent_ms: 0,
+        app_resolve_ms: 0,
+        first_model_ms: 0,
+        first_tool_ms: 0,
+        first_action_ms: 0,
+        first_verified_ms: 0,
+        model_calls,
+        recoveries: 0,
+        est_tokens,
+        mem_mb,
+    });
+}
+
+pub fn record_task_perf_full(entry: TaskPerf) {
     let mut g = perf_log().lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= 64 {
+    if g.len() >= 128 {
         g.pop_front();
     }
-    g.push_back(TaskPerf { turn_id, total_ms, model_calls, est_tokens, mem_mb });
+    g.push_back(entry);
 }
 
 fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
@@ -129,13 +155,34 @@ pub fn perf_stats() -> (usize, u64, u64, f64, f64) {
     (g.len(), median, p95, avg_calls, last_mem)
 }
 
+pub fn perf_stats_percentiles() -> (usize, u64, u64, u64, u64, u32) {
+    let g = perf_log().lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_empty() {
+        return (0, 0, 0, 0, 0, 0);
+    }
+    let mut durs: Vec<u64> = g.iter().map(|p| p.total_ms).collect();
+    durs.sort_unstable();
+    let mut first_acts: Vec<u64> = g.iter().filter(|p| p.first_action_ms > 0).map(|p| p.first_action_ms).collect();
+    first_acts.sort_unstable();
+    let recs: u32 = g.iter().map(|p| p.recoveries).sum();
+    (
+        g.len(),
+        percentile_sorted(&durs, 0.50),
+        percentile_sorted(&durs, 0.95),
+        percentile_sorted(&durs, 0.99),
+        percentile_sorted(&first_acts, 0.50),
+        recs,
+    )
+}
+
 pub fn format_perf_summary() -> String {
     let (n, med, p95, avg_calls, mem) = perf_stats();
     if n == 0 {
         return format!("PERF: no completed tasks yet · mem={:.1} MB", crate::win::process_memory_mb());
     }
+    let (_, _, _, p99, first_act_p50, recoveries) = perf_stats_percentiles();
     format!(
-        "PERF ({n} task{}): median={med}ms · p95={p95}ms · avg_model_calls={avg_calls:.1} · mem={mem:.1} MB",
+        "PERF ({n} task{}): p50={med}ms · p95={p95}ms · p99={p99}ms · first_action_p50={first_act_p50}ms · avg_model_calls={avg_calls:.1} · recoveries={recoveries} · mem={mem:.1} MB",
         if n == 1 { "" } else { "s" }
     )
 }

@@ -93,14 +93,20 @@ Input (full virtual-desktop coordinates, multi-monitor & DPI safe — ONE action
 - verify_screen_change {} -> capture fresh screen thumbnail & report visual change score
 
 Applications:
-- open_application {"app": "chrome"} -> launches & verifies window appeared
+- application_search {"query": "...", "limit": 8} -> search installed & running apps (Start Menu, Registry, Store/UWP, live windows)
+- application_resolve {"query": "..."} -> multi-stage resolver (exact/normalized/fuzzy/semantic/disambiguation)
+- application_open {"app": "..."} -> resolve, activate preserving state if running, else launch via exe/shortcut/UWP AppID & verify window
+- application_list_running {} -> list usable windows with PID, HWND, exe stem, monitor, DPI, state, rect
+- application_activate {"app": "..."} -> focus running app window preserving exact maximized/restored/minimized state
+- open_application {"app": "chrome"} -> launches & verifies window appeared (uses ApplicationRegistry)
 - open_folder {"path": "Downloads"} -> opens directory directly in File Explorer & verifies window appeared (prefer this over double-clicking folders!)
 - maximize_window {"title": ""} -> deterministically maximizes active (or matching) window via Win32 ShowWindow & verifies IsZoomed (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
 - minimize_window {"title": ""} -> deterministically minimizes active (or matching) window & verifies IsIconic
 - restore_window {"title": ""} -> restores a maximized/minimized window & verifies
-- snap_window {"title": "", "side": "left|right|top|bottom|center"} -> snaps window without touching Win key
+- snap_window {"title": "", "side": "top-left|top-right|bottom-left|bottom-right|left|right|top|bottom|center|maximize|custom", "monitor": 0} -> DWM-compensated exact corner/half snapping without Win key or dragging
 - switch_application {"title": "chrome"} -> focuses matching window
 - close_application {"title": "notepad"} -> sends ordinary WM_CLOSE (safe; app handles unsaved prompts) & verifies closed
+- find_ui_element {"query": "search bar at top"} -> adaptive target resolver (CDP -> UIA AutomationId/Name/Role/Region/Ordinal -> visual fallback)
 - open_url {"url": "https://..."}
 - tile_windows {"app": "chrome", "count": 4}
 
@@ -202,7 +208,7 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
                 PermissionLevel::LowRisk
             }
         }
-        "open_application" => {
+        "open_application" | "application_open" => {
             let app = call.arguments.get("app").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(app)
         }
@@ -232,6 +238,7 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "browser_element_state"
         | "adjust_numeric" => InteractionTier::BrowserSemantic,
         "uia_snapshot"
+        | "find_ui_element"
         | "uia_invoke"
         | "uia_set_value"
         | "uia_fill_form"
@@ -278,6 +285,8 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "hotkey"
             | "press_keys"
             | "open_application"
+            | "application_open"
+            | "application_activate"
             | "open_folder"
             | "maximize_window"
             | "minimize_window"
@@ -756,20 +765,106 @@ pub fn execute_tool_with_opts(
                 }
             }
         }
-        "open_application" => {
+        "application_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let hits = {
+                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                reg.search(q, lim)
+            };
+            let s = serde_json::to_string(&json!({ "ok": true, "query": q, "results": hits })).map_err(|e| e.to_string())?;
+            Ok((s, true, vec![]))
+        }
+        "application_resolve" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let res = {
+                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                reg.resolve(q)
+            };
+            let ok = res.ok;
+            let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
+            if ok || res.ambiguous { Ok((s, ok, vec![])) } else { Err(s) }
+        }
+        "application_list_running" => {
+            let wins = {
+                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                reg.list_running()
+            };
+            let s = serde_json::to_string(&json!({ "ok": true, "count": wins.len(), "windows": wins })).map_err(|e| e.to_string())?;
+            Ok((s, true, vec![]))
+        }
+        "application_activate" => {
+            let app = args.get("app").or_else(|| args.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if app.is_empty() {
+                Err("application_activate requires non-empty `app`.".to_string())
+            } else {
+                let res = {
+                    let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                    reg.resolve(app)
+                };
+                if let Some(sel) = res.selected {
+                    #[cfg(windows)]
+                    {
+                        let live = win::list_windows_detailed();
+                        let stem = std::path::Path::new(&sel.exe_name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        let dlow = sel.display_name.to_lowercase();
+                        let matches: Vec<_> = live.into_iter().filter(|w| {
+                            (!stem.is_empty() && w.exe_stem == stem)
+                                || (!sel.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&sel.exe_path))
+                                || (dlow.len() >= 4 && w.title.to_lowercase().contains(&dlow))
+                        }).collect();
+                        if let Some(pick) = matches.iter().find(|w| w.state != "minimized").or_else(|| matches.first()) {
+                            let (title, st, fg_ok) = win::activate_hwnd_preserving_state(pick.hwnd)?;
+                            let msg = format!("Activated “{}” ({}, state preserved, fg_ok={fg_ok}).", title, st.as_str());
+                            return Ok((msg, true, vec![]));
+                        }
+                    }
+                    Err(format!("{} is installed, but not currently running.", sel.display_name))
+                } else if res.ambiguous {
+                    Err(res.clarification)
+                } else if win::switch_to_window(app) {
+                    Ok((format!("Switched focus to “{app}”."), true, vec![]))
+                } else {
+                    Err(format!("No running window matching “{app}” was found."))
+                }
+            }
+        }
+        "application_open" | "open_application" => {
             let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
             if app.is_empty() {
                 Err("open_application requires non-empty `app`.".to_string())
             } else {
-                let mut dummy = |_s: String| {};
-                let res = engine::execute_cancellable(&Action::Open(app.to_string()), cursor_speed, Some(cancel), &mut dummy)?;
-                // Real postcondition verification: wait up to 3 s for matching window to appear!
-                let appeared = win::wait_for_window(app, Duration::from_secs(3), cancel);
-                if appeared {
-                    Ok((format!("{res} (verified: window appeared)."), true, vec![]))
+                let open_res = {
+                    let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                    reg.open_app(app, cancel)
+                };
+                if open_res.ok || open_res.action == "clarify" {
+                    let s = serde_json::to_string(&open_res).map_err(|e| e.to_string())?;
+                    if open_res.action == "clarify" {
+                        Err(s)
+                    } else {
+                        Ok((s, open_res.verified, vec![]))
+                    }
+                } else if app.contains(':') || app.contains('\\') || app.contains('/') {
+                    // URI schemes (ms-settings:, https://) or explicit paths fall back to shell handler.
+                    let mut dummy = |_s: String| {};
+                    let res = engine::execute_cancellable(&Action::Open(app.to_string()), cursor_speed, Some(cancel), &mut dummy)?;
+                    let appeared = win::wait_for_window(app, Duration::from_secs(3), cancel);
+                    Ok((format!("{res} ({}).", if appeared { "verified: window appeared" } else { "launch sent" }), appeared, vec![]))
                 } else {
-                    Ok((format!("{res} (launch sent, window not yet confirmed visible)."), false, vec![]))
+                    Err(serde_json::to_string(&open_res).unwrap_or_else(|_| open_res.message))
                 }
+            }
+        }
+        "find_ui_element" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if q.is_empty() {
+                Err("find_ui_element requires non-empty `query`.".to_string())
+            } else {
+                let res = crate::agent::target_resolver::resolve_live_target(q);
+                let ok = res.ok;
+                let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
+                if ok || res.ambiguous { Ok((s, ok, vec![])) } else { Ok((s, false, vec![])) }
             }
         }
         "switch_application" => {
@@ -797,9 +892,34 @@ pub fn execute_tool_with_opts(
         }
         "snap_window" => {
             let title = args.get("title").and_then(|v| v.as_str());
-            let side = args.get("side").and_then(|v| v.as_str()).unwrap_or("left");
+            let side = args
+                .get("side")
+                .or_else(|| args.get("position"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
+            let monitor = args.get("monitor").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let custom = match (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+                args.get("width").and_then(|v| v.as_i64()),
+                args.get("height").and_then(|v| v.as_i64()),
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some([x as i32, y as i32, w as i32, h as i32]),
+                _ => None,
+            };
             check_cancelled(cancel)?;
-            win::snap_window(title, side).map(|(msg, ver)| (msg, ver, vec![]))
+            #[cfg(windows)]
+            {
+                let rep = win::snap_window_ex(title, None, side, monitor, custom)?;
+                let ver = rep.verified;
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                Ok((s, ver, vec![]))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (monitor, custom);
+                win::snap_window(title, side).map(|(msg, ver)| (msg, ver, vec![]))
+            }
         }
         "close_application" => {
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");

@@ -1025,11 +1025,12 @@ mod imp {
     }
 
     #[repr(C)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
     }
     #[repr(C)]
     struct BITMAPINFOHEADER {
@@ -1064,6 +1065,20 @@ mod imp {
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut std::ffi::c_void;
+        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            attr: u32,
+            pv: *mut std::ffi::c_void,
+            cb: u32,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1374,51 +1389,366 @@ mod imp {
         Ok((format!("Sent restore to “{title}”."), false))
     }
 
-    /// Deterministically snaps a window to `left`, `right`, `top`, `bottom`, or `center`
-    /// of the primary work area without touching the `Win` key.
-    pub fn snap_window(needle: Option<&str>, side: &str) -> Result<(String, bool), String> {
-        let Some((hwnd, title)) = resolve_target_window(needle) else {
-            return Err("No target window found to snap.".to_string());
-        };
-        let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
-        const SPI_GETWORKAREA: u32 = 0x0030;
-        unsafe {
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut std::ffi::c_void, 0);
+    // -------------------------------------------------------------------------
+    // Shared Native WindowManager Geometry Engine (DWM-aware, Multi-Monitor, DPI)
+    // -------------------------------------------------------------------------
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+    pub struct Insets {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct SnapReport {
+        pub ok: bool,
+        pub verified: bool,
+        pub exact_match: bool,
+        pub clamped_by_app: bool,
+        pub hwnd: isize,
+        pub title: String,
+        pub position: String,
+        pub monitor_index: usize,
+        pub dpi: u32,
+        pub monitor_work_area: [i32; 4],
+        pub requested_visible: [i32; 4],
+        pub actual_visible_dwm: [i32; 4],
+        pub actual_window_rect: [i32; 4],
+        pub dwm_insets: Insets,
+        pub edge_deviation_px: [i32; 4],
+        pub max_deviation_px: i32,
+        pub error: String,
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct DetailedWindow {
+        pub hwnd: isize,
+        pub pid: u32,
+        pub title: String,
+        pub exe_stem: String,
+        pub exe_path: String,
+        pub state: String,
+        pub monitor_index: usize,
+        pub dpi: u32,
+        pub rect: [i32; 4],
+        pub is_foreground: bool,
+    }
+
+    pub fn normalize_snap_position(raw: &str) -> Result<String, String> {
+        let s = raw
+            .trim()
+            .to_lowercase()
+            .replace(['_', ' '], "-");
+        match s.as_str() {
+            "left" | "left-half" | "half-left" | "west" => Ok("left".into()),
+            "right" | "right-half" | "half-right" | "east" => Ok("right".into()),
+            "top" | "top-half" | "half-top" | "north" | "upper" => Ok("top".into()),
+            "bottom" | "bottom-half" | "half-bottom" | "south" | "lower" => Ok("bottom".into()),
+            "top-left" | "topleft" | "upper-left" | "north-west" | "nw" | "left-top" => Ok("top-left".into()),
+            "top-right" | "topright" | "upper-right" | "north-east" | "ne" | "right-top" => Ok("top-right".into()),
+            "bottom-left" | "bottomleft" | "lower-left" | "south-west" | "sw" | "left-bottom" => Ok("bottom-left".into()),
+            "bottom-right" | "bottomright" | "lower-right" | "south-east" | "se" | "right-bottom" => Ok("bottom-right".into()),
+            "maximize" | "maximized" | "full" | "fullscreen" | "max" => Ok("maximize".into()),
+            "center" | "centre" | "middle" => Ok("center".into()),
+            "custom" => Ok("custom".into()),
+            other => Err(format!(
+                "Unknown snap position “{other}”. Use top-left, top-right, bottom-left, bottom-right, left, right, top, bottom, maximize, center, or custom."
+            )),
         }
-        let aw = (work.right - work.left).max(400);
-        let ah = (work.bottom - work.top).max(300);
-        let (x, y, w, h) = match side.trim().to_lowercase().as_str() {
-            "left" => (work.left, work.top, aw / 2, ah),
-            "right" => (work.left + aw / 2, work.top, aw - aw / 2, ah),
-            "top" => (work.left, work.top, aw, ah / 2),
-            "bottom" => (work.left, work.top + ah / 2, aw, ah - ah / 2),
+    }
+
+    /// Pure geometry calculator for monitor work areas (`[left, top, right, bottom]`).
+    /// Handles odd dimensions without 1-px gaps and negative monitor coordinates identically.
+    pub fn compute_snap_rect(
+        work: [i32; 4],
+        position: &str,
+        custom: Option<[i32; 4]>,
+    ) -> Result<[i32; 4], String> {
+        let [wl, wt, wr, wb] = work;
+        let aw = (wr - wl).max(100);
+        let ah = (wb - wt).max(100);
+        let mid_x = wl + aw / 2;
+        let mid_y = wt + ah / 2;
+        match position {
+            "left" => Ok([wl, wt, mid_x, wb]),
+            "right" => Ok([mid_x, wt, wr, wb]),
+            "top" => Ok([wl, wt, wr, mid_y]),
+            "bottom" => Ok([wl, mid_y, wr, wb]),
+            "top-left" => Ok([wl, wt, mid_x, mid_y]),
+            "top-right" => Ok([mid_x, wt, wr, mid_y]),
+            "bottom-left" => Ok([wl, mid_y, mid_x, wb]),
+            "bottom-right" => Ok([mid_x, mid_y, wr, wb]),
+            "maximize" => Ok([wl, wt, wr, wb]),
             "center" => {
-                let cw = (aw as f32 * 0.72).round() as i32;
-                let ch = (ah as f32 * 0.76).round() as i32;
-                (work.left + (aw - cw) / 2, work.top + (ah - ch) / 2, cw, ch)
+                let cw = ((aw as f64) * 0.72).round() as i32;
+                let ch = ((ah as f64) * 0.76).round() as i32;
+                let x = wl + (aw - cw) / 2;
+                let y = wt + (ah - ch) / 2;
+                Ok([x, y, x + cw, y + ch])
             }
-            other => {
-                return Err(format!("Unknown snap side “{other}”. Use left, right, top, bottom, or center."));
+            "custom" => {
+                let [cx, cy, cw, ch] = custom.ok_or_else(|| "custom snap requires [x, y, w, h].".to_string())?;
+                if cw < 50 || ch < 50 {
+                    return Err(format!("custom window size too small ({cw}x{ch})."));
+                }
+                Ok([cx, cy, cx + cw, cy + ch])
             }
-        };
-        const SW_RESTORE: i32 = 9;
-        const SWP_NOZORDER: u32 = 0x0004;
-        unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
-            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER);
-            SetForegroundWindow(hwnd);
+            other => Err(format!("Unsupported snap position: {other}")),
         }
-        thread::sleep(Duration::from_millis(80));
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let ok = unsafe { GetWindowRect(hwnd, &mut r) } != 0
-            && (r.left - x).abs() <= 24
-            && (r.top - y).abs() <= 24;
+    }
+
+    /// Applies invisible DWM border insets to convert a desired *visible* frame rect
+    /// `[left, top, right, bottom]` into outer `SetWindowPos` `(x, y, width, height)`.
+    pub fn apply_dwm_insets(target_visible: [i32; 4], insets: Insets) -> (i32, i32, i32, i32) {
+        let [tl, tt, tr, tb] = target_visible;
+        let x = tl - insets.left;
+        let y = tt - insets.top;
+        let w = (tr - tl) + insets.left + insets.right;
+        let h = (tb - tt) + insets.top + insets.bottom;
+        (x, y, w.max(100), h.max(60))
+    }
+
+    /// Computes `[left_err, top_err, right_err, bottom_err]` and max absolute deviation in px.
+    pub fn rect_deviation(requested: [i32; 4], actual: [i32; 4]) -> ([i32; 4], i32) {
+        let d = [
+            actual[0] - requested[0],
+            actual[1] - requested[1],
+            actual[2] - requested[2],
+            actual[3] - requested[3],
+        ];
+        let max_d = d.iter().map(|v| v.abs()).max().unwrap_or(0);
+        (d, max_d)
+    }
+
+    fn dwm_extended_frame_bounds(hwnd: Hwnd) -> Option<RECT> {
+        const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+        let mut ext = RECT::default();
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext as *mut RECT as *mut std::ffi::c_void,
+                size_of::<RECT>() as u32,
+            )
+        };
+        if hr == 0 && ext.right > ext.left && ext.bottom > ext.top {
+            Some(ext)
+        } else {
+            None
+        }
+    }
+
+    fn measure_window_insets(hwnd: Hwnd) -> (RECT, RECT, Insets) {
+        let mut outer = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut outer);
+        }
+        let ext = dwm_extended_frame_bounds(hwnd).unwrap_or(outer);
+        let insets = Insets {
+            left: (ext.left - outer.left).clamp(-16, 48),
+            top: (ext.top - outer.top).clamp(-16, 48),
+            right: (outer.right - ext.right).clamp(-16, 48),
+            bottom: (outer.bottom - ext.bottom).clamp(-16, 48),
+        };
+        (outer, ext, insets)
+    }
+
+    fn monitor_work_area_for_window(hwnd: Hwnd, requested_monitor: Option<usize>) -> (usize, [i32; 4]) {
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        let mons = crate::screen_perception::list_monitor_work_areas();
+        if let Some(idx) = requested_monitor {
+            if let Some((_, work, _)) = mons.get(idx) {
+                return (idx, *work);
+            }
+        }
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.is_null() {
+            if let Some(pos) = mons.iter().position(|(h, _, _)| *h == hmon as isize) {
+                return (pos, mons[pos].1);
+            }
+            if let Some(w) = crate::screen_perception::monitor_work_area_for_hmon(hmon) {
+                return (0, w);
+            }
+        }
+        if let Some((idx, (_, work, _))) = mons.iter().enumerate().find(|(_, (_, _, p))| *p) {
+            return (idx, *work);
+        }
+        if let Some((_, work, _)) = mons.first() {
+            return (0, *work);
+        }
+        let (sw, sh) = screen_size();
+        (0, [0, 0, sw.max(1280), sh.max(720)])
+    }
+
+    /// Snaps a window accurately into any corner, half, center, maximize, or custom region
+    /// on either its current monitor or a specified `monitor_index`.
+    /// Compensates invisible Windows 11 DWM drop-shadow borders via `DWMWA_EXTENDED_FRAME_BOUNDS`
+    /// and verifies the actual visible frame afterward.
+    pub fn snap_window_ex(
+        needle: Option<&str>,
+        hwnd_override: Option<isize>,
+        position: &str,
+        monitor_index: Option<usize>,
+        custom: Option<[i32; 4]>,
+    ) -> Result<SnapReport, String> {
+        let pos = normalize_snap_position(position)?;
+        let (hwnd, title) = if let Some(raw_h) = hwnd_override.filter(|h| *h != 0) {
+            let h = raw_h as Hwnd;
+            if unsafe { IsWindow(h) } == 0 {
+                return Err(format!("Window handle {raw_h} is no longer valid."));
+            }
+            (h, window_title(h))
+        } else {
+            resolve_target_window(needle).ok_or_else(|| "No target window found to snap.".to_string())?
+        };
+
+        let (mon_idx, work) = monitor_work_area_for_window(hwnd, monitor_index);
+        let dpi = {
+            let d = unsafe { GetDpiForWindow(hwnd) };
+            if (72..=480).contains(&d) { d } else { 96 }
+        };
+
+        if pos == "maximize" {
+            const SW_MAXIMIZE: i32 = 3;
+            unsafe {
+                if let Some(target_mon) = monitor_index {
+                    let (_, w) = monitor_work_area_for_window(hwnd, Some(target_mon));
+                    const SWP_NOZORDER: u32 = 0x0004;
+                    const SWP_NOSIZE: u32 = 0x0001;
+                    SetWindowPos(hwnd, std::ptr::null_mut(), w[0] + 20, w[1] + 20, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
+                }
+                ShowWindow(hwnd, SW_MAXIMIZE);
+                SetForegroundWindow(hwnd);
+            }
+            thread::sleep(Duration::from_millis(90));
+            let (outer, ext, insets) = measure_window_insets(hwnd);
+            let actual_vis = [ext.left, ext.top, ext.right, ext.bottom];
+            let (dev, max_dev) = rect_deviation(work, actual_vis);
+            let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+            return Ok(SnapReport {
+                ok: zoomed || max_dev <= 2,
+                verified: zoomed,
+                exact_match: zoomed && max_dev <= 2,
+                clamped_by_app: !zoomed,
+                hwnd: hwnd as isize,
+                title,
+                position: pos,
+                monitor_index: mon_idx,
+                dpi,
+                monitor_work_area: work,
+                requested_visible: work,
+                actual_visible_dwm: actual_vis,
+                actual_window_rect: [outer.left, outer.top, outer.right, outer.bottom],
+                dwm_insets: insets,
+                edge_deviation_px: dev,
+                max_deviation_px: max_dev,
+                error: if zoomed { String::new() } else { "Window refused maximize (may have fixed size).".into() },
+            });
+        }
+
+        let target_vis = compute_snap_rect(work, &pos, custom)?;
+
+        // Restore ONLY if currently minimized or maximized so we don't trigger unnecessary animations.
+        let st = window_state_of(hwnd);
+        const SW_RESTORE: i32 = 9;
+        if st != WindowState::Restored {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+
+        // First pass: measure current DWM insets and move outer frame so visible edges land flush.
+        let (_o0, _e0, insets0) = measure_window_insets(hwnd);
+        let (sx0, sy0, sw0, sh0) = apply_dwm_insets(target_vis, insets0);
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        let ok_pos = unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), sx0, sy0, sw0, sh0, SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        if ok_pos == 0 {
+            return Err(format!("SetWindowPos failed for “{title}”."));
+        }
+        thread::sleep(Duration::from_millis(45));
+
+        // Second pass (handles cross-monitor DPI inset change and WM rounding): refine once if off > 1 px.
+        let (mut outer, mut ext, mut insets) = measure_window_insets(hwnd);
+        let mut actual_vis = [ext.left, ext.top, ext.right, ext.bottom];
+        let (mut dev, mut max_dev) = rect_deviation(target_vis, actual_vis);
+        if max_dev > 1 {
+            let (sx1, sy1, sw1, sh1) = apply_dwm_insets(target_vis, insets);
+            // Also compensate any residual origin offset directly (handles rare borderless/custom frames).
+            let dx = if (insets.left - insets0.left).abs() == 0 { -dev[0] } else { 0 };
+            let dy = if (insets.top - insets0.top).abs() == 0 { -dev[1] } else { 0 };
+            let _ = unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), sx1 + dx, sy1 + dy, sw1, sh1, SWP_NOZORDER | SWP_NOACTIVATE)
+            };
+            thread::sleep(Duration::from_millis(45));
+            let m = measure_window_insets(hwnd);
+            outer = m.0;
+            ext = m.1;
+            insets = m.2;
+            actual_vis = [ext.left, ext.top, ext.right, ext.bottom];
+            let d = rect_deviation(target_vis, actual_vis);
+            dev = d.0;
+            max_dev = d.1;
+        }
+        let exact = max_dev <= 2;
+        let req_w = target_vis[2] - target_vis[0];
+        let req_h = target_vis[3] - target_vis[1];
+        let act_w = actual_vis[2] - actual_vis[0];
+        let act_h = actual_vis[3] - actual_vis[1];
+        let clamped = !exact && ((act_w - req_w).abs() > 2 || (act_h - req_h).abs() > 2);
+        let verified = exact || clamped;
+        let err = if exact {
+            String::new()
+        } else if clamped {
+            format!("App constrained visible size to {act_w}x{act_h} (requested {req_w}x{req_h}).")
+        } else {
+            format!("Visible DWM frame off by up to {max_dev} px (edges={dev:?}).")
+        };
+        let after_dpi = {
+            let d = unsafe { GetDpiForWindow(hwnd) };
+            if (72..=480).contains(&d) { d } else { dpi }
+        };
+        Ok(SnapReport {
+            ok: true,
+            verified,
+            exact_match: exact,
+            clamped_by_app: clamped,
+            hwnd: hwnd as isize,
+            title,
+            position: pos,
+            monitor_index: mon_idx,
+            dpi: after_dpi,
+            monitor_work_area: work,
+            requested_visible: target_vis,
+            actual_visible_dwm: actual_vis,
+            actual_window_rect: [outer.left, outer.top, outer.right, outer.bottom],
+            dwm_insets: insets,
+            edge_deviation_px: dev,
+            max_deviation_px: max_dev,
+            error: err,
+        })
+    }
+
+    /// Deterministically snaps a window to any corner (`top-left`, `top-right`, `bottom-left`,
+    /// `bottom-right`), half (`left`, `right`, `top`, `bottom`), `center`, or `maximize`
+    /// using DWM-compensated monitor work-area bounds without touching the `Win` key.
+    pub fn snap_window(needle: Option<&str>, side: &str) -> Result<(String, bool), String> {
+        let rep = snap_window_ex(needle, None, side, None, None)?;
+        let note = if rep.exact_match {
+            format!("exact, max_dev={}px, DWM={:?}", rep.max_deviation_px, rep.actual_visible_dwm)
+        } else if rep.clamped_by_app {
+            rep.error.clone()
+        } else {
+            format!("max_dev={}px, DWM={:?}", rep.max_deviation_px, rep.actual_visible_dwm)
+        };
         Ok((
-            format!(
-                "Snapped “{title}” to {side} ({}).",
-                if ok { "verified" } else { "window bounds adjusted" }
-            ),
-            ok,
+            format!("Snapped “{}” to {} on monitor {} @ {} DPI ({note}).", rep.title, rep.position, rep.monitor_index, rep.dpi),
+            rep.verified,
         ))
     }
 
@@ -1473,11 +1803,7 @@ mod imp {
         }
     }
 
-    fn process_exe_stem(hwnd: Hwnd) -> String {
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
-        }
+    fn process_exe_path_and_pid(hwnd: Hwnd) -> (u32, String) {
         #[link(name = "kernel32")]
         extern "system" {
             fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
@@ -1495,11 +1821,11 @@ mod imp {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
         if pid == 0 {
-            return String::new();
+            return (0, String::new());
         }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
-            return String::new();
+            return (pid, String::new());
         }
         let mut buf = [0u16; 520];
         let mut sz = buf.len() as u32;
@@ -1508,13 +1834,80 @@ mod imp {
             CloseHandle(h);
         }
         if ok == 0 || sz == 0 {
+            return (pid, String::new());
+        }
+        (pid, String::from_utf16_lossy(&buf[..sz as usize]))
+    }
+
+    fn process_exe_stem(hwnd: Hwnd) -> String {
+        let (_pid, full) = process_exe_path_and_pid(hwnd);
+        if full.is_empty() {
             return String::new();
         }
-        let full = String::from_utf16_lossy(&buf[..sz as usize]);
         std::path::Path::new(&full)
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_default()
+    }
+
+    /// Returns detailed metadata for all usable visible top-level windows
+    /// (excluding SkyDesk overlays and `WS_EX_TOOLWINDOW` helpers).
+    pub fn list_windows_detailed() -> Vec<DetailedWindow> {
+        let fg = unsafe { GetForegroundWindow() } as isize;
+        let mut out = Vec::new();
+        for (hraw, title) in list_open_windows() {
+            let hwnd = hraw as Hwnd;
+            if is_tool_window(hwnd) {
+                continue;
+            }
+            let (pid, exe_path) = process_exe_path_and_pid(hwnd);
+            let exe_stem = if exe_path.is_empty() {
+                String::new()
+            } else {
+                std::path::Path::new(&exe_path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default()
+            };
+            let st = window_state_of(hwnd);
+            let (mon_idx, _work) = monitor_work_area_for_window(hwnd, None);
+            let dpi = {
+                let d = unsafe { GetDpiForWindow(hwnd) };
+                if (72..=480).contains(&d) { d } else { 96 }
+            };
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut r) };
+            out.push(DetailedWindow {
+                hwnd: hraw,
+                pid,
+                title,
+                exe_stem,
+                exe_path,
+                state: st.as_str().to_string(),
+                monitor_index: mon_idx,
+                dpi,
+                rect: [r.left, r.top, r.right, r.bottom],
+                is_foreground: hraw == fg,
+            });
+        }
+        out
+    }
+
+    /// Activates an exact HWND without ever changing its maximized/restored/minimized state.
+    pub fn activate_hwnd_preserving_state(hwnd_raw: isize) -> Result<(String, WindowState, bool), String> {
+        let hwnd = hwnd_raw as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return Err("Window handle is no longer valid.".to_string());
+        }
+        let title = window_title(hwnd);
+        let state = window_state_of(hwnd);
+        let fg_ok = if state == WindowState::Minimized {
+            false
+        } else {
+            unsafe { SetForegroundWindow(hwnd) != 0 }
+        };
+        let after = window_state_of(hwnd);
+        Ok((title, after, fg_ok))
     }
 
     fn is_tool_window(hwnd: Hwnd) -> bool {
@@ -1926,5 +2319,47 @@ mod tests {
         // Lone modifier key presses are blocked so Windows Search/Start never pops up accidentally.
         assert!(press_keys("win").is_err());
         assert!(press_keys("ctrl+shift").is_err());
+    }
+
+    #[test]
+    fn window_manager_quadrant_math_handles_odd_dims_negative_coords_and_dwm_insets() {
+        // Odd monitor work area (1921 x 1031) starting at negative coords (-1920, -10).
+        let work = [-1920, -10, 1, 1021];
+        let tl = compute_snap_rect(work, "top-left", None).unwrap();
+        let tr = compute_snap_rect(work, "top-right", None).unwrap();
+        let bl = compute_snap_rect(work, "bottom-left", None).unwrap();
+        let br = compute_snap_rect(work, "bottom-right", None).unwrap();
+
+        // Zero gaps and zero overlap between all 4 quadrants.
+        assert_eq!(tl[0], work[0]);
+        assert_eq!(tl[1], work[1]);
+        assert_eq!(tl[2], tr[0]);
+        assert_eq!(tr[2], work[2]);
+        assert_eq!(tl[3], bl[1]);
+        assert_eq!(bl[3], work[3]);
+        assert_eq!(bl[2], br[0]);
+        assert_eq!(br[2], work[2]);
+        assert_eq!(br[3], work[3]);
+        assert_eq!(tr[3], br[1]);
+
+        // DWM invisible shadow compensation (typical Win11 @ 150%: L=10, T=0, R=10, B=10).
+        let insets = Insets { left: 10, top: 0, right: 10, bottom: 10 };
+        let (sx, sy, sw, sh) = apply_dwm_insets(tl, insets);
+        assert_eq!(sx, tl[0] - 10);
+        assert_eq!(sy, tl[1]);
+        assert_eq!(sx + sw - insets.right, tl[2]);
+        assert_eq!(sy + sh - insets.bottom, tl[3]);
+
+        // Position aliases normalize properly.
+        assert_eq!(normalize_snap_position("nw").unwrap(), "top-left");
+        assert_eq!(normalize_snap_position("upper right").unwrap(), "top-right");
+        assert_eq!(normalize_snap_position("bottom_left").unwrap(), "bottom-left");
+        assert_eq!(normalize_snap_position("SE").unwrap(), "bottom-right");
+        assert!(normalize_snap_position("diagonal-weird").is_err());
+
+        // Deviation helper reports signed per-edge errors and max abs error.
+        let (d, md) = rect_deviation([0, 0, 960, 516], [10, 0, 950, 506]);
+        assert_eq!(d, [10, 0, -10, -10]);
+        assert_eq!(md, 10);
     }
 }

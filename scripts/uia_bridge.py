@@ -100,7 +100,11 @@ class UiaBridge:
                         continue
                     enabled = bool(ctrl.is_enabled())
                     name = (info.name or "").strip()
-                    if not name:
+                    auto_id = (getattr(info, "automation_id", None) or "").strip()
+                    cls_name = (getattr(info, "class_name", None) or "").strip()
+                    # Keep unnamed Edit / ComboBox controls when they expose an AutomationId or
+                    # sit inside the app chrome so unlabeled search/address bars stay discoverable!
+                    if not name and not auto_id and ctype not in ("Edit", "ComboBox"):
                         continue
                     rect = info.rectangle
                     if rect.width() <= 0 or rect.height() <= 0:
@@ -112,11 +116,13 @@ class UiaBridge:
                             "id": eid,
                             "name": name[:80],
                             "role": ctype,
+                            "automation_id": auto_id[:80],
+                            "class_name": cls_name[:60],
                             "bounds": bounds,
                             "enabled": enabled,
                         }
                     )
-                    id_map[eid] = (ctrl, name, bounds, enabled)
+                    id_map[eid] = (ctrl, name or auto_id or ctype, bounds, enabled)
                 except Exception:
                     continue
         except Exception as exc:

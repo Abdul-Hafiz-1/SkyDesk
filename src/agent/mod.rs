@@ -2,6 +2,8 @@ pub mod approval;
 pub mod capabilities;
 pub mod context;
 pub mod controller;
+pub mod intent_engine;
 pub mod ledger;
 pub mod runtime;
+pub mod target_resolver;
 pub mod tools;

@@ -2,6 +2,7 @@
 
 mod agent;
 mod ai;
+mod app_registry;
 mod browser;
 mod conversation;
 mod cursor_overlay;
@@ -56,8 +57,66 @@ fn resolve_path(raw: String) -> PathBuf {
     abs
 }
 
+fn maybe_run_probe() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-snap") {
+        // Usage: skydesk.exe --probe-snap <hwnd> <position> <out.json> [monitor]
+        let hwnd: isize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let pos = args.get(3).map(|s| s.as_str()).unwrap_or("top-left");
+        let out_path = args.get(4).map(|s| s.as_str()).unwrap_or("probe_snap.json");
+        let monitor = args.get(5).and_then(|s| s.parse::<usize>().ok());
+        #[cfg(windows)]
+        let payload = match win::snap_window_ex(None, Some(hwnd), pos, monitor, None) {
+            Ok(rep) => serde_json::to_string_pretty(&rep).unwrap_or_default(),
+            Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+        };
+        #[cfg(not(windows))]
+        let payload = serde_json::json!({"ok": false, "error": "windows only"}).to_string();
+        let _ = std::fs::write(out_path, payload);
+        return true;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-apps") {
+        // Usage: skydesk.exe --probe-apps <out.json> [query1 query2 ...]
+        let out_path = args.get(2).map(|s| s.as_str()).unwrap_or("probe_apps.json");
+        let t0 = std::time::Instant::now();
+        let mut reg = app_registry::ApplicationRegistry::load_or_build();
+        let load_ms = t0.elapsed().as_millis() as u64;
+        let queries: Vec<String> = if args.len() > 3 {
+            args[3..].to_vec()
+        } else {
+            vec!["Chrome".into(), "google crom".into(), "anti gravity".into(), "my browser".into(), "notepad".into()]
+        };
+        let mut results = Vec::new();
+        for q in queries {
+            let tq = std::time::Instant::now();
+            let r = reg.resolve(&q);
+            results.push(serde_json::json!({
+                "query": q,
+                "resolve_ms": tq.elapsed().as_millis() as u64,
+                "ok": r.ok,
+                "ambiguous": r.ambiguous,
+                "selected": r.selected,
+                "clarification": r.clarification,
+                "candidate_count": r.candidates.len()
+            }));
+        }
+        let payload = serde_json::json!({
+            "ok": true,
+            "indexed_count": reg.len(),
+            "load_or_build_ms": load_ms,
+            "results": results
+        });
+        let _ = std::fs::write(out_path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return true;
+    }
+    false
+}
+
 fn main() {
     win::enable_per_monitor_dpi_aware();
+    if maybe_run_probe() {
+        return;
+    }
     let screenshot = parse_screenshot_arg();
     let shot_mode = screenshot.is_some();
 

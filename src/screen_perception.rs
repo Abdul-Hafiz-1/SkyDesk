@@ -251,73 +251,105 @@ pub fn is_sensitive_window(title: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn list_monitors() -> Vec<MonitorInfo> {
+mod win_mon {
     use std::mem::size_of;
 
     #[repr(C)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
     }
     #[repr(C)]
-    struct MONITORINFOEXW {
-        cb_size: u32,
-        rc_monitor: RECT,
-        rc_work: RECT,
-        dw_flags: u32,
-        sz_device: [u16; 32],
+    pub struct MONITORINFOEXW {
+        pub cb_size: u32,
+        pub rc_monitor: RECT,
+        pub rc_work: RECT,
+        pub dw_flags: u32,
+        pub sz_device: [u16; 32],
     }
 
-    type Hmonitor = *mut std::ffi::c_void;
-    type Hdc = *mut std::ffi::c_void;
+    pub type Hmonitor = *mut std::ffi::c_void;
+    pub type Hdc = *mut std::ffi::c_void;
 
     #[link(name = "user32")]
     extern "system" {
-        fn EnumDisplayMonitors(
+        pub fn EnumDisplayMonitors(
             hdc: Hdc,
             clip: *const RECT,
             cb: extern "system" fn(Hmonitor, Hdc, *mut RECT, isize) -> i32,
             data: isize,
         ) -> i32;
-        fn GetMonitorInfoW(hmon: Hmonitor, info: *mut MONITORINFOEXW) -> i32;
+        pub fn GetMonitorInfoW(hmon: Hmonitor, info: *mut MONITORINFOEXW) -> i32;
     }
 
-    extern "system" fn cb(hmon: Hmonitor, _hdc: Hdc, _rc: *mut RECT, data: isize) -> i32 {
-        let out = unsafe { &mut *(data as *mut Vec<MonitorInfo>) };
-        let mut info = MONITORINFOEXW {
-            cb_size: size_of::<MONITORINFOEXW>() as u32,
-            rc_monitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            dw_flags: 0,
-            sz_device: [0u16; 32],
-        };
-        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
-            let w = (info.rc_monitor.right - info.rc_monitor.left).max(0);
-            let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0);
-            if w > 0 && h > 0 {
-                let end = info.sz_device.iter().position(|&c| c == 0).unwrap_or(info.sz_device.len());
-                let dev = String::from_utf16_lossy(&info.sz_device[..end]);
-                let primary = (info.dw_flags & 1) != 0;
-                out.push(MonitorInfo {
-                    index: out.len(),
-                    name: if primary { format!("Primary ({dev} {w}×{h})") } else { format!("Monitor {} ({dev} {w}×{h})", out.len() + 1) },
-                    x: info.rc_monitor.left,
-                    y: info.rc_monitor.top,
-                    width: w,
-                    height: h,
-                    dpi_scale: crate::win::dpi_scale(),
-                    primary,
-                });
+    pub fn enum_all() -> Vec<(isize, MONITORINFOEXW)> {
+        extern "system" fn cb(hmon: Hmonitor, _hdc: Hdc, _rc: *mut RECT, data: isize) -> i32 {
+            let out = unsafe { &mut *(data as *mut Vec<(isize, MONITORINFOEXW)>) };
+            let mut info = MONITORINFOEXW {
+                cb_size: size_of::<MONITORINFOEXW>() as u32,
+                rc_monitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                dw_flags: 0,
+                sz_device: [0u16; 32],
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                out.push((hmon as isize, info));
             }
+            1
         }
-        1
+        let mut out = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), cb, &mut out as *mut _ as isize);
+        }
+        out
     }
+}
 
+#[cfg(windows)]
+pub fn list_monitor_work_areas() -> Vec<(isize, [i32; 4], bool)> {
+    win_mon::enum_all()
+        .into_iter()
+        .map(|(h, info)| {
+            (
+                h,
+                [info.rc_work.left, info.rc_work.top, info.rc_work.right, info.rc_work.bottom],
+                (info.dw_flags & 1) != 0,
+            )
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn monitor_work_area_for_hmon(hmon: *mut std::ffi::c_void) -> Option<[i32; 4]> {
+    list_monitor_work_areas()
+        .into_iter()
+        .find(|(h, _, _)| *h == hmon as isize)
+        .map(|(_, w, _)| w)
+}
+
+#[cfg(windows)]
+pub fn list_monitors() -> Vec<MonitorInfo> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
-    unsafe {
-        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), cb, &mut monitors as *mut _ as isize);
+    for (_h, info) in win_mon::enum_all() {
+        let w = (info.rc_monitor.right - info.rc_monitor.left).max(0);
+        let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0);
+        if w > 0 && h > 0 {
+            let end = info.sz_device.iter().position(|&c| c == 0).unwrap_or(info.sz_device.len());
+            let dev = String::from_utf16_lossy(&info.sz_device[..end]);
+            let primary = (info.dw_flags & 1) != 0;
+            monitors.push(MonitorInfo {
+                index: monitors.len(),
+                name: if primary { format!("Primary ({dev} {w}×{h})") } else { format!("Monitor {} ({dev} {w}×{h})", monitors.len() + 1) },
+                x: info.rc_monitor.left,
+                y: info.rc_monitor.top,
+                width: w,
+                height: h,
+                dpi_scale: crate::win::dpi_scale(),
+                primary,
+            });
+        }
     }
     if monitors.is_empty() {
         let (vx, vy, vw, vh) = crate::win::virtual_screen_rect();
