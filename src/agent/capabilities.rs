@@ -416,6 +416,54 @@ pub fn recommend_tool_for_intent(intent: &str, app: AppKind) -> &'static str {
     }
 }
 
+/// Returns a concise, task-oriented tool group instead of dumping every unrelated tool
+/// into every single LLM request (reduces prompt tokens and improves tool selection accuracy).
+pub fn tool_catalog_for_task(app: AppKind, user_input: &str) -> String {
+    let low = user_input.to_lowercase();
+    let is_file = low.contains("file")
+        || low.contains("folder")
+        || low.contains("rename")
+        || low.contains("copy ")
+        || low.contains("move ")
+        || low.contains("organize")
+        || app == AppKind::FileManager;
+    let is_browser = low.contains("tab")
+        || low.contains("website")
+        || low.contains("http")
+        || low.contains("form")
+        || low.contains("upload")
+        || low.contains("dropdown")
+        || low.contains("checkbox")
+        || low.contains("scroll")
+        || app == AppKind::Browser;
+    let is_info = low.contains("weather") || low.contains("search ") || low.contains("time") || low.contains("date");
+
+    let mut out = String::from(
+        "Core JSON format (no markdown fences): {\"thought\":\"...\",\"tool_call\":{\"name\":\"...\",\"arguments\":{...}},\"final_reply\":\"\"}\n\
+         When done: {\"thought\":\"\",\"tool_call\":null,\"final_reply\":\"concise honest answer\"}\n\
+         Always available: plan_task, update_step, run_batch, get_desktop_context, open_application, maximize_window, minimize_window, restore_window, snap_window, close_application, switch_application.\n",
+    );
+    if is_browser {
+        out.push_str(
+            "Browser (CDP Tier 1 — prefer over coordinates): browser_status, browser_open_tab, browser_close_tab, browser_navigate, browser_find_element, browser_element_state, browser_click, browser_fill, browser_select_option, browser_toggle_checkbox, browser_fill_form, browser_upload_file, browser_drag_drop, scroll_to_element, browser_extract_content, adjust_numeric.\n",
+        );
+    }
+    if is_file {
+        out.push_str(
+            "Filesystem (direct API — never drag in Explorer): list_directory, search_files, read_file, get_file_metadata, create_folder, copy_file, move_file, rename_file, open_file, open_folder.\n",
+        );
+    }
+    if is_info {
+        out.push_str("Info: get_weather, search_web, fetch_page, get_current_time.\n");
+    }
+    if !is_browser && !is_file && !is_info || app == AppKind::Dialog || app == AppKind::Editor || app == AppKind::Unknown {
+        out.push_str(
+            "Windows UIA & Input: uia_snapshot, uia_invoke, uia_set_value, uia_fill_form, uia_set_range_value, uia_toggle, uia_select, upload_file_dialog, type_text, press_keys, click, drag, scroll, verify_screen_change.\n",
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +503,16 @@ mod tests {
             assert!(!c.purpose.is_empty());
             assert!(!c.verification.is_empty());
         }
+    }
+
+    #[test]
+    fn dynamic_tool_groups_stay_compact_and_relevant() {
+        let full = crate::agent::tools::tool_catalog_prompt();
+        let file_cat = tool_catalog_for_task(AppKind::FileManager, "rename report.pdf to final.pdf");
+        let browser_cat = tool_catalog_for_task(AppKind::Browser, "fill out this registration form");
+        assert!(file_cat.contains("rename_file") && !file_cat.contains("browser_upload_file"));
+        assert!(browser_cat.contains("browser_fill_form") && !browser_cat.contains("rename_file"));
+        assert!(file_cat.len() < full.len(), "dynamic catalog must be smaller than monolithic full catalog");
+        assert!(browser_cat.len() < full.len(), "dynamic catalog must be smaller than monolithic full catalog");
     }
 }

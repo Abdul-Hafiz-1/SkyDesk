@@ -131,14 +131,14 @@ fn reasoning_hint(level: &str) -> &'static str {
 
 fn speed_max_tokens(speed: &str) -> u32 {
     match speed {
-        "fast" | "instant" => 120,
-        "low" => 160,
-        "medium" => 220,
-        "high" => 320,
-        "extra-high" => 480,
-        "pro" => 640,
-        "max" => 960,
-        _ => 140,
+        "fast" | "instant" => 160,
+        "low" => 200,
+        "medium" => 280,
+        "high" => 420,
+        "extra-high" => 600,
+        "pro" => 800,
+        "max" => 1024,
+        _ => 180,
     }
 }
 
@@ -168,12 +168,14 @@ pub fn ask_agent_step(
         return Err("No eligible free AI provider is configured. Running in local-only mode.".to_string());
     }
 
+    let app_kind = crate::agent::capabilities::classify_app(&crate::win::foreground_window_title());
+    let dynamic_catalog = crate::agent::capabilities::tool_catalog_for_task(app_kind, user_prompt);
     let sys = format!(
         "You are SkyDesk, an intelligent, honest, context-aware Windows desktop AI agent.\n\
          Always use prior conversation history to resolve follow-ups (e.g. 'What about tomorrow?', 'the second one').\n\
-         Never fabricate live data (use `get_weather`, `search_web`, `get_desktop_state`, `uia_snapshot`, `read_file`).\n\
+         Never fabricate live data (use `get_weather`, `search_web`, `get_desktop_context`, `uia_snapshot`, `read_file`).\n\
          Never claim an action succeeded unless the tool result confirms ok=true.\n{}\n{}",
-        crate::agent::tools::tool_catalog_prompt(),
+        dynamic_catalog,
         if settings.custom_instructions.trim().is_empty() {
             String::new()
         } else {
@@ -181,8 +183,23 @@ pub fn ask_agent_step(
         }
     );
 
-    let max_tokens = speed_max_tokens(&settings.model_speed).max(260);
+    // Honor the configured speed preset directly (no artificial .max(260) override!).
+    let max_tokens = speed_max_tokens(&settings.model_speed);
     let temp = reasoning_temperature(&settings.reasoning);
+    let est_in_chars: usize = sys.len() + user_prompt.len() + history.iter().map(|(_, s)| s.len()).sum::<usize>();
+    crate::diagnostics::record(
+        0,
+        "ai_req_meta",
+        true,
+        format!(
+            "catalog_bytes={} hist={} est_in_tok={} max_out_tok={} mem={:.1}MB",
+            dynamic_catalog.len(),
+            history.len(),
+            crate::agent::context::estimate_tokens(est_in_chars),
+            max_tokens,
+            crate::win::process_memory_mb()
+        ),
+    );
 
     let mut errors = Vec::new();
     for prov in chain {

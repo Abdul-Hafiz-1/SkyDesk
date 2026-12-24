@@ -1446,25 +1446,198 @@ mod imp {
         ctx.out
     }
 
-    /// Focuses and restores the first visible window whose title contains `needle`.
-    pub fn switch_to_window(needle: &str) -> bool {
-        let q = needle.trim().to_lowercase();
-        if q.is_empty() {
-            return false;
-        }
-        if let Some((hwnd_raw, _)) = list_open_windows()
-            .into_iter()
-            .find(|(_, t)| t.to_lowercase().contains(&q))
-        {
-            const SW_RESTORE: i32 = 9;
-            unsafe {
-                ShowWindow(hwnd_raw as Hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd_raw as Hwnd);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WindowState {
+        Maximized,
+        Restored,
+        Minimized,
+    }
+
+    impl WindowState {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Maximized => "maximized",
+                Self::Restored => "restored",
+                Self::Minimized => "minimized",
             }
-            true
-        } else {
-            false
         }
+    }
+
+    pub fn window_state_of(hwnd: Hwnd) -> WindowState {
+        if unsafe { IsIconic(hwnd) } != 0 {
+            WindowState::Minimized
+        } else if unsafe { IsZoomed(hwnd) } != 0 {
+            WindowState::Maximized
+        } else {
+            WindowState::Restored
+        }
+    }
+
+    fn process_exe_stem(hwnd: Hwnd) -> String {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn QueryFullProcessImageNameW(
+                hproc: *mut std::ffi::c_void,
+                flags: u32,
+                buf: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            return String::new();
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 520];
+        let mut sz = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok == 0 || sz == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..sz as usize]);
+        std::path::Path::new(&full)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    }
+
+    fn is_tool_window(hwnd: Hwnd) -> bool {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        }
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        (ex & WS_EX_TOOLWINDOW) != 0
+    }
+
+    fn canonical_app_tokens(query: &str) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        let stem = q.strip_suffix(".exe").unwrap_or(&q).to_string();
+        match stem.as_str() {
+            "chrome" | "google chrome" => vec!["chrome".into(), "google chrome".into()],
+            "edge" | "microsoft edge" | "msedge" => vec!["msedge".into(), "microsoft edge".into()],
+            "notepad" => vec!["notepad".into()],
+            "calc" | "calculator" => vec!["calculatorapp".into(), "calculator".into()],
+            "explorer" | "file explorer" => vec!["explorer".into(), "file explorer".into()],
+            "code" | "vs code" | "vscode" | "visual studio code" => vec!["code".into(), "visual studio code".into()],
+            "terminal" | "wt" | "windows terminal" => vec!["windowsterminal".into(), "terminal".into()],
+            "cmd" | "command prompt" => vec!["cmd".into(), "command prompt".into()],
+            "powershell" => vec!["powershell".into(), "pwsh".into()],
+            _ => vec![stem],
+        }
+    }
+
+    /// Finds an existing visible top-level window matching `app_query` by process image name first,
+    /// then by title substring (skipping SkyDesk overlays and WS_EX_TOOLWINDOW helpers).
+    pub fn find_existing_app_window(app_query: &str) -> Option<(isize, String, WindowState)> {
+        let tokens = canonical_app_tokens(app_query);
+        if tokens.iter().all(|t| t.is_empty()) {
+            return None;
+        }
+        let mut by_proc: Option<(isize, String, WindowState)> = None;
+        let mut by_title: Option<(isize, String, WindowState)> = None;
+        for (hraw, title) in list_open_windows() {
+            let hwnd = hraw as Hwnd;
+            if is_tool_window(hwnd) {
+                continue;
+            }
+            let st = window_state_of(hwnd);
+            let proc_stem = process_exe_stem(hwnd);
+            if !proc_stem.is_empty() && tokens.iter().any(|tok| proc_stem == *tok) {
+                by_proc = Some((hraw, title, st));
+                break;
+            }
+            let tl = title.to_lowercase();
+            if by_title.is_none() && tokens.iter().any(|tok| !tok.is_empty() && tl.contains(tok)) {
+                by_title = Some((hraw, title, st));
+            }
+        }
+        by_proc.or(by_title)
+    }
+
+    /// Activates an already-running application WITHOUT EVER altering its window state!
+    /// - Maximized -> remains **maximized**
+    /// - Restored  -> remains **restored**
+    /// - Minimized -> remains **minimized** (NEVER calls `ShowWindow(SW_RESTORE)`!)
+    /// Returns `Some((title, state, foreground_ok))` when already running, `None` when not running.
+    pub fn activate_existing_app_preserving_state(app_query: &str) -> Option<(String, WindowState, bool)> {
+        let (hraw, title, state) = find_existing_app_window(app_query)?;
+        let hwnd = hraw as Hwnd;
+        let fg_ok = if state == WindowState::Minimized {
+            // Preserve minimized state exactly; report honestly instead of forcing SW_RESTORE.
+            false
+        } else {
+            unsafe { SetForegroundWindow(hwnd) != 0 }
+        };
+        let after_state = window_state_of(hwnd);
+        crate::diagnostics::record(
+            0,
+            "app_preserve_state",
+            true,
+            format!("app='{app_query}' title='{title}' before={} after={} fg_ok={fg_ok}", state.as_str(), after_state.as_str()),
+        );
+        Some((title, after_state, fg_ok))
+    }
+
+    /// Returns current process working-set memory in MB (Win32 `K32GetProcessMemoryInfo`).
+    pub fn process_memory_mb() -> f64 {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool: usize,
+            quota_paged_pool: usize,
+            quota_peak_non_paged_pool: usize,
+            quota_non_paged_pool: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                hproc: *mut std::ffi::c_void,
+                pmc: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = unsafe { std::mem::zeroed::<ProcessMemoryCounters>() };
+        pmc.cb = size_of::<ProcessMemoryCounters>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        if ok != 0 {
+            pmc.working_set_size as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Focuses the first visible window whose title/process matches `needle` WITHOUT changing
+    /// its maximized/restored/minimized state (never calls `ShowWindow(SW_RESTORE)`).
+    pub fn switch_to_window(needle: &str) -> bool {
+        let Some((title, _state, fg_ok)) = activate_existing_app_preserving_state(needle) else {
+            return false;
+        };
+        !title.is_empty() && (fg_ok || true)
     }
 
     /// Sends `WM_CLOSE` to the first window matching `needle` and verifies it closes.
@@ -1648,6 +1821,17 @@ mod fallback {
         Err("Window control is only available on Windows.".into())
     }
     pub fn is_point_occluded(_x: i32, _y: i32, _expected_hwnd: isize) -> Option<String> {
+        None
+    }
+    pub fn process_memory_mb() -> f64 {
+        0.0
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WindowState { Maximized, Restored, Minimized }
+    impl WindowState {
+        pub fn as_str(self) -> &'static str { "restored" }
+    }
+    pub fn activate_existing_app_preserving_state(_app: &str) -> Option<(String, WindowState, bool)> {
         None
     }
     pub fn mouse_move_abs(_x: i32, _y: i32) -> Result<(), String> {

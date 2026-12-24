@@ -56,7 +56,8 @@ pub fn run_turn_controlled(
     emit: &mut dyn FnMut(AgentEvent),
 ) {
     let started = Instant::now();
-    let mut local_history: Vec<(Role, String)> = history.to_vec();
+    let (mut local_history, init_stats) =
+        crate::agent::context::compact_history(history, crate::agent::context::DEFAULT_CONTEXT_CHAR_BUDGET);
     let mut last_items: Vec<String> = Vec::new();
     let mut provider_used: String;
     let mut completed_steps: Vec<String> = Vec::new();
@@ -67,7 +68,20 @@ pub fn run_turn_controlled(
     ledger.save();
     emit(AgentEvent::LedgerUpdated(ledger.clone()));
 
-    diagnostics::record(turn_id, "agent_start", true, format!("input_len={} app={}", user_input.len(), ledger.active_app));
+    diagnostics::record(
+        turn_id,
+        "agent_start",
+        true,
+        format!(
+            "input_len={} raw_hist={} kept_hist={} est_tok={} mem={:.1}MB app={}",
+            user_input.len(),
+            init_stats.raw_items,
+            init_stats.kept_items,
+            init_stats.est_tokens,
+            win::process_memory_mb(),
+            ledger.active_app
+        ),
+    );
 
     for step in 0..MAX_AGENT_STEPS {
         // Respect pause/resume cleanly without losing progress.
@@ -151,7 +165,25 @@ pub fn run_turn_controlled(
             }
         );
 
-        let (raw_resp, prov) = match ai::ask_agent_step(&prompt_for_step, &local_history, settings) {
+        // Deterministically bound & deduplicate context before every LLM request (zero extra LLM calls!).
+        let (bounded_hist, ctx_stats) =
+            crate::agent::context::compact_history(&local_history, crate::agent::context::DEFAULT_CONTEXT_CHAR_BUDGET);
+        diagnostics::record(
+            turn_id,
+            "context_compact",
+            true,
+            format!(
+                "step={} raw={} kept={} chars={} est_tok={} mem={:.1}MB",
+                step + 1,
+                ctx_stats.raw_items,
+                ctx_stats.kept_items,
+                ctx_stats.total_chars,
+                ctx_stats.est_tokens,
+                win::process_memory_mb()
+            ),
+        );
+
+        let (raw_resp, prov) = match ai::ask_agent_step(&prompt_for_step, &bounded_hist, settings) {
             Ok(v) => v,
             Err(err) => {
                 ledger.blocker = Some(err.clone());
@@ -367,6 +399,11 @@ pub fn run_turn_controlled(
                     res.name, res.tier, res.moved_physical_cursor, res.ok, res.verified, res.output
                 ),
             ));
+            // Prevent unbounded in-memory growth of local_history across long multi-step turns.
+            if local_history.len() > 28 {
+                let keep_from = local_history.len() - 16;
+                local_history.drain(0..keep_from);
+            }
             emit(AgentEvent::ToolFinished(res));
             continue;
         }

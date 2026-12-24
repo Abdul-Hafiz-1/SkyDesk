@@ -926,6 +926,30 @@ pub fn execute(action: &Action, cursor_speed: &str, log: &mut dyn FnMut(String))
     let speed_px = cursor_speed_px_per_sec(cursor_speed);
     match action {
         Action::Open(target) => {
+            let trimmed = target.trim();
+            let is_url = trimmed.to_lowercase().starts_with("http://")
+                || trimmed.to_lowercase().starts_with("https://")
+                || trimmed.to_lowercase().starts_with("ms-")
+                || trimmed.contains('.');
+            // When opening a desktop application that is ALREADY running, preserve its exact
+            // window state (Maximized stays Maximized, Restored stays Restored, Minimized stays Minimized)!
+            if !is_url {
+                if let Some((title, state, fg_ok)) = crate::win::activate_existing_app_preserving_state(trimmed) {
+                    let note = match state {
+                        crate::win::WindowState::Minimized => {
+                            format!("“{title}” is already running (minimized — state preserved; say 'restore {trimmed}' if you want it un-minimized).")
+                        }
+                        _ if fg_ok => {
+                            format!("“{title}” is already running ({} — state preserved and focused).", state.as_str())
+                        }
+                        _ => {
+                            format!("“{title}” is already running ({} — state preserved; Windows kept current focus).", state.as_str())
+                        }
+                    };
+                    log(note.clone());
+                    return Ok(note);
+                }
+            }
             let (resolved, message) = resolve_open_target(target)?;
             log(format!("Launching {resolved}"));
             launch_with_shell(&resolved)?;
