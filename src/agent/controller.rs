@@ -207,6 +207,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "minimize_window"
             | "restore_window"
             | "snap_window"
+            | "show_desktop"
             | "switch_application"
             | "close_application"
             | "open_url"
@@ -234,6 +235,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "copy_file"
             | "move_file"
             | "rename_file"
+            | "delete_file"
+            | "empty_recycle_bin"
             | "open_file"
             | "run_batch"
     )

@@ -1078,7 +1078,7 @@ impl SkyDeskApp {
             self.screen_sched.reset();
             security::reset_kill_switch();
             agent::controller::global().reset_cancel();
-            self.set_activity(ActivityKind::Info, "Connecting Gemini Live (models/gemini-live-1, free-tier)…");
+            self.set_activity(ActivityKind::Info, format!("Connecting Gemini Live ({}, free-tier)…", self.settings.live_model));
             match GeminiLiveProcess::spawn_with_model(
                 ctx.clone(),
                 self.settings.mic_device,
@@ -1728,6 +1728,10 @@ impl SkyDeskApp {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(COMPACT_W, COMPACT_H)));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(WINDOW_W, WINDOW_H)));
+        }
+        #[cfg(windows)]
+        {
+            let _ = win::remove_dwm_border_for_pid();
         }
     }
 
@@ -3185,9 +3189,9 @@ impl SkyDeskApp {
                                 ("gemini_live", "Gemini Live (free tier)"),
                             ]);
                             combo_row(ui, "Gemini Live model", "set_live_model", &mut s.live_model, &[
-                                ("models/gemini-live-1", "Gemini Live 1 (Recommended GA)"),
-                                ("models/gemini-4-live", "Gemini 4 Live (Legacy compatible)"),
-                                ("models/gemini-3.8-live", "Gemini 3.8 Live (Predecessor)"),
+                                ("models/gemini-3.8-live", "Gemini 3.8 Live (Primary Default)"),
+                                ("models/gemini-live-1", "Gemini Live 1 (GA Production)"),
+                                ("models/gemini-4-live", "Gemini 4 Live (Legacy Compatible)"),
                             ]);
                             if let Some(prof) = crate::live_models::lookup(&s.live_model) {
                                 ui.label(RichText::new(format!("Transport: {} · {}", prof.transport, prof.notes)).font(font_prop(10.0)).color(ink_sec));
@@ -4388,7 +4392,19 @@ impl SkyDeskApp {
 }
 
 impl eframe::App for SkyDeskApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Pure transparent clear so Windows 11 floating HUD never flashes a dark/black rectangle!
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            static DWM_INIT: std::sync::Once = std::sync::Once::new();
+            DWM_INIT.call_once(|| {
+                let _ = win::remove_dwm_border_for_pid();
+            });
+        }
         self.poll_screenshot(ctx);
         let t = self.now_t();
         self.poll_engine(ctx);

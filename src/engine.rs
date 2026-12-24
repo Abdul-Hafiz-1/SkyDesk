@@ -23,6 +23,7 @@ pub enum Action {
     Volume(String),
     Screenshot,
     InspectScreen(String),
+    ShowDesktop,
     Time,
     Note(String),
     ShowText(String),
@@ -88,6 +89,7 @@ impl Action {
             Action::Volume(a) => format!("Volume {}", a),
             Action::Screenshot => "Take a screenshot".to_string(),
             Action::InspectScreen(_) => "Inspect the screen".to_string(),
+            Action::ShowDesktop => "Show desktop".to_string(),
             Action::Time => "Tell the time".to_string(),
             Action::Note(n) => format!("Save note “{}”", short(n, 28)),
             Action::ShowText(s) => format!("Show “{}”", short(s, 28)),
@@ -358,13 +360,11 @@ pub fn parse(raw: &str) -> Action {
         "snap right" | "window right" => Some("win+right"),
         "maximize" | "maximize window" => Some("win+up"),
         "minimize" | "minimize window" => Some("win+down"),
-        "minimize all" => Some("win+d"),
         "lock" | "lock laptop" => Some("win+l"),
         "switch window" | "next window" => Some("alt+tab"),
         "play" | "pause" | "play pause" | "resume music" => Some("media_play_pause"),
         "next track" | "next song" | "skip song" => Some("media_next"),
         "previous track" | "previous song" | "last song" => Some("media_prev"),
-        "show desktop" => Some("win+d"),
         "lock computer" | "lock the computer" | "lock screen" | "lock the screen" => Some("win+l"),
         "open run dialog" | "run dialog" => Some("win+r"),
         "task manager" | "open task manager" => Some("ctrl+shift+esc"),
@@ -375,6 +375,9 @@ pub fn parse(raw: &str) -> Action {
     };
     if let Some(keys) = shortcut {
         return Action::PressKeys(keys.to_string());
+    }
+    if matches!(low, "show desktop" | "minimize all" | "minimize all windows") {
+        return Action::ShowDesktop;
     }
 
     // Click.
@@ -974,6 +977,10 @@ pub fn execute(action: &Action, cursor_speed: &str, log: &mut dyn FnMut(String))
         Action::PressKeys(spec) => {
             log(format!("Sending keys: {spec}"));
             win::press_keys(spec)
+        }
+        Action::ShowDesktop => {
+            log("Showing desktop while preserving SkyDesk".to_string());
+            win::show_desktop_preserving_skydesk().map(|(msg, _)| msg)
         }
         Action::Click { button, count, at } => {
             if let Some((x, y)) = at {

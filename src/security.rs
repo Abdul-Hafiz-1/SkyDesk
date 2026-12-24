@@ -28,9 +28,48 @@ pub enum PermissionLevel {
     ConfirmRequired,
 }
 
+/// Intent-aware authorization: distinguishes EXPLICIT bounded user requests
+/// ("delete report.pdf", "empty my recycle bin") from ambiguous, wildcard, system,
+/// or out-of-scope destructive operations!
+/// Never asks redundant permission for an explicit single target the user just named.
+pub fn is_explicit_bounded_file_request(raw: &str) -> bool {
+    let low = raw.trim().to_lowercase();
+    // Never auto-authorize wildcards, system paths, recursive nukes, or unrelated actions.
+    const NEVER_AUTO: &[&str] = &[
+        "*", "all files", "everything", "windows\\", "system32", "syswow64",
+        "program files", "appdata", "format ", "reg delete", "registry",
+        "powershell", "cmd /c", "run as admin", "administrator", "disable firewall",
+        "disable defender", "shutdown", "restart pc", "reboot", "uninstall ",
+        "buy ", "purchase ", "checkout", "pay ", "send email", "send message",
+        "transfer money",
+    ];
+    if NEVER_AUTO.iter().any(|b| low.contains(b)) {
+        return false;
+    }
+    // Explicit "empty my recycle bin" / "clear recycle bin"
+    if (low.contains("empty") || low.contains("clear")) && (low.contains("recycle bin") || low.contains("trash") || low.contains("recycle")) {
+        return true;
+    }
+    // Explicit named single file/folder deletion ("delete report.pdf", "send old.txt to recycle bin")
+    for verb in ["delete ", "remove ", "trash "] {
+        if let Some(after) = low.strip_prefix(verb) {
+            let target = after.trim().trim_end_matches(['.', '!', '?']);
+            let words = target.split_whitespace().count();
+            if !target.is_empty() && words <= 4 && !matches!(target, "all" | "files" | "folder" | "it" | "this" | "that" | "them") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Classifies a raw command/action for safety confirmation before execution.
-/// Never allows an LLM to self-authorize destructive or privileged actions.
+/// Respects explicit bounded user requests while ALWAYS gating ambiguous,
+/// wildcard, system, privilege, payment, and external-party actions.
 pub fn classify_command_risk(raw: &str) -> PermissionLevel {
+    if is_explicit_bounded_file_request(raw) {
+        return PermissionLevel::LowRisk;
+    }
     let low = raw.to_lowercase();
     const HIGH_RISK_TERMS: &[&str] = &[
         "delete ",
@@ -302,7 +341,12 @@ mod tests {
     fn classifies_destructive_risk() {
         assert_eq!(classify_command_risk("open notepad"), PermissionLevel::LowRisk);
         assert_eq!(classify_command_risk("click New tab"), PermissionLevel::LowRisk);
-        assert_eq!(classify_command_risk("delete old_notes.txt"), PermissionLevel::ConfirmRequired);
+        // Explicit single-target user request is authorized directly!
+        assert_eq!(classify_command_risk("delete old_notes.txt"), PermissionLevel::LowRisk);
+        assert_eq!(classify_command_risk("empty my recycle bin"), PermissionLevel::LowRisk);
+        // Wildcards, system paths, shutdown, and external messages ALWAYS require confirmation!
+        assert_eq!(classify_command_risk("delete all files"), PermissionLevel::ConfirmRequired);
+        assert_eq!(classify_command_risk("delete C:\\Windows\\System32\\kernel32.dll"), PermissionLevel::ConfirmRequired);
         assert_eq!(classify_command_risk("shutdown the computer"), PermissionLevel::ConfirmRequired);
         assert_eq!(classify_command_risk("send email to boss"), PermissionLevel::ConfirmRequired);
     }

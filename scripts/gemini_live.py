@@ -55,11 +55,39 @@ import threading
 import time
 
 ALLOWED_BIDI_MODELS = (
+    "models/gemini-3.8-live",
     "models/gemini-live-1",
     "models/gemini-4-live",
-    "models/gemini-3.8-live",
 )
-PINNED_MODEL = "models/gemini-live-1"
+PINNED_MODEL = "models/gemini-3.8-live"
+
+# Tools that return read-only evidence the model genuinely needs BEFORE continuing speech.
+# All other tools on Gemini 3.8/4 Live default to NON_BLOCKING so conversation stays fluid!
+BLOCKING_TOOL_NAMES = {
+    "get_active_window",
+    "get_open_windows",
+    "get_desktop_state",
+    "get_desktop_context",
+    "get_desktop_sync_state",
+    "uia_snapshot",
+    "capture_screen",
+    "verify_screen_change",
+    "inspect_dialog",
+    "get_task_status",
+    "get_task_progress",
+    "verify_task_result",
+    "request_observation",
+    "chess_read_board",
+    "chess_legal_moves",
+    "query_recycle_bin",
+    "get_file_metadata",
+    "get_current_time",
+    "get_weather",
+    "search_web",
+    "application_search",
+    "application_resolve",
+    "application_list_running",
+}
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 CHUNK_FRAMES = 800  # 50 ms @ 16 kHz (halved from 100 ms for lower framing latency)
@@ -1039,6 +1067,33 @@ SKYDESK_TOOL_DECLARATIONS = [
             "required": ["handle", "target_id"],
         },
     },
+    {
+        "name": "show_desktop",
+        "description": "Minimize all non-SkyDesk windows to show the desktop while preserving SkyDesk visible and topmost. Never press Win+D.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "delete_file",
+        "description": "Move a single exact file or folder to the current interactive user's Recycle Bin via native Windows SHFileOperationW (FOF_ALLOWUNDO). Wildcards and system paths are blocked.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "path": {"type": "STRING"},
+                "permanent": {"type": "BOOLEAN"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "query_recycle_bin",
+        "description": "Query the current interactive Windows user's actual Recycle Bin item count and byte size using SHQueryRecycleBinW.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "empty_recycle_bin",
+        "description": "Empty the current interactive Windows user's actual Recycle Bin using SHEmptyRecycleBinW and verify afterward via SHQueryRecycleBinW that 0 items remain.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
 ]
 
 _SECRET_PATTERNS = [
@@ -1144,18 +1199,33 @@ def classify_ws_error(msg: str) -> str:
     return "transient"
 
 
+def _build_declarations_for_model(model: str) -> list[dict]:
+    supports_behavior = model in ("models/gemini-3.8-live", "models/gemini-4-live")
+    if not supports_behavior:
+        return SKYDESK_TOOL_DECLARATIONS
+    out = []
+    for d in SKYDESK_TOOL_DECLARATIONS:
+        entry = dict(d)
+        entry["behavior"] = "BLOCKING" if d["name"] in BLOCKING_TOOL_NAMES else "NON_BLOCKING"
+        out.append(entry)
+    return out
+
+
 def build_setup_payload(resume_handle: str | None = None, include_vad: bool = True) -> dict:
+    gen_cfg: dict = {
+        "responseModalities": ["AUDIO"],
+    }
+    if PINNED_MODEL in ("models/gemini-3.8-live", "models/gemini-4-live"):
+        gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_MEDIUM"
     setup: dict = {
         "model": PINNED_MODEL,
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-        },
+        "generationConfig": gen_cfg,
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
         "contextWindowCompression": {"slidingWindow": {}},
         "sessionResumption": {"handle": resume_handle} if resume_handle else {},
-        "tools": [{"functionDeclarations": SKYDESK_TOOL_DECLARATIONS}],
+        "tools": [{"functionDeclarations": _build_declarations_for_model(PINNED_MODEL)}],
     }
     if include_vad:
         setup["realtimeInputConfig"] = {

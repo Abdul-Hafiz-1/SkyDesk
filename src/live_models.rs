@@ -30,19 +30,30 @@ pub struct LiveModelProfile {
     pub notes: &'static str,
 }
 
-pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-1";
+pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-3.8-live";
 
 pub const LIVE_MODELS: &[LiveModelProfile] = &[
     LiveModelProfile {
+        id: "models/gemini-3.8-live",
+        display_name: "Gemini 3.8 Live (Primary Default)",
+        transport: "BidiGenerateContent (v1beta WS)",
+        bidi_compatible: true,
+        free_tier_eligible: true,
+        supports_thinking_level: false,
+        supports_async_tool_calls: true,
+        recommended: true,
+        notes: "Primary low-latency audio-visual agent with NON_BLOCKING async tool calling & mediaResolution.",
+    },
+    LiveModelProfile {
         id: "models/gemini-live-1",
-        display_name: "Gemini Live 1 (Recommended GA)",
+        display_name: "Gemini Live 1 (GA Production)",
         transport: "BidiGenerateContent (v1beta WS)",
         bidi_compatible: true,
         free_tier_eligible: true,
         supports_thinking_level: true,
         supports_async_tool_calls: false,
-        recommended: true,
-        notes: "GA production model; best multi-step tool completion & long-session voice consistency.",
+        recommended: false,
+        notes: "GA production model; strong multi-step tool completion & long-session voice consistency.",
     },
     LiveModelProfile {
         id: "models/gemini-4-live",
@@ -53,18 +64,7 @@ pub const LIVE_MODELS: &[LiveModelProfile] = &[
         supports_thinking_level: true,
         supports_async_tool_calls: true,
         recommended: false,
-        notes: "Transitional BidiGenerateContent model with configurable thinking_level; keep Live 1 as default.",
-    },
-    LiveModelProfile {
-        id: "models/gemini-3.8-live",
-        display_name: "Gemini 3.8 Live (Predecessor)",
-        transport: "BidiGenerateContent (v1beta WS)",
-        bidi_compatible: true,
-        free_tier_eligible: true,
-        supports_thinking_level: false,
-        supports_async_tool_calls: false,
-        recommended: false,
-        notes: "Earlier low-latency audio-to-audio predecessor; no thinking_level field.",
+        notes: "Transitional BidiGenerateContent model with configurable thinking_level.",
     },
     LiveModelProfile {
         id: "models/gemini-live-duplex-1",
@@ -113,10 +113,11 @@ mod tests {
     #[test]
     fn enforces_default_and_blocks_incompatible_paid_duplex() {
         let def = validate_selection(DEFAULT_LIVE_MODEL).unwrap();
-        assert_eq!(def.id, "models/gemini-live-1");
+        assert_eq!(def.id, "models/gemini-3.8-live");
         assert!(def.recommended);
+        assert!(def.supports_async_tool_calls);
+        assert!(validate_selection("gemini-live-1").is_ok());
         assert!(validate_selection("gemini-4-live").is_ok());
-        assert!(validate_selection("gemini-3.8-live").is_ok());
         assert!(validate_selection("models/gemini-live-duplex-1").is_err());
         assert!(validate_selection("models/nonexistent-paid-x").is_err());
     }

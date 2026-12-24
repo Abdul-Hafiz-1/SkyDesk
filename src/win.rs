@@ -149,6 +149,176 @@ mod imp {
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+    const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+
+    fn send_mouse_abs_input(x: i32, y: i32, flags: u32) {
+        let (vl, vt, vw, vh) = virtual_screen_rect();
+        let nx = (((x - vl) as f64) * 65535.0 / (vw.max(2) - 1) as f64).round().clamp(0.0, 65535.0) as i32;
+        let ny = (((y - vt) as f64) * 65535.0 / (vh.max(2) - 1) as f64).round().clamp(0.0, 65535.0) as i32;
+        let inp = INPUT {
+            r#type: 0, // INPUT_MOUSE
+            data: INPUTUNION {
+                mi: MOUSEINPUT {
+                    dx: nx,
+                    dy: ny,
+                    mouse_data: 0,
+                    dw_flags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// True if `hwnd` belongs to the current SkyDesk process (prevents self-automation!).
+    pub fn is_skydesk_owned_hwnd(hwnd: Hwnd) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcessId() -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
+
+    /// True if screen point `(x, y)` currently lands on a SkyDesk-owned window (HUD, composer, overlay).
+    pub fn point_hits_skydesk(x: i32, y: i32) -> bool {
+        #[link(name = "user32")]
+        extern "system" {
+            fn WindowFromPoint(pt: POINT) -> Hwnd;
+            fn GetAncestor(hwnd: Hwnd, ga_flags: u32) -> Hwnd;
+        }
+        const GA_ROOT: u32 = 2;
+        let h = unsafe { WindowFromPoint(POINT { x, y }) };
+        if h.is_null() {
+            return false;
+        }
+        let root = unsafe { GetAncestor(h, GA_ROOT) };
+        is_skydesk_owned_hwnd(h) || (!root.is_null() && is_skydesk_owned_hwnd(root))
+    }
+
+    /// Removes the Windows 11 DWM 1-px dark border & native rounded frame shadow around
+    /// SkyDesk's own transparent floating HUD window (fixes black border at ALL DPI scales!).
+    pub fn remove_dwm_border_for_pid() -> usize {
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, val: *const std::ffi::c_void, cb: u32) -> i32;
+        }
+        const DWMWA_NCRENDERING_POLICY: u32 = 2;
+        const DWMNCRP_DISABLED: u32 = 1;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DONOTROUND: u32 = 1;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
+
+        let mut updated = 0usize;
+        for (hraw, _) in list_open_windows_including_own() {
+            let hwnd = hraw as Hwnd;
+            if is_skydesk_owned_hwnd(hwnd) {
+                unsafe {
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED as *const u32 as *const _, 4);
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND as *const u32 as *const _, 4);
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE as *const u32 as *const _, 4);
+                }
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    fn list_open_windows_including_own() -> Vec<(isize, String)> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+            fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        }
+        extern "system" fn collect(hwnd: Hwnd, lparam: isize) -> i32 {
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                let title = window_title(hwnd);
+                let out = unsafe { &mut *(lparam as *mut Vec<(isize, String)>) };
+                out.push((hwnd as isize, title));
+            }
+            1
+        }
+        let mut out: Vec<(isize, String)> = Vec::new();
+        unsafe {
+            EnumWindows(collect, &mut out as *mut Vec<(isize, String)> as isize);
+        }
+        out
+    }
+
+    /// Shows the desktop (minimizing all other normal windows) while preserving SkyDesk's
+    /// exact visibility, non-minimized state, and topmost z-order without stealing focus!
+    pub fn show_desktop_preserving_skydesk() -> Result<(String, bool), String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+            fn IsIconic(hwnd: Hwnd) -> i32;
+            fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+            fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        }
+        const SW_MINIMIZE: i32 = 6;
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        const HWND_TOPMOST: isize = -1;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
+
+        let all = list_open_windows_including_own();
+        let mut minimized_count = 0usize;
+        let mut own_hwnds = Vec::new();
+        let mut cbuf = [0u16; 128];
+        for (hraw, title) in all {
+            let hwnd = hraw as Hwnd;
+            if is_skydesk_owned_hwnd(hwnd) {
+                own_hwnds.push(hwnd);
+                continue;
+            }
+            if title.is_empty() || unsafe { IsIconic(hwnd) } != 0 {
+                continue;
+            }
+            let n = unsafe { GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32) };
+            let cls = if n > 0 { String::from_utf16_lossy(&cbuf[..n as usize]) } else { String::new() };
+            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow") {
+                continue;
+            }
+            unsafe {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            minimized_count += 1;
+        }
+        // Reassert SkyDesk visibility & topmost z-order without stealing focus!
+        let mut skydesk_ok = true;
+        for hwnd in own_hwnds {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                SetWindowPos(hwnd, HWND_TOPMOST as Hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if IsIconic(hwnd) != 0 {
+                    skydesk_ok = false;
+                }
+            }
+        }
+        let msg = format!(
+            "Shown desktop (minimized {minimized_count} window(s); SkyDesk preserved visible={skydesk_ok})."
+        );
+        Ok((msg, skydesk_ok))
+    }
 
     pub fn key_down(vk: i32) -> bool {
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
@@ -707,12 +877,13 @@ mod imp {
                 return Err(msg);
             }
         }
-        crate::input_monitor::mark_self_input();
-        unsafe {
-            SetCursorPos(start_x, start_y);
-            thread::sleep(Duration::from_millis(80));
-            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        if point_hits_skydesk(start_x, start_y) || point_hits_skydesk(end_x, end_y) {
+            return Err("Blocked drag: start or destination hits a SkyDesk-owned window.".to_string());
         }
+        crate::input_monitor::mark_self_input();
+        send_mouse_abs_input(start_x, start_y, MOUSEEVENTF_MOVE);
+        thread::sleep(Duration::from_millis(80));
+        send_mouse_abs_input(start_x, start_y, MOUSEEVENTF_LEFTDOWN);
         thread::sleep(Duration::from_millis(45));
         let steps = 20;
         let mut aborted_reason: Option<String> = None;
@@ -737,15 +908,11 @@ mod imp {
             let x = (start_x as f64 + (end_x - start_x) as f64 * p).round() as i32;
             let y = (start_y as f64 + (end_y - start_y) as f64 * p).round() as i32;
             crate::input_monitor::mark_self_input();
-            unsafe {
-                SetCursorPos(x, y);
-            }
-            thread::sleep(Duration::from_millis(22));
+            send_mouse_abs_input(x, y, MOUSEEVENTF_MOVE);
+            thread::sleep(Duration::from_millis(20));
         }
         thread::sleep(Duration::from_millis(40));
-        unsafe {
-            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-        }
+        send_mouse_abs_input(end_x, end_y, MOUSEEVENTF_LEFTUP);
         if let Some(reason) = aborted_reason {
             crate::diagnostics::record(0, "drag_aborted", false, &reason);
             Err(reason)
@@ -840,6 +1007,10 @@ mod imp {
     }
 
     pub fn click(button: &str, count: u8) -> Result<String, String> {
+        let (tx, ty) = cursor_pos();
+        if point_hits_skydesk(tx, ty) {
+            return Err("Blocked self-click: pointer is over a SkyDesk-owned window.".to_string());
+        }
         let (down, up) = match button {
             "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -1160,6 +1331,9 @@ mod imp {
         restore_physical: bool,
     ) -> Result<String, String> {
         validate_virtual_point(x, y)?;
+        if point_hits_skydesk(x, y) {
+            return Err(format!("Refused self-click: ({x}, {y}) hits a SkyDesk-owned window (HUD/composer/overlay)."));
+        }
         allow_click_rate(x, y)?;
         let (orig_x, orig_y) = cursor_pos();
         crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::MoveTo { x, y, px_per_sec });
@@ -1247,6 +1421,9 @@ mod imp {
         extern "system" fn cb(hwnd: Hwnd, lparam: isize) -> i32 {
             let ctx = unsafe { &mut *(lparam as *mut Ctx) };
             if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            if is_skydesk_owned_hwnd(hwnd) {
                 return 1;
             }
             let title = window_title(hwnd);
@@ -1760,6 +1937,9 @@ mod imp {
         extern "system" fn cb(hwnd: Hwnd, lparam: isize) -> i32 {
             let ctx = unsafe { &mut *(lparam as *mut Ctx) };
             if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            if is_skydesk_owned_hwnd(hwnd) {
                 return 1;
             }
             let title = window_title(hwnd);
@@ -2412,6 +2592,12 @@ mod fallback {
     }
     pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())
+    }
+    pub fn show_desktop_preserving_skydesk() -> Result<(String, bool), String> {
+        Err("Show desktop is only available on Windows.".into())
+    }
+    pub fn remove_dwm_border_for_pid() -> usize {
+        0
     }
     pub fn is_point_occluded(_x: i32, _y: i32, _expected_hwnd: isize) -> Option<String> {
         None

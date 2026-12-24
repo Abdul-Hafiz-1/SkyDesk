@@ -23,17 +23,33 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def test_unit_helpers() -> dict:
-    assert gl.PINNED_MODEL == "models/gemini-live-1"
+    assert gl.PINNED_MODEL == "models/gemini-3.8-live"
     s = gl.build_setup_payload(None)["setup"]
-    assert s["model"] == "models/gemini-live-1"
+    assert s["model"] == "models/gemini-3.8-live"
     assert s["generationConfig"]["responseModalities"] == ["AUDIO"]
+    assert s["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_MEDIUM"
     assert "sessionResumption" in s and s["sessionResumption"] == {}
     assert "inputAudioTranscription" in s and "outputAudioTranscription" in s
     s2 = gl.build_setup_payload("handle-xyz")["setup"]
     assert s2["sessionResumption"] == {"handle": "handle-xyz"}
-    names = {d["name"] for d in s["tools"][0]["functionDeclarations"]}
-    for required in ("get_weather", "get_current_time", "open_application", "browser_navigate", "close_application"):
+    decls = {d["name"]: d for d in s["tools"][0]["functionDeclarations"]}
+    names = set(decls.keys())
+    for required in (
+        "get_weather",
+        "get_current_time",
+        "open_application",
+        "browser_navigate",
+        "close_application",
+        "show_desktop",
+        "delete_file",
+        "query_recycle_bin",
+        "empty_recycle_bin",
+    ):
         assert required in names, f"missing tool {required}"
+    assert decls["delegate_task"]["behavior"] == "NON_BLOCKING"
+    assert decls["show_desktop"]["behavior"] == "NON_BLOCKING"
+    assert decls["get_current_time"]["behavior"] == "BLOCKING"
+    assert decls["query_recycle_bin"]["behavior"] == "BLOCKING"
 
     assert gl.classify_ws_error("429 RESOURCE_EXHAUSTED quota") == "quota"
     assert gl.classify_ws_error("billing required for tier") == "quota"
@@ -63,7 +79,7 @@ def test_ipc_lifecycle() -> dict:
     try:
         assert proc.stdin is not None and proc.stdout is not None
         ready = json.loads(proc.stdout.readline())
-        assert ready["event"] == "ready" and ready["model"] == "models/gemini-live-1"
+        assert ready["event"] == "ready" and ready["model"] == "models/gemini-3.8-live"
 
         def send(obj_or_raw):
             line = obj_or_raw if isinstance(obj_or_raw, str) else json.dumps(obj_or_raw)
@@ -75,7 +91,7 @@ def test_ipc_lifecycle() -> dict:
         assert p["event"] == "ack" and p["id"] == 1 and p["ok"] is True
 
         st = send({"id": 2, "cmd": "status"})
-        assert st["ok"] is True and st["max_session_secs"] == 3600 and st["model"] == "models/gemini-live-1"
+        assert st["ok"] is True and st["max_session_secs"] == 3600 and st["model"] == "models/gemini-3.8-live"
 
         bad = send("{bad json")
         assert bad["ok"] is False

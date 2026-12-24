@@ -570,6 +570,149 @@ pub fn open_file(path_str: &str) -> Result<(String, bool), String> {
     Ok((format!("Opened {} with default handler.", path.display()), true))
 }
 
+/// Safely deletes a single user-specified file or folder.
+/// By default uses native Windows `SHFileOperationW` (`FO_DELETE | FOF_ALLOWUNDO`) so the item
+/// moves cleanly to the CURRENT interactive user's Recycle Bin instead of vanishing blindly!
+/// Strictly blocks OS/system paths, wildcards, and traversal.
+pub fn delete_file_safe(path_str: &str, permanent: bool) -> Result<(String, bool), String> {
+    if path_str.contains('*') || path_str.contains('?') {
+        return Err("Refused wildcard deletion; specify an exact file or folder path.".to_string());
+    }
+    let path = resolve_user_path(path_str)?;
+    validate_safe_mutation_path(&path)?;
+    if !path.exists() {
+        return Err(format!("Target not found: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SHFILEOPSTRUCTW {
+            hwnd: *mut std::ffi::c_void,
+            w_func: u32,
+            p_from: *const u16,
+            p_to: *const u16,
+            f_flags: u16,
+            f_any_operations_aborted: i32,
+            h_name_mappings: *mut std::ffi::c_void,
+            lpsz_progress_title: *const u16,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHFileOperationW(op: *mut SHFILEOPSTRUCTW) -> i32;
+        }
+        const FO_DELETE: u32 = 3;
+        const FOF_SILENT: u16 = 0x0004;
+        const FOF_NOCONFIRMATION: u16 = 0x0010;
+        const FOF_ALLOWUNDO: u16 = 0x0040;
+        const FOF_NOERRORUI: u16 = 0x0400;
+
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        wide.push(0); // double-null terminated required by SHFileOperationW!
+        let flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | if permanent { 0 } else { FOF_ALLOWUNDO };
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: std::ptr::null_mut(),
+            w_func: FO_DELETE,
+            p_from: wide.as_ptr(),
+            p_to: std::ptr::null(),
+            f_flags: flags,
+            f_any_operations_aborted: 0,
+            h_name_mappings: std::ptr::null_mut(),
+            lpsz_progress_title: std::ptr::null(),
+        };
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc != 0 || op.f_any_operations_aborted != 0 {
+            return Err(format!("Windows SHFileOperationW delete failed (code={rc}) for {}.", path.display()));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+        } else {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    let gone = !path.exists();
+    let mode = if permanent { "permanently deleted" } else { "moved to Recycle Bin" };
+    Ok((format!("{}: {} ({}).", mode, path.display(), if gone { "verified" } else { "still exists" }), gone))
+}
+
+/// Queries the CURRENT interactive Windows user's actual Recycle Bin (`SHQueryRecycleBinW`).
+/// Never guesses `C:\$Recycle.Bin` paths!
+pub fn query_recycle_bin() -> Result<(u64, u64), String> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SHQUERYRBINFO {
+            cb_size: u32,
+            i64_size: i64,
+            i64_num_items: i64,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHQueryRecycleBinW(root_path: *const u16, info: *mut SHQUERYRBINFO) -> i32;
+        }
+        let mut info = SHQUERYRBINFO {
+            cb_size: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64_size: 0,
+            i64_num_items: 0,
+        };
+        let hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
+        if hr != 0 {
+            return Err(format!("SHQueryRecycleBinW failed (HRESULT=0x{hr:08X})."));
+        }
+        Ok((info.i64_num_items.max(0) as u64, info.i64_size.max(0) as u64))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Recycle Bin API is Windows-only.".to_string())
+    }
+}
+
+/// Empties the CURRENT interactive Windows user's actual Recycle Bin (`SHEmptyRecycleBinW`)
+/// and verifies afterward via `SHQueryRecycleBinW` that item count is 0.
+pub fn empty_recycle_bin() -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHEmptyRecycleBinW(hwnd: *mut std::ffi::c_void, root_path: *const u16, flags: u32) -> i32;
+        }
+        const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
+        const SHERB_NOPROGRESSUI: u32 = 0x0000_0002;
+        const SHERB_NOSOUND: u32 = 0x0000_0004;
+
+        let (before_items, before_bytes) = query_recycle_bin().unwrap_or((0, 0));
+        if before_items == 0 {
+            return Ok(("Your Recycle Bin is already empty (verified: 0 items).".to_string(), true));
+        }
+        let hr = unsafe {
+            SHEmptyRecycleBinW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+            )
+        };
+        if hr != 0 {
+            return Err(format!("SHEmptyRecycleBinW failed (HRESULT=0x{hr:08X})."));
+        }
+        let (after_items, after_bytes) = query_recycle_bin().unwrap_or((0, 0));
+        let verified = after_items == 0;
+        Ok((
+            format!(
+                "Emptied Recycle Bin (before: {before_items} items / {before_bytes}B, after: {after_items} items / {after_bytes}B, {}).",
+                if verified { "verified" } else { "unverified" }
+            ),
+            verified,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Recycle Bin API is Windows-only.".to_string())
+    }
+}
+
 /// Resolves a user path allowing creation of a new file/folder that does not exist yet.
 fn resolve_user_path_allow_missing(raw: &str) -> Result<PathBuf, String> {
     let t = raw.trim().trim_matches('"');

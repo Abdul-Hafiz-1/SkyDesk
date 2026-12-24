@@ -118,6 +118,10 @@ Applications:
 - maximize_window {"title": ""} -> deterministically maximizes active (or matching) window via Win32 ShowWindow & verifies IsZoomed (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
 - minimize_window {"title": ""} -> deterministically minimizes active (or matching) window & verifies IsIconic
 - restore_window {"title": ""} -> restores a maximized/minimized window & verifies
+- show_desktop {} -> minimizes all non-SkyDesk windows while keeping SkyDesk visible & topmost (NEVER press Win+D!)
+- delete_file {"path": "...", "permanent": false} -> moves a single named file/folder to the current user's Recycle Bin via SHFileOperationW (FOF_ALLOWUNDO) and verifies removal
+- query_recycle_bin {} -> queries the current interactive user's actual Recycle Bin item count and byte size (SHQueryRecycleBinW)
+- empty_recycle_bin {} -> empties the current interactive user's actual Recycle Bin (SHEmptyRecycleBinW) and verifies 0 items remain
 - snap_window {"title": "", "side": "top-left|top-right|bottom-left|bottom-right|left|right|top|bottom|center|maximize|custom", "monitor": 0} -> DWM-compensated exact corner/half snapping without Win key or dragging
 - switch_application {"title": "chrome"} -> focuses matching window
 - close_application {"title": "notepad"} -> sends ordinary WM_CLOSE (safe; app handles unsaved prompts) & verifies closed
@@ -226,6 +230,15 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
                 PermissionLevel::LowRisk
             }
         }
+        "delete_file" => {
+            let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let perm = call.arguments.get("permanent").and_then(|v| v.as_bool()).unwrap_or(false);
+            if perm || p.trim().is_empty() || p.contains('*') || p.contains('?') {
+                PermissionLevel::ConfirmRequired
+            } else {
+                PermissionLevel::LowRisk
+            }
+        }
         "open_application" | "application_open" => {
             let app = call.arguments.get("app").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(app)
@@ -310,6 +323,7 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "minimize_window"
             | "restore_window"
             | "snap_window"
+            | "show_desktop"
             | "switch_application"
             | "close_application"
             | "uia_invoke"
@@ -1399,6 +1413,30 @@ pub fn execute_tool_with_opts(
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             check_cancelled(cancel)?;
             info_tools::open_file(p).map(|(s, v)| (s, v, vec![]))
+        }
+        "show_desktop" => {
+            check_cancelled(cancel)?;
+            win::show_desktop_preserving_skydesk().map(|(s, v)| (s, v, vec![]))
+        }
+        "delete_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let permanent = args.get("permanent").and_then(|v| v.as_bool()).unwrap_or(false);
+            check_cancelled(cancel)?;
+            info_tools::delete_file_safe(p, permanent).map(|(s, v)| (s, v, vec![]))
+        }
+        "query_recycle_bin" => {
+            let (items, bytes) = info_tools::query_recycle_bin()?;
+            let out = serde_json::json!({
+                "items": items,
+                "bytes": bytes,
+                "empty": items == 0,
+                "source": "SHQueryRecycleBinW"
+            }).to_string();
+            Ok((out, true, vec![]))
+        }
+        "empty_recycle_bin" => {
+            check_cancelled(cancel)?;
+            info_tools::empty_recycle_bin().map(|(s, v)| (s, v, vec![]))
         }
         other => Err(format!("Unknown tool `{other}`.")),
     })();
