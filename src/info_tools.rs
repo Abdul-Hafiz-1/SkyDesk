@@ -402,6 +402,204 @@ pub fn read_file_preview(path_str: &str) -> Result<String, String> {
     Ok(format!("{}{}", crate::security::redact_secrets(&text), suffix))
 }
 
+/// Blocks destructive/mutation operations inside OS system directories or credential files.
+fn validate_safe_mutation_path(path: &Path) -> Result<(), String> {
+    let s = path.to_string_lossy().to_lowercase();
+    for blocked in ["\\windows\\", "\\system32\\", "\\program files\\", "\\program files (x86)\\"] {
+        if s.contains(blocked) {
+            return Err(format!("Refused filesystem change inside protected system path: {}", path.display()));
+        }
+    }
+    let name_low = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name_low == ".env" || name_low == "id_rsa" || name_low.contains("credential") {
+        return Err("Refused filesystem change on a sensitive credential file.".to_string());
+    }
+    Ok(())
+}
+
+/// Returns real filesystem metadata (size, modified epoch secs, readonly, is_dir, extension).
+pub fn get_file_metadata(path_str: &str) -> Result<String, String> {
+    let path = resolve_user_path(path_str)?;
+    let meta = fs::metadata(&path).map_err(|e| format!("Metadata failed for {}: {e}", path.display()))?;
+    let mod_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "exists": true,
+        "is_dir": meta.is_dir(),
+        "is_file": meta.is_file(),
+        "size_bytes": meta.len(),
+        "readonly": meta.permissions().readonly(),
+        "modified_secs": mod_secs,
+        "extension": ext,
+    }).to_string())
+}
+
+/// Creates a directory directly via filesystem API and verifies `is_dir()`.
+pub fn create_folder(path_str: &str) -> Result<(String, bool), String> {
+    let path = resolve_user_path_allow_missing(path_str)?;
+    validate_safe_mutation_path(&path)?;
+    if path.is_dir() {
+        return Ok((format!("Folder already exists: {} (verified).", path.display()), true));
+    }
+    fs::create_dir_all(&path).map_err(|e| format!("Could not create folder {}: {e}", path.display()))?;
+    let ok = path.is_dir();
+    Ok((format!("Created folder {} ({}).", path.display(), if ok { "verified" } else { "unverified" }), ok))
+}
+
+/// Copies a safe user file with overwrite protection and byte-size verification.
+pub fn copy_file(src_str: &str, dst_str: &str, overwrite: bool) -> Result<(String, bool), String> {
+    let src = resolve_user_path(src_str)?;
+    let dst_raw = resolve_user_path_allow_missing(dst_str)?;
+    validate_safe_mutation_path(&src)?;
+    validate_safe_mutation_path(&dst_raw)?;
+    if !src.is_file() {
+        return Err(format!("Source file not found: {}", src.display()));
+    }
+    let dst = if dst_raw.is_dir() {
+        let fname = src.file_name().ok_or_else(|| "Source missing filename.".to_string())?;
+        dst_raw.join(fname)
+    } else {
+        dst_raw
+    };
+    if dst.exists() && !overwrite {
+        return Err(format!("Destination already exists (pass overwrite=true to replace): {}", dst.display()));
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let src_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    let copied = fs::copy(&src, &dst).map_err(|e| format!("Copy failed: {e}"))?;
+    let dst_size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(u64::MAX);
+    let verified = dst.is_file() && copied == src_size && dst_size == src_size;
+    Ok((
+        format!("Copied {} -> {} ({} bytes, {}).", src.display(), dst.display(), copied, if verified { "verified" } else { "size mismatch" }),
+        verified,
+    ))
+}
+
+/// Moves a safe user file (atomic rename or cross-volume copy+verify+delete), refusing overwrite by default.
+pub fn move_file(src_str: &str, dst_str: &str, overwrite: bool) -> Result<(String, bool), String> {
+    let src = resolve_user_path(src_str)?;
+    let dst_raw = resolve_user_path_allow_missing(dst_str)?;
+    validate_safe_mutation_path(&src)?;
+    validate_safe_mutation_path(&dst_raw)?;
+    if !src.exists() {
+        return Err(format!("Source not found: {}", src.display()));
+    }
+    let dst = if dst_raw.is_dir() {
+        let fname = src.file_name().ok_or_else(|| "Source missing filename.".to_string())?;
+        dst_raw.join(fname)
+    } else {
+        dst_raw
+    };
+    if dst.exists() && !overwrite {
+        return Err(format!("Destination already exists (pass overwrite=true to replace): {}", dst.display()));
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::rename(&src, &dst).is_err() {
+        if src.is_file() {
+            let src_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            let copied = fs::copy(&src, &dst).map_err(|e| format!("Cross-volume move copy failed: {e}"))?;
+            if copied != src_size {
+                return Err("Cross-volume move aborted: copied size mismatch.".to_string());
+            }
+            fs::remove_file(&src).map_err(|e| format!("Copied, but could not remove source: {e}"))?;
+        } else {
+            return Err(format!("Could not move directory {} -> {}.", src.display(), dst.display()));
+        }
+    }
+    let verified = dst.exists() && !src.exists();
+    Ok((
+        format!("Moved {} -> {} ({}).", src.display(), dst.display(), if verified { "verified" } else { "unverified" }),
+        verified,
+    ))
+}
+
+/// Renames a file or folder inside the same parent directory with overwrite protection.
+pub fn rename_file(src_str: &str, new_name: &str) -> Result<(String, bool), String> {
+    let src = resolve_user_path(src_str)?;
+    validate_safe_mutation_path(&src)?;
+    if !src.exists() {
+        return Err(format!("Source not found: {}", src.display()));
+    }
+    let clean = new_name.trim().trim_matches('"');
+    if clean.is_empty() || clean.contains('\\') || clean.contains('/') || clean.contains("..") {
+        return Err("new_name must be a plain filename without path separators.".to_string());
+    }
+    let parent = src.parent().ok_or_else(|| "Source has no parent directory.".to_string())?;
+    let dst = parent.join(clean);
+    validate_safe_mutation_path(&dst)?;
+    if dst.exists() {
+        return Err(format!("Target name already exists: {}", dst.display()));
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("Rename failed: {e}"))?;
+    let verified = dst.exists() && !src.exists();
+    Ok((
+        format!("Renamed {} -> {} ({}).", src.display(), dst.display(), if verified { "verified" } else { "unverified" }),
+        verified,
+    ))
+}
+
+/// Opens a safe non-executable user file with its default Windows handler.
+pub fn open_file(path_str: &str) -> Result<(String, bool), String> {
+    let path = resolve_user_path(path_str)?;
+    if !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "ps1" | "vbs" | "msi" | "scr") {
+        return Err(format!("Refused direct open of executable/script `.{ext}`; use `open_application` with approval."));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    }
+    Ok((format!("Opened {} with default handler.", path.display()), true))
+}
+
+/// Resolves a user path allowing creation of a new file/folder that does not exist yet.
+fn resolve_user_path_allow_missing(raw: &str) -> Result<PathBuf, String> {
+    let t = raw.trim().trim_matches('"');
+    if t.is_empty() {
+        return Err("Provide a destination path.".to_string());
+    }
+    if t.contains("..") {
+        return Err("Relative parent traversal ('..') is not allowed.".to_string());
+    }
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let low = t.to_lowercase();
+    if let Some(ref p) = profile {
+        match low.as_str() {
+            "desktop" => return Ok(p.join("Desktop")),
+            "downloads" => return Ok(p.join("Downloads")),
+            "documents" => return Ok(p.join("Documents")),
+            "pictures" => return Ok(p.join("Pictures")),
+            _ => {}
+        }
+    }
+    let pb = Path::new(t).to_path_buf();
+    if pb.is_absolute() {
+        Ok(pb)
+    } else if let Some(ref p) = profile {
+        Ok(p.join(t))
+    } else {
+        Ok(pb)
+    }
+}
+
 fn resolve_user_path(raw: &str) -> Result<PathBuf, String> {
     let t = raw.trim().trim_matches('"');
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
@@ -477,5 +675,38 @@ mod tests {
 
         let clean = strip_html_text("<html><style>body{color:red}</style><script>alert(1)</script><p>Hello &amp; <b>world</b>!</p></html>");
         assert_eq!(clean, "Hello & world!");
+    }
+
+    #[test]
+    fn direct_filesystem_tools_verify_and_guard_overwrites() {
+        let dir = std::env::temp_dir().join(format!("skydesk3_fs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (_, v_cf) = create_folder(&dir.to_string_lossy()).unwrap();
+        assert!(v_cf && dir.is_dir());
+
+        let src = dir.join("sample.txt");
+        fs::write(&src, b"hello skydesk 3").unwrap();
+        let sub = dir.join("Archive");
+        let (_, v_sub) = create_folder(&sub.to_string_lossy()).unwrap();
+        assert!(v_sub);
+
+        let copied = sub.join("sample.txt");
+        let (_, v_cp) = copy_file(&src.to_string_lossy(), &copied.to_string_lossy(), false).unwrap();
+        assert!(v_cp && copied.is_file());
+        assert!(copy_file(&src.to_string_lossy(), &copied.to_string_lossy(), false).is_err());
+
+        let meta = get_file_metadata(&copied.to_string_lossy()).unwrap();
+        assert!(meta.contains("\"is_file\":true"));
+
+        let (_, v_rn) = rename_file(&copied.to_string_lossy(), "renamed.txt").unwrap();
+        let renamed = sub.join("renamed.txt");
+        assert!(v_rn && renamed.is_file() && !copied.exists());
+
+        let moved = dir.join("moved.txt");
+        let (_, v_mv) = move_file(&renamed.to_string_lossy(), &moved.to_string_lossy(), false).unwrap();
+        assert!(v_mv && moved.is_file() && !renamed.exists());
+
+        assert!(create_folder("C:\\Windows\\System32\\skydesk_should_fail").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

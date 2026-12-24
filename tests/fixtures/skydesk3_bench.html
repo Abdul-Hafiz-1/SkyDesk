@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SkyDesk 3.0 Benchmark</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; margin: 20px; }
+    .hidden-input { display: none; }
+    .zone { width: 200px; height: 70px; border: 2px dashed #64748b; padding: 8px; margin: 8px 0; }
+    .card { display: inline-block; padding: 6px 10px; background: #0f172a; color: #fff; border-radius: 4px; }
+    .occlude-wrap { position: relative; width: 220px; height: 50px; margin: 12px 0; }
+    #blocked-target { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #blocker { position: absolute; inset: 0; background: rgba(220, 38, 38, 0.5); z-index: 10; }
+    .spacer { height: 1400px; padding: 12px; background: #f8fafc; }
+  </style>
+</head>
+<body>
+  <h1>SkyDesk 3.0 Benchmark Page</h1>
+  <form id="reg">
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text" required />
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required />
+    <label for="country">Country</label>
+    <select id="country" name="country">
+      <option value="">Choose…</option>
+      <option value="IN">India</option>
+      <option value="US">United States</option>
+    </select>
+    <label><input id="chk_news" type="checkbox" /> Newsletter</label>
+    <label><input id="chk_terms" type="checkbox" required /> Accept terms</label>
+    <label for="img_up">Image Upload</label>
+    <input id="img_up" class="hidden-input" type="file" accept="image/png" />
+    <label for="pdf_up">PDF Upload</label>
+    <input id="pdf_up" class="hidden-input" type="file" accept=".pdf,application/pdf" />
+  </form>
+  <p id="upload_msg">none</p>
+
+  <div class="occlude-wrap">
+    <button id="blocked-target">Obstructed Button</button>
+    <div id="blocker"></div>
+  </div>
+
+  <div id="src" class="zone"><div id="obj" class="card" draggable="true">FileObj</div></div>
+  <div id="dst" class="zone">Target Zone</div>
+
+  <div class="spacer">
+    <a href="#footer-link">Jump link</a>
+    <div style="margin-top:1200px;">
+      <h2 id="footer-link">Bottom Section</h2>
+      <button id="finish-btn">Finish Workflow</button>
+    </div>
+  </div>
+
+  <script>
+    for (const id of ['img_up', 'pdf_up']) {
+      document.getElementById(id).addEventListener('change', e => {
+        const f = e.target.files && e.target.files[0];
+        if (f) document.getElementById('upload_msg').innerText += ' | ' + f.name;
+      });
+    }
+    const obj = document.getElementById('obj');
+    const dst = document.getElementById('dst');
+    obj.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', obj.id));
+    dst.addEventListener('dragover', e => e.preventDefault());
+    dst.addEventListener('drop', e => {
+      e.preventDefault();
+      const el = document.getElementById(e.dataTransfer.getData('text/plain') || 'obj');
+      if (el) dst.appendChild(el);
+    });
+  </script>
+</body>
+</html>

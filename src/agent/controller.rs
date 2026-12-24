@@ -184,6 +184,9 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "uia_expand_collapse"
             | "browser_navigate"
             | "browser_open_tab"
+            | "browser_close_tab"
+            | "browser_select_option"
+            | "browser_toggle_checkbox"
             | "browser_click"
             | "browser_fill"
             | "browser_fill_form"
@@ -191,6 +194,11 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "browser_drag_drop"
             | "scroll_to_element"
             | "upload_file_dialog"
+            | "create_folder"
+            | "copy_file"
+            | "move_file"
+            | "rename_file"
+            | "open_file"
             | "run_batch"
     )
 }

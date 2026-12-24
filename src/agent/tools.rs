@@ -107,7 +107,12 @@ Applications:
 Browser (Tier 1 CDP semantic — NO physical mouse movement; falls back to UIA/Win32):
 - browser_status {} -> detect Edge/Chrome CDP tabs on port 9222
 - browser_open_tab {"url": "https://..."} -> checks existing tabs first, opens AT MOST ONE new tab, verifies tab count
+- browser_close_tab {"url_contains": "..."} OR {"tab_id": "..."} -> closes matching CDP tab & verifies removed
 - browser_navigate {"url": "https://..."} -> navigate & verify URL/title
+- browser_find_element {"query": "Submit"} -> find DOM element by accessible name/label/role/text
+- browser_select_option {"selector": "#country", "value": "India"} -> select dropdown option & verify readback
+- browser_toggle_checkbox {"selector": "#agree", "checked": true} -> set checkbox state & verify readback
+- browser_extract_content {} -> extract readable title, URL, headings, links, and body text
 - browser_inspect {} -> read URL, title, text preview & interactive DOM elements
 - browser_inspect_form {} -> enumerate ALL form fields (incl. below fold), labels, options, required flags & validation errors
 - browser_fill_form {"fields": [{"selector": "#name", "value": "Ada"}]} -> batch fill + readback verification + conditional field detection
@@ -127,10 +132,16 @@ Information (real zero-cost tools — NEVER guess live facts!):
 - fetch_page {"url": "https://..."} -> fetch & extract readable page text (distinct from snippets)
 - get_current_time {}
 
-Files (safe read-only, blocks credentials):
+Files (direct OS filesystem APIs — NEVER drag files in Explorer!):
 - list_directory {"path": "Downloads"}
 - search_files {"path": "Documents", "query": "report"}
 - read_file {"path": "Documents/notes.txt"}
+- get_file_metadata {"path": "Downloads/report.pdf"} -> size, extension, modified time, readonly
+- create_folder {"path": "Documents/Archive"} -> creates dir & verifies
+- copy_file {"source": "...", "destination": "...", "overwrite": false} -> copies & verifies byte size
+- move_file {"source": "...", "destination": "...", "overwrite": false} -> moves & verifies src removed + dst exists
+- rename_file {"source": "...", "new_name": "final.pdf"} -> safe in-place rename
+- open_file {"path": "Documents/notes.txt"} -> opens non-executable file with default handler
 
 Response JSON format (NO markdown fences):
 When you need a tool:
@@ -184,6 +195,13 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
             }
             PermissionLevel::LowRisk
         }
+        "copy_file" | "move_file" => {
+            if call.arguments.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false) {
+                PermissionLevel::ConfirmRequired
+            } else {
+                PermissionLevel::LowRisk
+            }
+        }
         "open_application" => {
             let app = call.arguments.get("app").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(app)
@@ -197,7 +215,12 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
     match call.name.as_str() {
         "browser_status"
         | "browser_open_tab"
+        | "browser_close_tab"
         | "browser_navigate"
+        | "browser_find_element"
+        | "browser_select_option"
+        | "browser_toggle_checkbox"
+        | "browser_extract_content"
         | "browser_inspect"
         | "browser_inspect_form"
         | "browser_fill_form"
@@ -818,6 +841,52 @@ pub fn execute_tool_with_opts(
                 if ok { Ok((s, verified, vec![])) } else { Err(s) }
             })
         }
+        "browser_close_tab" => {
+            let tid = args.get("tab_id").and_then(|v| v.as_str());
+            let url_c = args.get("url_contains").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            crate::browser::close_tab(tid, url_c).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_find_element" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            crate::browser::find_element(q).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_select_option" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::select_option(sel, val).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_toggle_checkbox" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let chk = args.get("checked").and_then(|v| v.as_bool());
+            check_cancelled(cancel)?;
+            crate::browser::toggle_checkbox(sel, chk).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_extract_content" => crate::browser::extract_content().and_then(|v| {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            if ok { Ok((security::fence_untrusted_data("browser_content", &s), true, vec![])) } else { Err(s) }
+        }),
         "browser_drag_drop" => {
             let src = args.get("source_selector").and_then(|v| v.as_str()).unwrap_or("");
             let dst = args.get("dest_selector").and_then(|v| v.as_str()).unwrap_or("");
@@ -1023,6 +1092,40 @@ pub fn execute_tool_with_opts(
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             info_tools::read_file_preview(p).map(|s| (security::fence_untrusted_data("local_file", &s), true, vec![]))
         }
+        "get_file_metadata" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            info_tools::get_file_metadata(p).map(|s| (s, true, vec![]))
+        }
+        "create_folder" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            info_tools::create_folder(p).map(|(s, v)| (s, v, vec![]))
+        }
+        "copy_file" => {
+            let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
+            let ov = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+            check_cancelled(cancel)?;
+            info_tools::copy_file(src, dst, ov).map(|(s, v)| (s, v, vec![]))
+        }
+        "move_file" => {
+            let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
+            let ov = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+            check_cancelled(cancel)?;
+            info_tools::move_file(src, dst, ov).map(|(s, v)| (s, v, vec![]))
+        }
+        "rename_file" => {
+            let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let nn = args.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            info_tools::rename_file(src, nn).map(|(s, v)| (s, v, vec![]))
+        }
+        "open_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            info_tools::open_file(p).map(|(s, v)| (s, v, vec![]))
+        }
         other => Err(format!("Unknown tool `{other}`.")),
     })();
 
@@ -1043,7 +1146,14 @@ pub fn execute_tool_with_opts(
             items,
             elapsed_ms: start.elapsed().as_millis() as u64,
         },
-        Err(msg) => fail(msg),
+        Err(msg) => {
+            let enriched = if let Some(hint) = crate::agent::capabilities::suggest_fallback(&call.name, &msg) {
+                format!("{msg}\n[Recovery hint]: {hint}")
+            } else {
+                msg
+            };
+            fail(enriched)
+        }
     }
 }
 

@@ -181,6 +181,40 @@ def run_cmd(req: dict) -> dict:
     if cmd == "detect" or cmd == "list_tabs":
         return detect(port)
 
+    if cmd == "close_tab":
+        info = detect(port)
+        if not info.get("ok"):
+            return info
+        tabs = info.get("tabs") or []
+        want_id = (req.get("tab_id") or "").strip()
+        want_url = (req.get("url_contains") or "").strip().lower()
+        target = None
+        if want_id:
+            target = next((t for t in tabs if t.get("id") == want_id), None)
+        elif want_url:
+            target = next((t for t in tabs if want_url in (t.get("url") or "").lower()), None)
+        elif tabs:
+            target = tabs[-1]
+        if not target:
+            return {"ok": False, "method": "cdp", "error": "No matching tab found to close."}
+        tid = target["id"]
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{tid}", timeout=2.0).read()
+        except Exception as exc:
+            return {"ok": False, "method": "cdp", "error": f"Failed closing tab {tid}: {exc}"}
+        after = detect(port).get("tabs") or []
+        verified = not any(t.get("id") == tid for t in after)
+        return {
+            "ok": True,
+            "verified": verified,
+            "method": "cdp",
+            "tier": "browser_semantic",
+            "moved_physical_cursor": False,
+            "closed_tab_id": tid,
+            "closed_url": target.get("url", ""),
+            "remaining_tabs": len(after),
+        }
+
     if cmd == "open_tab":
         url = (req.get("url") or "").strip()
         if not (url.startswith("http://") or url.startswith("https://")):
@@ -710,6 +744,110 @@ def run_cmd(req: dict) -> dict:
         val = asyncio.run(_cdp_eval(ws_url, js))
         if not isinstance(val, dict):
             return {"ok": False, "method": "cdp", "error": "scroll_to_element failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "find_element":
+        query = (req.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "method": "cdp", "error": "find_element requires non-empty `query`."}
+        js = f"""(() => {{
+            const q = {json.dumps(query)}.toLowerCase();
+            function selFor(el) {{
+                if (el.id) return '#' + CSS.escape(el.id);
+                if (el.name) return `${{el.tagName.toLowerCase()}}[name="${{CSS.escape(el.name)}}"]`;
+                return el.tagName.toLowerCase();
+            }}
+            function accName(el) {{
+                if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
+                if (el.id) {{
+                    const l = document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+                    if (l && l.innerText) return l.innerText;
+                }}
+                return el.innerText || el.placeholder || el.value || el.title || el.name || '';
+            }}
+            const nodes = Array.from(document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="tab"],h1,h2,h3'));
+            const matches = [];
+            for (const el of nodes) {{
+                const name = String(accName(el) || '').trim();
+                const hay = (name + ' ' + (el.id || '') + ' ' + (el.name || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                if (!hay.includes(q)) continue;
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                const visible = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+                matches.push({{
+                    selector: selFor(el),
+                    tag: el.tagName.toLowerCase(),
+                    role: el.getAttribute('role') || el.type || el.tagName.toLowerCase(),
+                    name: name.slice(0, 80),
+                    visible,
+                    disabled: !!el.disabled,
+                    in_viewport: r.top >= 0 && r.bottom <= window.innerHeight,
+                }});
+                if (matches.length >= 12) break;
+            }}
+            return {{ok: matches.length > 0, count: matches.length, matches}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "find_element failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, "verified": bool(val.get("ok")), **val}
+
+    if cmd == "extract_content":
+        js = """(() => {
+            const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
+                .map(h => (h.innerText || '').trim()).filter(Boolean).slice(0, 15);
+            const links = Array.from(document.querySelectorAll('a[href]'))
+                .map(a => ({text: (a.innerText || '').trim().slice(0, 60), href: a.href.slice(0, 160)}))
+                .filter(l => l.text).slice(0, 15);
+            const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 3000);
+            return {url: location.href, title: document.title, headings, links, text};
+        })()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        return {"ok": True, "verified": True, "method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, "content": val}
+
+    if cmd == "select_option":
+        selector = req.get("selector") or ""
+        value = str(req.get("value") or "").strip()
+        if not selector or not value:
+            return {"ok": False, "method": "cdp", "error": "select_option requires `selector` and `value`."}
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el || el.tagName.toLowerCase() !== 'select') return {{ok: false, error: 'Select dropdown not found.'}};
+            const want = {json.dumps(value)}.toLowerCase();
+            const opts = Array.from(el.options);
+            const match = opts.find(o => o.value.toLowerCase() === want)
+                || opts.find(o => (o.text || '').trim().toLowerCase() === want)
+                || opts.find(o => (o.text || '').trim().toLowerCase().includes(want));
+            if (!match) return {{ok: false, error: 'Option not found in dropdown.'}};
+            el.value = match.value;
+            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+            el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            return {{ok: true, verified: el.value === match.value, selected_value: el.value, selected_text: (match.text || '').trim()}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "select_option failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "toggle_checkbox":
+        selector = req.get("selector") or ""
+        checked = req.get("checked")
+        if not selector:
+            return {"ok": False, "method": "cdp", "error": "toggle_checkbox requires `selector`."}
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el || el.type !== 'checkbox') return {{ok: false, error: 'Checkbox not found.'}};
+            const before = !!el.checked;
+            const want = {json.dumps(checked)} === null ? !before : !!{json.dumps(checked)};
+            el.checked = want;
+            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+            el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            const after = !!el.checked;
+            return {{ok: true, verified: after === want, before, after}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "toggle_checkbox failed."}
         return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
 
     if cmd == "element_state":

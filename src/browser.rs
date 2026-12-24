@@ -116,3 +116,31 @@ pub fn scroll_to_element(selector: Option<&str>, text: Option<&str>) -> Result<V
 pub fn element_state(selector: &str) -> Result<Value, String> {
     call(json!({"cmd": "element_state", "selector": selector}))
 }
+
+pub fn close_tab(tab_id: Option<&str>, url_contains: Option<&str>) -> Result<Value, String> {
+    call(json!({
+        "cmd": "close_tab",
+        "tab_id": tab_id.unwrap_or(""),
+        "url_contains": url_contains.unwrap_or(""),
+    }))
+}
+
+pub fn find_element(query: &str) -> Result<Value, String> {
+    call(json!({"cmd": "find_element", "query": query}))
+}
+
+pub fn extract_content() -> Result<Value, String> {
+    call(json!({"cmd": "extract_content"}))
+}
+
+pub fn select_option(selector: &str, value: &str) -> Result<Value, String> {
+    call(json!({"cmd": "select_option", "selector": selector, "value": value}))
+}
+
+pub fn toggle_checkbox(selector: &str, checked: Option<bool>) -> Result<Value, String> {
+    let mut payload = json!({"cmd": "toggle_checkbox", "selector": selector});
+    if let Some(c) = checked {
+        payload["checked"] = json!(c);
+    }
+    call(payload)
+}

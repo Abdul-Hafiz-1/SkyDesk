@@ -71,7 +71,10 @@ SYSTEM_INSTRUCTION = (
     "Use the provided tools for real desktop actions, current weather, web search, "
     "webpage reading, browser control, and file inspection. "
     "For multi-step requests, ALWAYS call `plan_task` first and update steps with `update_step` as postconditions are verified. "
-    "To open a folder (like Downloads/Documents/Desktop), ALWAYS use `open_folder` instead of double-clicking icons! "
+    "To open a folder, use `open_folder`. To CREATE/COPY/MOVE/RENAME/INSPECT files, ALWAYS use direct filesystem tools "
+    "(`create_folder`, `copy_file`, `move_file`, `rename_file`, `get_file_metadata`, `open_file`) — NEVER drag files inside File Explorer! "
+    "For browsers, use semantic CDP tools (`browser_open_tab`, `browser_close_tab`, `browser_find_element`, `browser_select_option`, `browser_toggle_checkbox`, `browser_fill_form`, `browser_upload_file`, `browser_extract_content`, `scroll_to_element`) before coordinates! "
+    "If a tool fails and returns `[Recovery hint]`, follow that alternative strategy instead of repeating the same call. "
     "To maximize, minimize, restore, or snap a window, ALWAYS call `maximize_window`, `minimize_window`, `restore_window`, or `snap_window` — "
     "NEVER press Win+Up, Win+Q, Win+S, Win+X, or Alt+Space hotkeys! "
     "CRITICAL RELIABILITY RULE: Issue AT MOST ONE desktop-changing action per turn, then STOP and wait for its tool result and fresh post-action `[Screen snapshot]` before deciding the next action! "
@@ -443,6 +446,120 @@ SKYDESK_TOOL_DECLARATIONS = [
         "name": "browser_status",
         "description": "Check if a browser exposes CDP remote debugging on port 9222.",
         "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_close_tab",
+        "description": "Close a matching CDP browser tab by `tab_id` or `url_contains` and verify it was removed.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "tab_id": {"type": "STRING"},
+                "url_contains": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "browser_find_element",
+        "description": "Find DOM element(s) by accessible name, label, role, placeholder, or text; returns selector, visibility, and viewport flags.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "browser_select_option",
+        "description": "Select a dropdown `<select>` option by value or visible label and verify readback.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "value": {"type": "STRING"},
+            },
+            "required": ["selector", "value"],
+        },
+    },
+    {
+        "name": "browser_toggle_checkbox",
+        "description": "Set a checkbox to explicit true/false (or toggle) and verify readback.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "checked": {"type": "BOOLEAN"},
+            },
+            "required": ["selector"],
+        },
+    },
+    {
+        "name": "browser_extract_content",
+        "description": "Extract clean readable title, URL, headings, links, and body text from the active CDP tab.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "get_file_metadata",
+        "description": "Get file/folder size, extension, modified time, and readonly flag.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "create_folder",
+        "description": "Create a folder directly on disk and verify it exists (no Explorer UI needed).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "copy_file",
+        "description": "Copy a safe user file with overwrite protection and byte-size verification.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "source": {"type": "STRING"},
+                "destination": {"type": "STRING"},
+                "overwrite": {"type": "BOOLEAN"},
+            },
+            "required": ["source", "destination"],
+        },
+    },
+    {
+        "name": "move_file",
+        "description": "Move a safe user file (atomic or cross-volume copy+verify+remove) with overwrite protection.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "source": {"type": "STRING"},
+                "destination": {"type": "STRING"},
+                "overwrite": {"type": "BOOLEAN"},
+            },
+            "required": ["source", "destination"],
+        },
+    },
+    {
+        "name": "rename_file",
+        "description": "Rename a file or folder inside its current directory with overwrite protection.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "source": {"type": "STRING"},
+                "new_name": {"type": "STRING"},
+            },
+            "required": ["source", "new_name"],
+        },
+    },
+    {
+        "name": "open_file",
+        "description": "Open a safe non-executable user file with its default Windows application.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"path": {"type": "STRING"}},
+            "required": ["path"],
+        },
     },
     {
         "name": "browser_open_tab",
