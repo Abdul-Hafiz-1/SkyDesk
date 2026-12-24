@@ -1545,15 +1545,15 @@ mod imp {
         }
     }
 
-    /// Finds an existing visible top-level window matching `app_query` by process image name first,
-    /// then by title substring (skipping SkyDesk overlays and WS_EX_TOOLWINDOW helpers).
-    pub fn find_existing_app_window(app_query: &str) -> Option<(isize, String, WindowState)> {
+    /// Returns ALL visible top-level windows matching `app_query` by process image name or title
+    /// (excluding SkyDesk overlays and WS_EX_TOOLWINDOW utility helpers).
+    pub fn list_app_windows(app_query: &str) -> Vec<(isize, String, WindowState)> {
         let tokens = canonical_app_tokens(app_query);
         if tokens.iter().all(|t| t.is_empty()) {
-            return None;
+            return Vec::new();
         }
-        let mut by_proc: Option<(isize, String, WindowState)> = None;
-        let mut by_title: Option<(isize, String, WindowState)> = None;
+        let mut by_proc = Vec::new();
+        let mut by_title = Vec::new();
         for (hraw, title) in list_open_windows() {
             let hwnd = hraw as Hwnd;
             if is_tool_window(hwnd) {
@@ -1562,15 +1562,26 @@ mod imp {
             let st = window_state_of(hwnd);
             let proc_stem = process_exe_stem(hwnd);
             if !proc_stem.is_empty() && tokens.iter().any(|tok| proc_stem == *tok) {
-                by_proc = Some((hraw, title, st));
-                break;
-            }
-            let tl = title.to_lowercase();
-            if by_title.is_none() && tokens.iter().any(|tok| !tok.is_empty() && tl.contains(tok)) {
-                by_title = Some((hraw, title, st));
+                by_proc.push((hraw, title, st));
+            } else {
+                let tl = title.to_lowercase();
+                if tokens.iter().any(|tok| !tok.is_empty() && tl.contains(tok)) {
+                    by_title.push((hraw, title, st));
+                }
             }
         }
-        by_proc.or(by_title)
+        if !by_proc.is_empty() { by_proc } else { by_title }
+    }
+
+    /// Finds the best existing window for `app_query`, preferring a non-minimized visible window
+    /// over a minimized background window when multiple instances exist.
+    pub fn find_existing_app_window(app_query: &str) -> Option<(isize, String, WindowState)> {
+        let matches = list_app_windows(app_query);
+        matches
+            .iter()
+            .find(|(_, _, st)| *st != WindowState::Minimized)
+            .or_else(|| matches.first())
+            .cloned()
     }
 
     /// Activates an already-running application WITHOUT EVER altering its window state!

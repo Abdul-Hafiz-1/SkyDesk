@@ -78,11 +78,11 @@ def main() -> int:
                 time.sleep(0.2)
         assert ready, "CDP port did not come up"
 
-        # Test A: Single tab
+        # Test A: Single tab (verify exact same tab_id reused and already_open=True)
         t1 = cdp({"cmd": "open_tab", "url": url}, cdp_port)
         assert t1["ok"] and t1["verified"] and not t1["already_open"], f"T1 failed: {t1}"
         t2 = cdp({"cmd": "open_tab", "url": url}, cdp_port)
-        assert t2["ok"] and t2["already_open"] and t2["tab_count"] == t1["after_tab_count"], f"T2 dup failed: {t2}"
+        assert t2["ok"] and t2["already_open"] and t2["tab_id"] == t1["tab_id"], f"T2 dup failed: {t2}"
         print("TEST_A_SINGLE_TAB=PASS")
 
         time.sleep(0.4)

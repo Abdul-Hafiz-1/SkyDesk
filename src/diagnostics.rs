@@ -58,11 +58,12 @@ pub fn recent(limit: usize) -> Vec<DiagEvent> {
 }
 
 pub fn format_recent(limit: usize) -> String {
+    let perf = format_perf_summary();
     let items = recent(limit);
     if items.is_empty() {
-        return "(no diagnostic events yet)".to_string();
+        return format!("{perf}\n(no diagnostic events yet)");
     }
-    items
+    let body = items
         .into_iter()
         .map(|e| {
             let sod = e.timestamp_secs % 86_400;
@@ -79,7 +80,64 @@ pub fn format_recent(limit: usize) -> String {
             )
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    format!("{perf}\n────────────────────────────────────────────\n{body}")
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskPerf {
+    pub turn_id: u64,
+    pub total_ms: u64,
+    pub model_calls: u32,
+    pub est_tokens: usize,
+    pub mem_mb: f64,
+}
+
+static PERF: OnceLock<Mutex<VecDeque<TaskPerf>>> = OnceLock::new();
+
+fn perf_log() -> &'static Mutex<VecDeque<TaskPerf>> {
+    PERF.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
+}
+
+pub fn record_task_perf(turn_id: u64, total_ms: u64, model_calls: u32, est_tokens: usize, mem_mb: f64) {
+    let mut g = perf_log().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 64 {
+        g.pop_front();
+    }
+    g.push_back(TaskPerf { turn_id, total_ms, model_calls, est_tokens, mem_mb });
+}
+
+fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+pub fn perf_stats() -> (usize, u64, u64, f64, f64) {
+    let g = perf_log().lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_empty() {
+        return (0, 0, 0, 0.0, 0.0);
+    }
+    let mut durs: Vec<u64> = g.iter().map(|p| p.total_ms).collect();
+    durs.sort_unstable();
+    let median = percentile_sorted(&durs, 0.50);
+    let p95 = percentile_sorted(&durs, 0.95);
+    let avg_calls = g.iter().map(|p| p.model_calls as f64).sum::<f64>() / g.len() as f64;
+    let last_mem = g.back().map(|p| p.mem_mb).unwrap_or(0.0);
+    (g.len(), median, p95, avg_calls, last_mem)
+}
+
+pub fn format_perf_summary() -> String {
+    let (n, med, p95, avg_calls, mem) = perf_stats();
+    if n == 0 {
+        return format!("PERF: no completed tasks yet · mem={:.1} MB", crate::win::process_memory_mb());
+    }
+    format!(
+        "PERF ({n} task{}): median={med}ms · p95={p95}ms · avg_model_calls={avg_calls:.1} · mem={mem:.1} MB",
+        if n == 1 { "" } else { "s" }
+    )
 }
 
 #[cfg(test)]
@@ -95,5 +153,10 @@ mod tests {
         assert!(!found.ok);
         assert!(!found.detail.contains("secret_token"));
         assert!(found.detail.contains("gsk_[REDACTED]"));
+
+        record_task_perf(tid, 120, 1, 400, 32.0);
+        record_task_perf(tid + 1, 200, 2, 420, 32.5);
+        let (n, med, p95, _avg, _mem) = perf_stats();
+        assert!(n >= 2 && p95 >= med);
     }
 }

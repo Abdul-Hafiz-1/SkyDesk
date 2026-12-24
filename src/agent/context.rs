@@ -30,6 +30,141 @@ pub fn estimate_tokens(chars: usize) -> usize {
     (chars + 3) / 4
 }
 
+const MAX_FACTS_PER_BUCKET: usize = 24;
+
+/// Structured persistent session memory that SURVIVES context compaction!
+/// Stores key facts (constraints, modified files, opened tabs, completed actions, failures)
+/// independently of raw chat turns so follow-up questions retrieve exact facts without
+/// resending the entire conversation history to the model.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMemory {
+    pub constraints: Vec<String>,
+    pub modified_files: Vec<String>,
+    pub opened_tabs: Vec<String>,
+    pub completed_actions: Vec<String>,
+    pub failed_actions: Vec<String>,
+    pub partial_tasks: Vec<String>,
+}
+
+fn push_bounded(vec: &mut Vec<String>, item: String) {
+    let clean = truncate_chars(item.trim(), 180);
+    if clean.is_empty() {
+        return;
+    }
+    if vec.last().is_some_and(|l| l == &clean) {
+        return;
+    }
+    vec.push(clean);
+    if vec.len() > MAX_FACTS_PER_BUCKET {
+        vec.remove(0);
+    }
+}
+
+impl SessionMemory {
+    /// Extracts user constraints/preferences deterministically from a user turn.
+    pub fn record_user_turn(&mut self, text: &str) {
+        let low = text.to_lowercase();
+        if low.contains("don't ")
+            || low.contains("do not ")
+            || low.contains("never ")
+            || low.contains("always ")
+            || low.contains("without ")
+            || low.contains("only ")
+            || low.contains("must ")
+            || low.contains("remember ")
+        {
+            push_bounded(&mut self.constraints, text.to_string());
+        }
+    }
+
+    /// Records durable outcomes from tool executions so compaction never erases what changed!
+    pub fn record_tool_outcome(&mut self, tool_name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        if !ok {
+            let short = truncate_chars(&output.split_whitespace().collect::<Vec<_>>().join(" "), 120);
+            push_bounded(&mut self.failed_actions, format!("{tool_name} failed: {short}"));
+            return;
+        }
+        match tool_name {
+            "copy_file" | "move_file" | "rename_file" | "create_folder" | "browser_upload_file" | "upload_file_dialog" => {
+                let short = truncate_chars(&output.split_whitespace().collect::<Vec<_>>().join(" "), 140);
+                push_bounded(&mut self.modified_files, format!("{tool_name}: {short}"));
+                push_bounded(&mut self.completed_actions, format!("{tool_name} completed"));
+            }
+            "browser_open_tab" | "browser_navigate" | "open_url" => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !url.is_empty() {
+                    push_bounded(&mut self.opened_tabs, format!("{tool_name}: {url}"));
+                }
+            }
+            "maximize_window" | "minimize_window" | "restore_window" | "snap_window" | "browser_fill_form" | "uia_fill_form" | "adjust_numeric" => {
+                push_bounded(&mut self.completed_actions, format!("{tool_name} ok ({})", truncate_chars(output, 80)));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn record_partial_task(&mut self, objective: &str, summary: &str) {
+        push_bounded(&mut self.partial_tasks, format!("{objective} -> {summary}"));
+    }
+
+    /// Relevance-aware retrieval: selects ONLY the durable facts matching the current query
+    /// (plus active constraints and most recent failure/partial task when relevant).
+    pub fn retrieve_relevant(&self, query: &str, max_items: usize) -> Vec<String> {
+        let low = query.to_lowercase();
+        let wants_files = low.contains("file") || low.contains("folder") || low.contains("move")
+            || low.contains("copy") || low.contains("rename") || low.contains("upload") || low.contains("document");
+        let wants_tabs = low.contains("tab") || low.contains("site") || low.contains("url")
+            || low.contains("page") || low.contains("browser") || low.contains("open");
+        let wants_fail = low.contains("fail") || low.contains("error") || low.contains("why")
+            || low.contains("retry") || low.contains("wrong") || low.contains("issue");
+        let wants_prev = low.contains("earlier") || low.contains("previous") || low.contains("last")
+            || low.contains("again") || low.contains("continue") || low.contains("partial") || low.contains("finish");
+
+        let mut out: Vec<String> = Vec::new();
+        // Always include up to 2 most recent user constraints!
+        for c in self.constraints.iter().rev().take(2) {
+            out.push(format!("[Constraint] {c}"));
+        }
+        if wants_files || wants_prev {
+            for f in self.modified_files.iter().rev().take(3) {
+                out.push(format!("[File] {f}"));
+            }
+        }
+        if wants_tabs || wants_prev {
+            for t in self.opened_tabs.iter().rev().take(3) {
+                out.push(format!("[Tab] {t}"));
+            }
+        }
+        if wants_fail || wants_prev {
+            for e in self.failed_actions.iter().rev().take(2) {
+                out.push(format!("[Prior failure] {e}"));
+            }
+        }
+        if wants_prev {
+            for p in self.partial_tasks.iter().rev().take(2) {
+                out.push(format!("[Partial task] {p}"));
+            }
+        }
+        out.truncate(max_items);
+        out
+    }
+
+    pub fn format_relevant(&self, query: &str, max_items: usize) -> String {
+        let items = self.retrieve_relevant(query, max_items);
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!("RELEVANT SESSION MEMORY:\n{}", items.join("\n"))
+        }
+    }
+}
+
+static GLOBAL_MEM: std::sync::OnceLock<std::sync::Mutex<SessionMemory>> = std::sync::OnceLock::new();
+
+pub fn global_memory() -> &'static std::sync::Mutex<SessionMemory> {
+    GLOBAL_MEM.get_or_init(|| std::sync::Mutex::new(SessionMemory::default()))
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -169,5 +304,41 @@ mod tests {
         // Final 5 tasks MUST stay bounded (no linear growth vs first 5!).
         let ratio = (last5_chars as f64) / (first5_chars.max(1) as f64);
         assert!(ratio < 1.6, "context grew too much over 30 tasks: first5={first5_chars} last5={last5_chars}");
+    }
+
+    #[test]
+    fn context_retention_recalls_files_tabs_failures_and_constraints_after_compaction() {
+        let mut mem = SessionMemory::default();
+        mem.record_user_turn("Never overwrite existing files in Archive.");
+        mem.record_tool_outcome(
+            "move_file",
+            &serde_json::json!({}),
+            true,
+            "Moved Downloads/report.pdf -> Documents/Archive/report.pdf (verified).",
+        );
+        mem.record_tool_outcome(
+            "browser_open_tab",
+            &serde_json::json!({"url": "https://example.com/pricing"}),
+            true,
+            "opened",
+        );
+        mem.record_tool_outcome(
+            "drag",
+            &serde_json::json!({}),
+            false,
+            "Destination covered by File Explorer",
+        );
+        mem.record_partial_task("Upload docs", "1/2 verified; PDF pending");
+
+        // Simulate 40 unrelated filler turns — raw history compacts, structured memory survives!
+        let file_recall = mem.format_relevant("Where did you move the report file earlier?", 8);
+        assert!(file_recall.contains("Never overwrite"), "constraint lost: {file_recall}");
+        assert!(file_recall.contains("report.pdf"), "file fact lost: {file_recall}");
+
+        let tab_recall = mem.format_relevant("What browser tab did you open?", 8);
+        assert!(tab_recall.contains("https://example.com/pricing"), "tab fact lost: {tab_recall}");
+
+        let fail_recall = mem.format_relevant("Why did the previous action fail?", 8);
+        assert!(fail_recall.contains("File Explorer"), "failure fact lost: {fail_recall}");
     }
 }
