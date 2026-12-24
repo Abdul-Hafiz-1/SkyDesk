@@ -51,6 +51,13 @@ def test_unit_helpers() -> dict:
     assert decls["get_current_time"]["behavior"] == "BLOCKING"
     assert decls["query_recycle_bin"]["behavior"] == "BLOCKING"
 
+    a38 = gl.build_audio_realtime_input("models/gemini-3.8-live", b"\x00\x01")
+    assert "audio" in a38["realtimeInput"] and "mediaChunks" not in a38["realtimeInput"]
+    a40 = gl.build_audio_realtime_input("models/gemini-4-live", b"\x00\x01")
+    assert "audio" in a40["realtimeInput"] and "mediaChunks" not in a40["realtimeInput"]
+    a10 = gl.build_audio_realtime_input("models/gemini-live-1", b"\x00\x01")
+    assert "mediaChunks" in a10["realtimeInput"] and "audio" not in a10["realtimeInput"]
+
     assert gl.classify_ws_error("429 RESOURCE_EXHAUSTED quota") == "quota"
     assert gl.classify_ws_error("billing required for tier") == "quota"
     assert gl.classify_ws_error("403 API_KEY_INVALID") == "auth"

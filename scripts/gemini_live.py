@@ -93,7 +93,7 @@ OUTPUT_SAMPLE_RATE = 24000
 CHUNK_FRAMES = 800  # 50 ms @ 16 kHz (halved from 100 ms for lower framing latency)
 LOCAL_HANGOVER_SECS = 0.40  # 400 ms (reduced from 1.25 s — saves 850 ms every turn!)
 SERVER_SILENCE_DURATION_MS = 500
-SERVER_PREFIX_PADDING_MS = 30
+SERVER_PREFIX_PADDING_MS = 120
 DEFAULT_MAX_SESSION_MINUTES = 60
 MAX_RECONNECT_ATTEMPTS = 3
 
@@ -1211,6 +1211,20 @@ def _build_declarations_for_model(model: str) -> list[dict]:
     return out
 
 
+def build_audio_realtime_input(model: str, chunk: bytes, sample_rate: int = INPUT_SAMPLE_RATE) -> dict:
+    """Formats live PCM audio chunks for the exact wire schema each Gemini Live model accepts.
+    Verified live (2026-12-24):
+      - models/gemini-3.8-live & models/gemini-4-live require `realtimeInput.audio`
+        (`mediaChunks` is silently ignored with zero response!).
+      - models/gemini-live-1 uses `realtimeInput.mediaChunks`.
+    """
+    b64 = base64.b64encode(chunk).decode("ascii")
+    mime = f"audio/pcm;rate={sample_rate}"
+    if model in ("models/gemini-3.8-live", "models/gemini-4-live"):
+        return {"realtimeInput": {"audio": {"mimeType": mime, "data": b64}}}
+    return {"realtimeInput": {"mediaChunks": [{"mimeType": mime, "data": b64}]}}
+
+
 def build_setup_payload(resume_handle: str | None = None, include_vad: bool = True) -> dict:
     gen_cfg: dict = {
         "responseModalities": ["AUDIO"],
@@ -1687,11 +1701,7 @@ class GeminiLiveWorker:
                     if not was_active and self._pre_roll_chunk is not None:
                         pre = self._pre_roll_chunk
                         self._pre_roll_chunk = None
-                        await self._ws_send({
-                            "realtimeInput": {
-                                "mediaChunks": [{"mimeType": f"audio/pcm;rate={INPUT_SAMPLE_RATE}", "data": base64.b64encode(pre).decode("ascii")}]
-                            }
-                        })
+                        await self._ws_send(build_audio_realtime_input(PINNED_MODEL, pre, INPUT_SAMPLE_RATE))
                 elif not self._speech_active:
                     self._pre_roll_chunk = chunk
                     continue
@@ -1704,17 +1714,7 @@ class GeminiLiveWorker:
                     emit({"event": "latency", "stage": "local_vad_end", "vad_end_ms": vad_ms})
                     await self._ws_send({"realtimeInput": {"audioStreamEnd": True}})
                     continue
-                msg = {
-                    "realtimeInput": {
-                        "mediaChunks": [
-                            {
-                                "mimeType": f"audio/pcm;rate={INPUT_SAMPLE_RATE}",
-                                "data": base64.b64encode(chunk).decode("ascii"),
-                            }
-                        ]
-                    }
-                }
-                await self._ws_send(msg)
+                await self._ws_send(build_audio_realtime_input(PINNED_MODEL, chunk, INPUT_SAMPLE_RATE))
 
         async def recv_server():
             try:
