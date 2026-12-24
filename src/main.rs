@@ -6,6 +6,7 @@ mod app_registry;
 mod browser;
 mod conversation;
 mod cursor_overlay;
+mod desktop_state;
 mod diagnostics;
 mod engine;
 mod gemini_live;
@@ -109,6 +110,41 @@ fn maybe_run_probe() -> bool {
         let _ = std::fs::write(out_path, serde_json::to_string_pretty(&payload).unwrap_or_default());
         return true;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-open-app") {
+        // Usage: skydesk.exe --probe-open-app <app_query> <out.json>
+        let app_q = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let out_path = args.get(3).map(|s| s.as_str()).unwrap_or("probe_open_app.json");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let res = {
+            let mut reg = app_registry::ApplicationRegistry::load_or_build();
+            reg.open_app(app_q, &cancel)
+        };
+        let _ = std::fs::write(out_path, serde_json::to_string_pretty(&res).unwrap_or_default());
+        return true;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-dialog") {
+        // Usage: skydesk.exe --probe-dialog <out.json> [title_filter] [click_button]
+        let out_path = args.get(2).map(|s| s.as_str()).unwrap_or("probe_dialog.json");
+        let title_filter = args.get(3).map(|s| s.as_str()).filter(|s| !s.is_empty());
+        let click_btn = args.get(4).map(|s| s.as_str()).filter(|s| !s.is_empty());
+        #[cfg(windows)]
+        let payload = {
+            let dlgs = win::inspect_dialogs(None, title_filter);
+            let click_res = if let (Some(btn), Some(d)) = (click_btn, dlgs.first()) {
+                match win::click_dialog_button(d.hwnd, btn) {
+                    Ok((msg, ver)) => serde_json::json!({"ok": true, "verified": ver, "message": msg}),
+                    Err(e) => serde_json::json!({"ok": false, "verified": false, "error": e}),
+                }
+            } else {
+                serde_json::Value::Null
+            };
+            serde_json::json!({"ok": true, "dialogs": dlgs, "click_result": click_res})
+        };
+        #[cfg(not(windows))]
+        let payload = serde_json::json!({"ok": false, "error": "windows only"});
+        let _ = std::fs::write(out_path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return true;
+    }
     false
 }
 
@@ -117,6 +153,7 @@ fn main() {
     if maybe_run_probe() {
         return;
     }
+    desktop_state::start_event_monitor();
     let screenshot = parse_screenshot_arg();
     let shot_mode = screenshot.is_some();
 
@@ -133,7 +170,7 @@ fn main() {
 
     if shot_mode {
         let scenario = std::env::var("SKYDESK_SHOT_SCENARIO").unwrap_or_default();
-        let (w, h) = if scenario == "compact" || scenario == "compact_working" {
+        let (w, h) = if scenario.starts_with("compact") {
             (ui::COMPACT_W, ui::COMPACT_H)
         } else {
             (ui::WINDOW_W, ui::WINDOW_H)

@@ -9,6 +9,161 @@
 
 use serde::{Deserialize, Serialize};
 
+// ---------------------------------------------------------------------------
+// Incremental Streaming Intent State Machine (zero extra LLM calls!)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentCompleteness {
+    Empty,
+    Partial,
+    Actionable,
+    Ambiguous,
+    Risky,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalIntent {
+    pub revision: u64,
+    pub raw_transcript: String,
+    pub application: Option<String>,
+    pub action: Option<String>, // "open_app" | "activate_app" | "snap_window" | "search" | "window_state"
+    pub target: Option<String>,
+    pub query: Option<String>,
+    pub constraints: Vec<String>,
+    pub confidence: f32,
+    pub completeness: IntentCompleteness,
+    /// True once safe early preparation (e.g. resolving/launching app) ran for this revision.
+    pub prep_dispatched_for_app: Option<String>,
+}
+
+impl Default for IncrementalIntent {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            raw_transcript: String::new(),
+            application: None,
+            action: None,
+            target: None,
+            query: None,
+            constraints: Vec::new(),
+            confidence: 0.0,
+            completeness: IntentCompleteness::Empty,
+            prep_dispatched_for_app: None,
+        }
+    }
+}
+
+impl IncrementalIntent {
+    pub fn reset(&mut self) {
+        let rev = self.revision + 1;
+        *self = Self { revision: rev, ..Default::default() };
+    }
+
+    /// Updates provisional intent state as partial speech fragments arrive.
+    /// Returns `Some(app_query)` ONLY when a high-confidence, reversible, safe app launch
+    /// becomes ready AND hasn't already been dispatched for this utterance!
+    pub fn update_partial(&mut self, full_transcript: &str) -> Option<String> {
+        let clean = strip_politeness(full_transcript);
+        if clean.is_empty() {
+            return None;
+        }
+        self.revision += 1;
+        self.raw_transcript = clean.clone();
+
+        // Never pre-dispatch on destructive/risky language!
+        if crate::security::classify_command_risk(&clean) == crate::security::PermissionLevel::ConfirmRequired
+            || crate::security::is_consequential_action(&clean)
+        {
+            self.completeness = IntentCompleteness::Risky;
+            self.confidence = 0.0;
+            return None;
+        }
+
+        let low = clean.to_lowercase();
+
+        // Detect trailing "and ..." / "and then ..." provisional app-launch trigger
+        // e.g. "Open OBS Studio and then..." -> can already resolve/launch OBS Studio safely!
+        for p in ["open ", "launch ", "start "] {
+            if let Some(after) = low.strip_prefix(p) {
+                let body = clean[p.len()..].trim();
+                let mut app_part = body;
+                let mut rem_part: Option<&str> = None;
+                for sep in [" and then ", ", then ", " then ", " and "] {
+                    if let Some(idx) = after.find(sep) {
+                        app_part = body[..idx].trim();
+                        let r = body[idx + sep.len()..].trim();
+                        if !r.is_empty() {
+                            rem_part = Some(r);
+                        }
+                        break;
+                    }
+                }
+                // Wait until at least a complete connector or finished word phrase exists
+                // (avoid firing on bare "open o" mid-syllable!).
+                let alow = app_part.to_lowercase();
+                let skip = alow.starts_with("http")
+                    || alow.starts_with("folder ")
+                    || alow.starts_with("file ")
+                    || alow.contains("new tab")
+                    || alow.contains(".com")
+                    || alow.contains(".org")
+                    || app_part.split_whitespace().count() > 5;
+                if !skip && app_part.len() >= 3 {
+                    self.application = Some(app_part.to_string());
+                    self.action = Some("open_app".into());
+                    self.query = rem_part.map(|s| s.to_string());
+                    let has_connector = rem_part.is_some()
+                        || after.ends_with(" and")
+                        || after.ends_with(" and then")
+                        || after.ends_with(" then");
+                    if has_connector {
+                        self.confidence = 0.90;
+                        self.completeness = IntentCompleteness::Actionable;
+                        let key = alow.trim().to_string();
+                        if self.prep_dispatched_for_app.as_deref() != Some(key.as_str()) {
+                            self.prep_dispatched_for_app = Some(key);
+                            return Some(app_part.to_string());
+                        }
+                    } else {
+                        self.confidence = 0.72;
+                        self.completeness = IntentCompleteness::Partial;
+                    }
+                    return None;
+                }
+            }
+        }
+
+        // Fallback to fast intent recognizer
+        match recognize_fast_intent(&clean) {
+            FastIntent::SnapWindow { title, position, confidence } => {
+                self.action = Some("snap_window".into());
+                self.application = title;
+                self.target = Some(position);
+                self.confidence = confidence;
+                self.completeness = IntentCompleteness::Actionable;
+            }
+            FastIntent::ActivateApp { app_query, confidence } => {
+                self.action = Some("activate_app".into());
+                self.application = Some(app_query);
+                self.confidence = confidence;
+                self.completeness = IntentCompleteness::Actionable;
+            }
+            FastIntent::WindowState { title, action, confidence } => {
+                self.action = Some(action.into());
+                self.application = title;
+                self.confidence = confidence;
+                self.completeness = IntentCompleteness::Actionable;
+            }
+            _ => {
+                self.completeness = IntentCompleteness::Partial;
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
@@ -421,5 +576,25 @@ mod tests {
         assert_eq!(classify_failure("Window handle 123 is no longer valid"), FailureCategory::WindowClosed);
         assert_eq!(classify_failure("No response (timed out)"), FailureCategory::Timeout);
         assert_eq!(classify_failure("target not found in UIA"), FailureCategory::TargetNotFound);
+    }
+
+    #[test]
+    fn test_a_incremental_intent_prep_fires_once_and_updates_without_relaunch() {
+        let mut inc = IncrementalIntent::default();
+        // Mid-word incomplete phrase does NOT fire prematurely.
+        assert_eq!(inc.update_partial("Open"), None);
+        assert_eq!(inc.update_partial("Open OBS Studio"), None);
+        // Once connector arrives, safe app-prep fires IMMEDIATELY before sentence finishes!
+        assert_eq!(inc.update_partial("Open OBS Studio and then"), Some("OBS Studio".into()));
+        let rev_after_prep = inc.revision;
+        // Continuation updates query & revision WITHOUT firing a duplicate launch!
+        assert_eq!(inc.update_partial("Open OBS Studio and then open the recording settings"), None);
+        assert!(inc.revision > rev_after_prep);
+        assert_eq!(inc.query.as_deref(), Some("open the recording settings"));
+
+        // Risky partial utterance NEVER pre-dispatches!
+        let mut risky = IncrementalIntent::default();
+        assert_eq!(risky.update_partial("Open PowerShell and delete all files"), None);
+        assert_eq!(risky.completeness, IntentCompleteness::Risky);
     }
 }

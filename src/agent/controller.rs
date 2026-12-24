@@ -16,6 +16,32 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Created,
+    Understanding,
+    Ready,
+    Executing,
+    WaitingForEnvironment,
+    Recovering,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionState {
+    Planned,
+    Running,
+    Completed,
+    Verified,
+    Interrupted,
+    Failed,
+    RecoveryRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerificationState {
     Verified,
     Unverified,
@@ -103,6 +129,11 @@ struct ControllerState {
     recent_sigs: Vec<String>,
     /// Consecutive unchanged observations on the same action signature.
     unchanged_streak: u32,
+    /// Per-signature failure circuit breaker: `(signature, fail_count, last_failed_at)`.
+    /// Stops repeating identical failed operations (e.g. broken OBS launch) without poisoning
+    /// unrelated requests!
+    failure_breakers: Vec<(String, u32, Instant)>,
+    task_state: Option<TaskState>,
 }
 
 pub struct DesktopActionController {
@@ -170,6 +201,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "open_application"
             | "application_open"
             | "application_activate"
+            | "dismiss_dialog"
             | "open_folder"
             | "maximize_window"
             | "minimize_window"
@@ -336,6 +368,26 @@ impl DesktopActionController {
             };
         }
 
+        // Per-signature circuit breaker: block repeating an identical failing operation >= 2x within 30s
+        // (does NOT affect unrelated apps/tools!).
+        let now_cb = Instant::now();
+        g.failure_breakers.retain(|(_, _, t)| now_cb.duration_since(*t).as_secs() < 30);
+        if let Some((_, count, _)) = g.failure_breakers.iter().find(|(s, _, _)| s == &sig) {
+            if *count >= 2 {
+                diagnostics::record(
+                    exec_id,
+                    "ctrl_circuit_breaker",
+                    false,
+                    format!("{tool_name} circuit open after {count} identical failures"),
+                );
+                return Admission::RejectDuplicate {
+                    reason: format!(
+                        "Circuit breaker stopped repeated `{tool_name}` after {count} identical failed attempts. Change parameters or try a different strategy (unrelated actions remain available)."
+                    ),
+                };
+            }
+        }
+
         // Prevent duplicate tab/URL opens within 6 seconds unless URL changed.
         if matches!(tool_name, "open_url" | "browser_open_tab") {
             let now = Instant::now();
@@ -482,6 +534,41 @@ impl DesktopActionController {
         }
     }
 
+    /// Records a failed execution for per-signature circuit breaking (isolated to that exact signature!).
+    pub fn record_failure(&self, tool_name: &str, args: &serde_json::Value) {
+        let sig = action_signature(tool_name, args);
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((_, count, ts)) = g.failure_breakers.iter_mut().find(|(s, _, _)| s == &sig) {
+            *count += 1;
+            *ts = now;
+        } else {
+            g.failure_breakers.push((sig, 1, now));
+        }
+    }
+
+    /// Ensures the controller returns to a healthy idle state after a task ends or fails
+    /// so the NEXT independent user request ALWAYS executes without restarting SkyDesk!
+    pub fn ensure_healthy_idle(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stale) = g.active.take() {
+            diagnostics::record(
+                stale.exec_id,
+                "ctrl_health_recover",
+                false,
+                format!("Cleared stale active lock for `{}` ({}ms)", stale.tool_name, stale.started.elapsed().as_millis()),
+            );
+        }
+        g.last_observed_exec_id = g.last_observed_exec_id.max(g.last_completed_exec_id);
+        g.task_state = Some(TaskState::Completed);
+        self.global_cancel.store(false, Ordering::Relaxed);
+    }
+
+    pub fn set_task_state(&self, st: TaskState) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.task_state = Some(st);
+    }
+
     pub fn reset_for_tests(&self) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *g = ControllerState::default();
@@ -601,5 +688,32 @@ mod tests {
         }
         assert!(c.active_summary().is_none(), "lock must be released after cancel");
         assert!(matches!(c.try_admit("scroll", &json!({"direction": "down"}), true), Admission::RejectCancelled));
+    }
+
+    #[test]
+    fn test_e_circuit_breaker_and_health_recovery_isolate_failures() {
+        let c = DesktopActionController::new();
+        let bad_args = json!({"app": "broken_obs_cfg"});
+        // Fail twice identically -> circuit opens ONLY for that exact failing signature!
+        for i in 0..2 {
+            let id = match c.try_admit("application_open", &bad_args, false) {
+                Admission::Execute { exec_id } => exec_id,
+                other => panic!("attempt {i} expected Execute, got {other:?}"),
+            };
+            c.record_failure("application_open", &bad_args);
+            c.release(id, 0, false);
+        }
+        assert!(
+            matches!(c.try_admit("application_open", &bad_args, false), Admission::RejectDuplicate { .. }),
+            "circuit breaker MUST block 3rd identical failing call"
+        );
+        // Unrelated valid action STILL executes without restarting SkyDesk!
+        c.ensure_healthy_idle();
+        let good_id = match c.try_admit("application_open", &json!({"app": "Calculator"}), true) {
+            Admission::Execute { exec_id } => exec_id,
+            other => panic!("unrelated valid action must NOT be poisoned, got {other:?}"),
+        };
+        c.release(good_id, 99, true);
+        assert!(c.active_summary().is_none());
     }
 }

@@ -1850,6 +1850,195 @@ mod imp {
             .unwrap_or_default()
     }
 
+    // -------------------------------------------------------------------------
+    // Evidence-Backed Native Dialog Inspection & Safe Dismissal (zero hallucination)
+    // -------------------------------------------------------------------------
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct DialogButton {
+        pub text: String,
+        pub hwnd: isize,
+        pub enabled: bool,
+        pub rect: [i32; 4],
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct DialogSnapshot {
+        pub hwnd: isize,
+        pub pid: u32,
+        pub exe_stem: String,
+        pub class_name: String,
+        pub title: String,
+        pub body_text: String,
+        pub buttons: Vec<DialogButton>,
+    }
+
+    fn window_class_name(hwnd: Hwnd) -> String {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+        }
+    }
+
+    fn is_window_enabled(hwnd: Hwnd) -> bool {
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+        }
+        unsafe { IsWindowEnabled(hwnd) != 0 }
+    }
+
+    fn read_dialog_children(dialog: Hwnd) -> (String, Vec<DialogButton>) {
+        struct ChildCtx {
+            texts: Vec<String>,
+            buttons: Vec<DialogButton>,
+        }
+        extern "system" fn child_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+            let ctx = unsafe { &mut *(lparam as *mut ChildCtx) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let cls = window_class_name(hwnd);
+            let txt = window_title(hwnd).replace('&', "");
+            if txt.trim().is_empty() {
+                return 1;
+            }
+            if cls.eq_ignore_ascii_case("Button") {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut r) };
+                ctx.buttons.push(DialogButton {
+                    text: txt.trim().to_string(),
+                    hwnd: hwnd as isize,
+                    enabled: is_window_enabled(hwnd),
+                    rect: [r.left, r.top, r.right, r.bottom],
+                });
+            } else if cls.eq_ignore_ascii_case("Static") || cls.to_lowercase().contains("label") {
+                let clean = txt.trim().to_string();
+                if !clean.is_empty() && !ctx.texts.contains(&clean) {
+                    ctx.texts.push(clean);
+                }
+            }
+            1
+        }
+        let mut ctx = ChildCtx {
+            texts: Vec::new(),
+            buttons: Vec::new(),
+        };
+        unsafe {
+            EnumChildWindows(dialog, child_cb, &mut ctx as *mut ChildCtx as isize);
+        }
+        (ctx.texts.join("\n"), ctx.buttons)
+    }
+
+    /// Reads real, currently visible Win32 dialogs (`#32770` or modal error/prompt windows).
+    /// Returns exact title, visible body text, and verified button labels — never invents controls.
+    pub fn inspect_dialogs(pid_filter: Option<u32>, title_filter: Option<&str>) -> Vec<DialogSnapshot> {
+        let q = title_filter.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        for (hraw, title) in list_open_windows() {
+            let hwnd = hraw as Hwnd;
+            let cls = window_class_name(hwnd);
+            let (pid, exe_path) = process_exe_path_and_pid(hwnd);
+            if let Some(target_pid) = pid_filter {
+                if pid != target_pid {
+                    continue;
+                }
+            }
+            let is_std_dialog = cls == "#32770";
+            let tlow = title.to_lowercase();
+            let looks_error_dialog = tlow.contains("error")
+                || tlow.contains("warning")
+                || tlow.contains("crash")
+                || tlow.contains("failed")
+                || tlow.contains("safe mode")
+                || tlow.contains("not found")
+                || tlow.contains("locale");
+            if !is_std_dialog && !looks_error_dialog {
+                continue;
+            }
+            if let Some(ref needle) = q {
+                if !tlow.contains(needle) {
+                    continue;
+                }
+            }
+            let (body_text, buttons) = read_dialog_children(hwnd);
+            if !is_std_dialog && buttons.is_empty() && body_text.is_empty() {
+                continue;
+            }
+            let exe_stem = std::path::Path::new(&exe_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            out.push(DialogSnapshot {
+                hwnd: hraw,
+                pid,
+                exe_stem,
+                class_name: cls,
+                title,
+                body_text,
+                buttons,
+            });
+        }
+        out
+    }
+
+    /// Clicks a verified button inside an open native dialog using `BM_CLICK` (no physical mouse
+    /// move!) and verifies that the dialog actually disappeared. Never invents nonexistent buttons!
+    pub fn click_dialog_button(dialog_hwnd: isize, button_text: &str) -> Result<(String, bool), String> {
+        let hwnd = dialog_hwnd as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return Err("Dialog is no longer open (may have already been dismissed).".to_string());
+        }
+        let target = button_text.trim().replace('&', "").to_lowercase();
+        if target.is_empty() {
+            return Err("Specify the exact button text to click.".to_string());
+        }
+        let title = window_title(hwnd);
+        let (_body, buttons) = read_dialog_children(hwnd);
+        if buttons.is_empty() {
+            return Err(format!("Dialog “{title}” exposes no Win32 Button controls."));
+        }
+        let matched = buttons
+            .iter()
+            .find(|b| b.text.to_lowercase() == target)
+            .or_else(|| buttons.iter().find(|b| b.text.to_lowercase().contains(&target)));
+        let Some(btn) = matched else {
+            let names: Vec<&str> = buttons.iter().map(|b| b.text.as_str()).collect();
+            return Err(format!(
+                "Button “{button_text}” does not exist in dialog “{title}”. Available buttons: {}.",
+                names.join(", ")
+            ));
+        };
+        if !btn.enabled {
+            return Err(format!("Button “{}” in dialog “{title}” is disabled.", btn.text));
+        }
+        const BM_CLICK: u32 = 0x00F5;
+        unsafe {
+            PostMessageW(btn.hwnd as Hwnd, BM_CLICK, 0, 0);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsWindowVisible(hwnd) } == 0 {
+                return Ok((
+                    format!("Clicked verified button “{}” on dialog “{title}” (verified: dialog closed).", btn.text),
+                    true,
+                ));
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        Ok((
+            format!("Clicked verified button “{}” on dialog “{title}”, but dialog remained open.", btn.text),
+            false,
+        ))
+    }
+
     /// Returns detailed metadata for all usable visible top-level windows
     /// (excluding SkyDesk overlays and `WS_EX_TOOLWINDOW` helpers).
     pub fn list_windows_detailed() -> Vec<DetailedWindow> {

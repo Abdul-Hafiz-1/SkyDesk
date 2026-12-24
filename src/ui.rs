@@ -28,11 +28,53 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const WINDOW_W: f32 = 600.0;
-pub const WINDOW_H: f32 = 460.0;
-pub const COMPACT_W: f32 = 400.0;
-pub const COMPACT_H: f32 = 156.0;
+pub const WINDOW_W: f32 = 820.0;
+pub const WINDOW_H: f32 = 540.0;
+pub const COMPACT_W: f32 = 276.0;
+pub const COMPACT_H: f32 = 160.0;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(420);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavPage {
+    Home,
+    Settings,
+    About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    VoiceAudio,
+    Appearance,
+    AiModels,
+    Privacy,
+    Performance,
+    About,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 7] = [
+        Self::General,
+        Self::VoiceAudio,
+        Self::Appearance,
+        Self::AiModels,
+        Self::Privacy,
+        Self::Performance,
+        Self::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::VoiceAudio => "Voice & Audio",
+            Self::Appearance => "Appearance",
+            Self::AiModels => "AI & Models",
+            Self::Privacy => "Privacy",
+            Self::Performance => "Performance",
+            Self::About => "About",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +166,7 @@ pub struct SkyDeskApp {
     live_tool_tx: Sender<LiveToolMsg>,
     live_tool_rx: Receiver<LiveToolMsg>,
     live_in_buf: String,
+    live_intent: agent::intent_engine::IncrementalIntent,
     live_out_buf: String,
     screen_sched: ScreenScheduler,
     screen_hint_tx: Sender<(String, String)>,
@@ -155,6 +198,10 @@ pub struct SkyDeskApp {
     engine_rx: Receiver<EngineMsg>,
 
     show_settings: bool,
+    nav_page: NavPage,
+    settings_section: SettingsSection,
+    orb_ctrl: OrbController,
+    shot_orb_override: Option<OrbState>,
     compact_hud: bool,
     ai_speed_status: Option<String>,
     menu: Option<MenuKind>,
@@ -232,6 +279,7 @@ impl SkyDeskApp {
             live_tool_tx,
             live_tool_rx,
             live_in_buf: String::new(),
+            live_intent: agent::intent_engine::IncrementalIntent::default(),
             live_out_buf: String::new(),
             screen_sched: ScreenScheduler::default(),
             screen_hint_tx,
@@ -260,6 +308,10 @@ impl SkyDeskApp {
             engine_tx,
             engine_rx,
             show_settings: false,
+            nav_page: NavPage::Home,
+            settings_section: SettingsSection::General,
+            orb_ctrl: OrbController::default(),
+            shot_orb_override: None,
             compact_hud: !is_shot,
             ai_speed_status: None,
             menu: None,
@@ -293,37 +345,68 @@ impl SkyDeskApp {
                 self.next_task_id += 1;
                 self.tasks.push(TaskRecord {
                     id,
-                    title: "Open Notepad and type a short status note".to_string(),
-                    prompt: "open notepad and type Status: all systems ready".to_string(),
+                    title: "Opening OBS Studio".to_string(),
+                    prompt: "Open OBS Studio and start recording.".to_string(),
                     status: TaskStatus::Working,
                     time: now_label(),
                     log: vec![
-                        "• Hiding the composer so keys land on the app underneath…".to_string(),
-                        "• Launching notepad…".to_string(),
+                        "Resolving application: OBS Studio...".to_string(),
+                        "Launching OBS Studio (bin\\64bit)...".to_string(),
+                        "Verifying main window...".to_string(),
                     ],
                     notes: vec![],
                 });
                 self.selected_task = self.tasks.len() - 1;
                 self.working = Some(id);
                 self.working_since = Some(Instant::now());
-                self.draft = "open notepad and type Status: all systems ready".to_string();
-                self.last_submit = Some(Instant::now());
-                self.set_activity(ActivityKind::Info, "Working on task — keys are going to the app underneath.");
+                self.draft = String::new();
+                self.task_ledger = agent::ledger::TaskLedger::new("Open OBS Studio and start recording.");
+                let s1 = self.task_ledger.add_step("Resolving application: OBS Studio...", "found", PermissionLevel::LowRisk);
+                let s2 = self.task_ledger.add_step("Launching OBS Studio...", "verified", PermissionLevel::LowRisk);
+                let s3 = self.task_ledger.add_step("Starting recording...", "recording", PermissionLevel::LowRisk);
+                let _s4 = self.task_ledger.add_step("Recording started successfully!", "confirmed", PermissionLevel::LowRisk);
+                self.task_ledger.record_step_outcome(s1, true, true, "obs64.exe", "exact");
+                self.task_ledger.record_step_outcome(s2, true, true, "OBS 33.0.1", "verified");
+                self.task_ledger.mark_executing(s3);
+                self.shot_orb_override = Some(OrbState::Working);
+                self.set_activity(ActivityKind::Info, "Working on step 3 of 4...");
             }
             "listening" => {
                 self.voice_state = VoiceState::Listening;
                 self.voice_started_at = Some(Instant::now());
                 self.set_activity(ActivityKind::Info, "Listening — say a command such as “open notepad”.");
             }
-            "settings" => self.show_settings = true,
+            "settings" => {
+                self.show_settings = true;
+                self.nav_page = NavPage::Settings;
+                self.settings_section = SettingsSection::General;
+            }
+            "settings_ai" => {
+                self.show_settings = true;
+                self.nav_page = NavPage::Settings;
+                self.settings_section = SettingsSection::AiModels;
+            }
+            "about" => {
+                self.nav_page = NavPage::About;
+            }
             "caption" => {
                 self.live_caption = Some("Hello everyone — I'll be right back in five minutes.".to_string());
                 self.live_caption_sender = "Screen Message".to_string();
             }
             "compact" => {
                 self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Idle);
+            }
+            "compact_listening" => {
+                self.compact_hud = true;
                 self.voice_state = VoiceState::Listening;
                 self.voice_started_at = Some(Instant::now());
+                self.shot_orb_override = Some(OrbState::Listening);
+            }
+            "compact_understanding" => {
+                self.compact_hud = true;
+                self.live_in_buf = "Open OBS Studio and...".to_string();
+                self.shot_orb_override = Some(OrbState::Understanding);
             }
             "compact_working" => {
                 self.compact_hud = true;
@@ -331,8 +414,8 @@ impl SkyDeskApp {
                 self.next_task_id += 1;
                 self.tasks.push(TaskRecord {
                     id,
-                    title: "Create four Chrome windows".to_string(),
-                    prompt: "create four chrome windows".to_string(),
+                    title: "Opening OBS Studio".to_string(),
+                    prompt: "open OBS Studio and start recording".to_string(),
                     status: TaskStatus::Working,
                     time: now_label(),
                     log: vec![],
@@ -341,6 +424,19 @@ impl SkyDeskApp {
                 self.selected_task = self.tasks.len() - 1;
                 self.working = Some(id);
                 self.working_since = Some(Instant::now());
+                self.shot_orb_override = Some(OrbState::Working);
+            }
+            "compact_speaking" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Speaking);
+            }
+            "compact_success" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Success);
+            }
+            "compact_error" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Error);
             }
             "menu" => self.menu = Some(MenuKind::Main),
             "reasoning" => self.menu = Some(MenuKind::Reasoning),
@@ -1423,16 +1519,52 @@ impl SkyDeskApp {
         }
     }
 
+    fn compute_orb_state(&self) -> OrbState {
+        if let Some(ov) = self.shot_orb_override {
+            return ov;
+        }
+        if !self.live_out_buf.trim().is_empty() {
+            return OrbState::Speaking;
+        }
+        if self.working.is_some() {
+            return OrbState::Working;
+        }
+        if !self.live_in_buf.trim().is_empty() {
+            return OrbState::Understanding;
+        }
+        if matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting) {
+            return OrbState::Listening;
+        }
+        if self.activity_kind == ActivityKind::Error {
+            return OrbState::Error;
+        }
+        if self.activity_kind == ActivityKind::Success
+            && self.last_submit.map(|s| s.elapsed() < Duration::from_secs(3)).unwrap_or(false)
+        {
+            return OrbState::Success;
+        }
+        OrbState::Idle
+    }
+
     fn render_compact_hud(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
         let full = ui.max_rect();
-        // Transparent background — only the scalloped cloud-blossom orb + frosted glass pill float on screen!
+        let orb_target = self.compute_orb_state();
+        let fake_audio = if orb_target == OrbState::Speaking {
+            0.55 + 0.45 * (t * 4.5).sin().abs()
+        } else if orb_target == OrbState::Listening {
+            0.40 + 0.40 * (t * 3.2).sin().abs()
+        } else {
+            0.0
+        };
+        self.orb_ctrl.update(t, orb_target, fake_audio);
+
         let drag_resp = ui.interact(full, Id::new("compact_drag"), Sense::drag());
         if drag_resp.drag_started() && !self.is_screenshot_mode() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         let hero_rect = Rect::from_min_size(
-            Pos2::new(full.left(), full.top() + 20.0),
-            Vec2::new(full.width(), 96.0),
+            Pos2::new(full.left(), full.top() + 8.0),
+            Vec2::new(full.width(), 118.0),
         );
         ui.scope_builder(
             UiBuilder::new().max_rect(hero_rect).layout(Layout::top_down(Align::Min)),
@@ -1441,41 +1573,29 @@ impl SkyDeskApp {
                 self.pill_row(ui, ctx, t);
             },
         );
-        // Clear user-visible indicator when live screen sharing or desktop automation is active.
-        if self.screen_live_active || self.working.is_some() {
+        // Optional subtle screen-share indicator dot above the orb when live screen sharing is on.
+        if self.screen_live_active {
             let p = ui.painter().clone();
-            let badge_txt = if self.screen_live_active && self.working.is_some() {
-                "● SCREEN LIVE · AUTO"
-            } else if self.screen_live_active {
-                "● SCREEN LIVE"
-            } else {
-                "● AUTO"
-            };
+            let badge_txt = "● Screen live";
             let b_font = font_semibold(9.5);
-            let bw = text_width(&p, badge_txt, b_font.clone()) + 16.0;
+            let bw = text_width(&p, badge_txt, b_font.clone()) + 14.0;
             let badge_rect = Rect::from_center_size(
                 Pos2::new(full.center().x, full.top() + 10.0),
-                Vec2::new(bw, 17.0),
+                Vec2::new(bw, 16.0),
             );
-            let bg = if self.screen_live_active {
-                rgba(0xDC, 0x26, 0x26, 232)
-            } else {
-                rgba(0x25, 0x63, 0xEB, 230)
-            };
-            p.rect_filled(badge_rect, 8.5, bg);
+            p.rect_filled(badge_rect, 8.0, rgba(0xD1, 0x3F, 0x4B, 224));
             p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
         }
-        // Optional compact adaptive-contrast subtitle pill directly below the main pill.
-        // Samples underlying luminance L = 0.299R + 0.587G + 0.114B with ±18 hysteresis.
+        // Adaptive-contrast caption pill below the floating widget when subtitles are active.
         if let Some(text) = self.live_caption.clone() {
             let p = ui.painter().clone();
-            let font = font_prop(11.0);
-            let shown = truncate_to_width(&p, &text, font.clone(), full.width() - 46.0);
+            let font = font_prop(10.5);
+            let shown = truncate_to_width(&p, &text, font.clone(), full.width() - 32.0);
             let tw = text_width(&p, &shown, font.clone());
-            let cap_w = (tw + 26.0).clamp(80.0, full.width() - 20.0);
+            let cap_w = (tw + 22.0).clamp(72.0, full.width() - 16.0);
             let cap_rect = Rect::from_center_size(
-                Pos2::new(full.center().x, full.top() + 132.0),
-                Vec2::new(cap_w, 26.0),
+                Pos2::new(full.center().x, full.bottom() - 16.0),
+                Vec2::new(cap_w, 22.0),
             );
             if !self.is_screenshot_mode()
                 && self.last_lum_sample.map(|s| s.elapsed() > Duration::from_millis(600)).unwrap_or(true)
@@ -1484,23 +1604,21 @@ impl SkyDeskApp {
                 let sy = (cap_rect.bottom() + 4.0).round() as i32;
                 if let Some(lum) = win::sample_rect_luminance(sx.max(0), sy.max(0), cap_w as i32, 24) {
                     if lum < 110.0 {
-                        // Dark underlying bg -> light subtitle container (#F5F5F7 / #0B0B0D).
                         self.subtitle_dark_theme = false;
                     } else if lum > 146.0 {
-                        // Light underlying bg -> dark subtitle container (#121214 / #FFFFFF).
                         self.subtitle_dark_theme = true;
                     }
                 }
                 self.last_lum_sample = Some(Instant::now());
             }
             let (bg_col, fg_col, rim_col) = if self.subtitle_dark_theme {
-                (rgba(0x12, 0x12, 0x14, 236), WHITE, white_a(38))
+                (rgba(0x10, 0x16, 0x22, 234), WHITE, white_a(38))
             } else {
-                (rgba(0xF5, 0xF5, 0xF7, 244), Color32::from_rgb(0x0B, 0x0B, 0x0D), black_a(28))
+                (rgba(0xF6, 0xF9, 0xFD, 244), TEXT, black_a(24))
             };
-            p.rect_filled(cap_rect.translate(Vec2::new(0.0, 2.0)), 13.0, shadow_a(32));
-            p.rect_filled(cap_rect, 13.0, bg_col);
-            p.rect_stroke(cap_rect, 13.0, Stroke::new(1.0_f32, rim_col), StrokeKind::Inside);
+            p.rect_filled(cap_rect.translate(Vec2::new(0.0, 2.0)), 11.0, shadow_a(28));
+            p.rect_filled(cap_rect, 11.0, bg_col);
+            p.rect_stroke(cap_rect, 11.0, Stroke::new(1.0_f32, rim_col), StrokeKind::Inside);
             p.text(cap_rect.center(), Align2::CENTER_CENTER, shown, font, fg_col);
         }
     }
@@ -1510,6 +1628,16 @@ impl SkyDeskApp {
             self.render_compact_hud(ui, ctx, t);
             return;
         }
+        let orb_target = self.compute_orb_state();
+        let fake_audio = if orb_target == OrbState::Speaking {
+            0.55 + 0.45 * (t * 4.5).sin().abs()
+        } else if orb_target == OrbState::Listening {
+            0.40 + 0.40 * (t * 3.2).sin().abs()
+        } else {
+            0.0
+        };
+        self.orb_ctrl.update(t, orb_target, fake_audio);
+
         let full = ui.max_rect();
         let bg = ui.interact(full, Id::new("root_bg"), Sense::click());
         if bg.secondary_clicked() {
@@ -1517,490 +1645,638 @@ impl SkyDeskApp {
             self.menu_just_opened = true;
         }
 
-        let root = full.shrink(8.0);
+        let dark = self.settings.dark_mode;
+        let root = full.shrink(6.0);
         let p = ui.painter().clone();
 
-        // Layered soft blue shadow.
-        p.rect_filled(root.translate(Vec2::new(0.0, 9.0)).expand(8.0), 30, shadow_a(18));
-        p.rect_filled(root.translate(Vec2::new(0.0, 5.0)).expand(4.0), 27, shadow_a(30));
-        p.rect_filled(root.translate(Vec2::new(0.0, 2.0)).expand(1.5), 26, shadow_a(40));
+        // Restrained layered neutral-blue window shadow.
+        p.rect_filled(root.translate(Vec2::new(0.0, 6.0)).expand(5.0), 20.0, shadow_a(16));
+        p.rect_filled(root.translate(Vec2::new(0.0, 2.0)).expand(2.0), 18.0, shadow_a(24));
 
-        // Sky-blue gradient shell (dark slate when dark_mode is enabled).
-        let (bg_top, bg_bot) = if self.settings.dark_mode {
-            (Color32::from_rgb(0x10, 0x18, 0x28), Color32::from_rgb(0x0B, 0x10, 0x1B))
-        } else {
-            (SKY_TOP, SKY_BOTTOM)
-        };
-        paint_gradient_round_rect(&p, root, 26.0, bg_top, bg_bot);
-        p.rect_filled(
-            Rect::from_min_size(root.left_top() + Vec2::new(28.0, 1.5), Vec2::new(root.width() - 56.0, 2.0)),
-            1.0,
-            white_a(95),
-        );
-        p.rect_stroke(root, 26.0, Stroke::new(1.2_f32, white_a(120)), StrokeKind::Inside);
+        let (shell_top, shell_bot) = if dark { (DARK_SHELL_TOP, DARK_SHELL_BOT) } else { (SHELL_BG_TOP, SHELL_BG_BOT) };
+        let sidebar_bg = if dark { DARK_SIDEBAR } else { SIDEBAR_BG };
+        let content_bg = if dark { DARK_CONTENT } else { CONTENT_BG };
+        let border_col = if dark { DARK_HAIRLINE } else { HAIRLINE };
+        let ink = if dark { DARK_TEXT } else { TEXT };
+        let ink_sec = if dark { DARK_TEXT_SEC } else { TEXT_SECONDARY };
 
-        // Brand lockup: OpenAI [six-lobed blossom] Skydive.
-        let top_rect = Rect::from_min_size(root.left_top(), Vec2::new(root.width(), 34.0));
+        paint_gradient_round_rect(&p, root, 16.0, shell_top, shell_bot);
+        p.rect_stroke(root, 16.0, Stroke::new(1.0_f32, if dark { white_a(22) } else { white_a(210) }), StrokeKind::Inside);
+
+        // --- Minimal top title bar (42 px) ---
+        let title_rect = Rect::from_min_size(root.left_top(), Vec2::new(root.width(), 42.0));
         ui.scope_builder(
-            UiBuilder::new().max_rect(top_rect).layout(Layout::top_down(Align::Min)),
+            UiBuilder::new().max_rect(title_rect).layout(Layout::top_down(Align::Min)),
             |ui| {
-                ui.set_width(top_rect.width());
+                ui.set_width(title_rect.width());
                 self.top_bar(ui, ctx, t);
             },
         );
+        p.line_segment(
+            [Pos2::new(root.left() + 1.0, title_rect.bottom()), Pos2::new(root.right() - 1.0, title_rect.bottom())],
+            Stroke::new(1.0_f32, border_col),
+        );
 
-        // Floating blossom, pill and their interaction states.
-        let hero_rect = Rect::from_min_size(
-            Pos2::new(root.left(), root.top() + 32.0),
-            Vec2::new(root.width(), 94.0),
+        // --- Compact Left Navigation Sidebar (Home, Settings, About) ---
+        let nav_w = if root.width() < 700.0 { 118.0 } else { 142.0 };
+        let body = Rect::from_min_max(Pos2::new(root.left(), title_rect.bottom()), root.right_bottom());
+        let nav_rect = Rect::from_min_max(body.left_top(), Pos2::new(body.left() + nav_w, body.bottom()));
+        p.rect_filled(nav_rect, egui::CornerRadius { nw: 0, ne: 0, sw: 16, se: 0 }, fade(sidebar_bg, 0.92));
+        p.line_segment(
+            [Pos2::new(nav_rect.right(), nav_rect.top()), Pos2::new(nav_rect.right(), nav_rect.bottom() - 1.0)],
+            Stroke::new(1.0_f32, border_col),
         );
-        ui.scope_builder(
-            UiBuilder::new().max_rect(hero_rect).layout(Layout::top_down(Align::Min)),
-            |ui| {
-                ui.set_width(hero_rect.width());
-                self.pill_row(ui, ctx, t);
-            },
-        );
-        // Clear user-visible indicator when live screen sharing or desktop automation is active.
-        if self.screen_live_active || self.working.is_some() {
-            let p = ui.painter().clone();
-            let badge_txt = if self.screen_live_active && self.working.is_some() {
-                "● SCREEN LIVE · AUTO"
-            } else if self.screen_live_active {
-                "● SCREEN LIVE"
-            } else {
-                "● AUTO"
-            };
-            let b_font = font_semibold(9.5);
-            let bw = text_width(&p, badge_txt, b_font.clone()) + 16.0;
-            let badge_rect = Rect::from_center_size(
-                Pos2::new(full.center().x, full.top() + 10.0),
-                Vec2::new(bw, 17.0),
+
+        // Nav items
+        let nav_inner = nav_rect.shrink2(Vec2::new(10.0, 14.0));
+        let nav_items: [(NavPage, &str); 3] = [
+            (NavPage::Home, "Home"),
+            (NavPage::Settings, "Settings"),
+            (NavPage::About, "About"),
+        ];
+        // Keep `show_settings` synced with `nav_page`.
+        if self.show_settings && self.nav_page != NavPage::Settings {
+            self.nav_page = NavPage::Settings;
+        }
+        for (i, (page, label)) in nav_items.iter().enumerate() {
+            let active = self.nav_page == *page;
+            let row_rect = Rect::from_min_size(
+                Pos2::new(nav_inner.left(), nav_inner.top() + i as f32 * 40.0),
+                Vec2::new(nav_inner.width(), 34.0),
             );
-            let bg = if self.screen_live_active {
-                rgba(0xDC, 0x26, 0x26, 232)
-            } else {
-                rgba(0x25, 0x63, 0xEB, 230)
-            };
-            p.rect_filled(badge_rect, 8.5, bg);
-            p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, WHITE);
+            let resp = ui
+                .interact(row_rect, Id::new(("nav_item", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if active {
+                p.rect_filled(row_rect, 9.0, if dark { rgba(29, 132, 245, 58) } else { ACCENT_SOFT });
+            } else if resp.hovered() {
+                p.rect_filled(row_rect, 9.0, if dark { white_a(12) } else { ink_a(10) });
+            }
+            let ic = Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
+            let ic_col = if active { ACCENT } else { ink_sec };
+            match page {
+                NavPage::Home => paint_home_icon(&p, ic, ic_col),
+                NavPage::Settings => paint_gear(&p, ic, ic_col),
+                NavPage::About => paint_info_icon(&p, ic, ic_col),
+            }
+            p.text(
+                Pos2::new(row_rect.left() + 34.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                *label,
+                if active { font_semibold(13.0) } else { font_prop(13.0) },
+                if active { if dark { WHITE } else { TEXT } } else { ink_sec },
+            );
+            if resp.clicked() {
+                self.nav_page = *page;
+                self.show_settings = *page == NavPage::Settings;
+                self.menu = None;
+            }
         }
 
-        // Frosted white sheet holding the composer, status line and task notes.
-        let sheet = Rect::from_min_max(
-            Pos2::new(root.left() + 8.0, root.top() + 130.0),
-            Pos2::new(root.right() - 8.0, root.bottom() - 8.0),
+        // Bottom live state pill inside the sidebar.
+        let st_dot_col = match self.orb_ctrl.state {
+            OrbState::Idle => OK_GREEN,
+            OrbState::Listening | OrbState::Understanding | OrbState::Speaking => ACCENT,
+            OrbState::Working => CYAN_GLOW,
+            OrbState::Success => OK_GREEN,
+            OrbState::Error => ERROR_RED,
+        };
+        let st_rect = Rect::from_min_size(
+            Pos2::new(nav_inner.left(), nav_rect.bottom() - 40.0),
+            Vec2::new(nav_inner.width(), 28.0),
         );
-        p.rect_filled(sheet.translate(Vec2::new(0.0, 6.0)).expand(3.0), 26, shadow_a(34));
-        p.rect_filled(sheet, 24, rgba(0xF7, 0xFB, 0xFF, 240));
-        p.rect_stroke(sheet, 24, Stroke::new(1.0_f32, white_a(190)), StrokeKind::Inside);
+        p.rect_filled(st_rect, 14.0, if dark { white_a(10) } else { white_a(175) });
+        p.circle_filled(Pos2::new(st_rect.left() + 13.0, st_rect.center().y), 3.6, st_dot_col);
+        p.text(
+            Pos2::new(st_rect.left() + 23.0, st_rect.center().y),
+            Align2::LEFT_CENTER,
+            self.orb_ctrl.state.label(),
+            font_prop(11.0),
+            ink_sec,
+        );
 
-        let inner = sheet.shrink2(Vec2::new(10.0, 8.0));
-        ui.scope_builder(
-            UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)),
-            |ui| {
-                ui.set_width(inner.width());
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                self.composer_card(ui, ctx, t);
-                ui.add_space(2.0);
-                self.status_line(ui, ctx, t);
-                ui.add_space(3.0);
-                self.caption_banner(ui);
-                self.notes_panel(ui, ctx, t);
-            },
-        );
+        // --- Right Content Pane ---
+        let content = Rect::from_min_max(Pos2::new(nav_rect.right() + 1.0, body.top()), body.right_bottom());
+        p.rect_filled(content, egui::CornerRadius { nw: 0, ne: 0, sw: 0, se: 16 }, content_bg);
+
+        match self.nav_page {
+            NavPage::Home => {
+                let pad = 16.0;
+                let composer_h = 84.0;
+                let composer_rect = Rect::from_min_max(
+                    Pos2::new(content.left() + pad, content.bottom() - pad - composer_h),
+                    Pos2::new(content.right() - pad, content.bottom() - pad),
+                );
+                let feed_rect = Rect::from_min_max(
+                    Pos2::new(content.left() + pad, content.top() + 12.0),
+                    Pos2::new(content.right() - pad, composer_rect.top() - 10.0),
+                );
+                self.render_activity_timeline(ui, ctx, feed_rect, t, dark, ink, ink_sec, border_col);
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(composer_rect).layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_width(composer_rect.width());
+                        self.composer_card(ui, ctx, t);
+                    },
+                );
+            }
+            NavPage::Settings => {
+                self.render_settings(ui, ctx, content);
+            }
+            NavPage::About => {
+                self.render_about_page(ui, ctx, content, t, dark, ink, ink_sec, border_col);
+            }
+        }
+    }
+
+    fn render_activity_timeline(
+        &mut self,
+        ui: &mut Ui,
+        _ctx: &Context,
+        rect: Rect,
+        t: f32,
+        dark: bool,
+        ink: Color32,
+        ink_sec: Color32,
+        border_col: Color32,
+    ) {
+        let card_bg = if dark { DARK_CARD } else { CARD_BG };
+        ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.set_width(rect.width());
+            ScrollArea::vertical()
+                .id_salt("home_timeline_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let active_task = self.tasks.get(self.selected_task).cloned();
+                    if let Some(task) = active_task {
+                        let p = ui.painter().clone();
+                        // User instruction header (subtle avatar + instruction + timestamp).
+                        let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+                        let av_c = Pos2::new(hdr_rect.left() + 20.0, hdr_rect.top() + 22.0);
+                        p.circle_filled(av_c, 16.0, if dark { white_a(20) } else { rgba(0xDC, 0xE7, 0xF5, 255) });
+                        p.circle_filled(av_c + Vec2::new(0.0, -4.5), 4.6, if dark { DARK_TEXT_SEC } else { rgba(0x6C, 0x82, 0xA4, 255) });
+                        p.rect_filled(Rect::from_center_size(av_c + Vec2::new(0.0, 5.5), Vec2::new(14.0, 7.5)), 4.0, if dark { DARK_TEXT_SEC } else { rgba(0x6C, 0x82, 0xA4, 255) });
+
+                        let bubble = Rect::from_min_max(
+                            Pos2::new(hdr_rect.left() + 48.0, hdr_rect.top() + 4.0),
+                            Pos2::new((hdr_rect.right() - 8.0).min(hdr_rect.left() + 520.0), hdr_rect.bottom() - 4.0),
+                        );
+                        p.rect_filled(bubble, 12.0, if dark { rgba(29, 132, 245, 32) } else { rgba(0xE8, 0xF0, 0xFA, 235) });
+                        let prompt_shown = truncate_to_width(&p, &task.prompt, font_semibold(13.0), bubble.width() - 28.0);
+                        p.text(Pos2::new(bubble.left() + 14.0, bubble.top() + 15.0), Align2::LEFT_CENTER, prompt_shown, font_semibold(13.0), ink);
+                        p.text(Pos2::new(bubble.left() + 14.0, bubble.bottom() - 10.0), Align2::LEFT_CENTER, &task.time, font_prop(10.0), TEXT_TERTIARY);
+
+                        ui.add_space(10.0);
+
+                        // Chronological assistant activity timeline steps.
+                        let mut rows: Vec<(String, &'static str)> = Vec::new();
+                        if !self.task_ledger.steps.is_empty() {
+                            for s in &self.task_ledger.steps {
+                                let kind = match s.status {
+                                    agent::ledger::StepStatus::Completed => "done",
+                                    agent::ledger::StepStatus::Executing => "working",
+                                    agent::ledger::StepStatus::Failed | agent::ledger::StepStatus::Blocked => "error",
+                                    agent::ledger::StepStatus::Pending => "pending",
+                                };
+                                rows.push((s.description.clone(), kind));
+                            }
+                        } else if !task.log.is_empty() {
+                            for (idx, line) in task.log.iter().take(8).enumerate() {
+                                let clean = line.trim_start_matches(['•', ' ', '✓', '✗']).trim().to_string();
+                                if clean.is_empty() { continue; }
+                                let is_last = idx + 1 == task.log.len();
+                                let kind = if clean.to_lowercase().contains("fail") || clean.to_lowercase().contains("error") {
+                                    "error"
+                                } else if is_last && task.status == TaskStatus::Working {
+                                    "working"
+                                } else {
+                                    "done"
+                                };
+                                rows.push((clean, kind));
+                            }
+                        } else {
+                            let k = match task.status {
+                                TaskStatus::Working => "working",
+                                TaskStatus::Done => "done",
+                                TaskStatus::Failed => "error",
+                                TaskStatus::Stopped => "pending",
+                            };
+                            rows.push((task.title.clone(), k));
+                        }
+
+                        // Mini orb anchored cleanly beside the vertical timeline.
+                        let (tl_area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), rows.len() as f32 * 44.0 + 4.0), Sense::hover());
+                        let orb_c = Pos2::new(tl_area.left() + 20.0, tl_area.top() + 20.0);
+                        paint_orb_controlled(&p, orb_c, 34.0, &self.orb_ctrl, t);
+
+                        let rail_x = tl_area.left() + 50.0;
+                        if rows.len() > 1 {
+                            p.line_segment(
+                                [Pos2::new(rail_x, tl_area.top() + 20.0), Pos2::new(rail_x, tl_area.top() + (rows.len() - 1) as f32 * 44.0 + 20.0)],
+                                Stroke::new(1.5_f32, rgba(0x3B, 0x98, 0xFF, 110)),
+                            );
+                        }
+                        for (i, (label, kind)) in rows.iter().enumerate() {
+                            let ry = tl_area.top() + i as f32 * 44.0;
+                            let dot_c = Pos2::new(rail_x, ry + 19.0);
+                            let dot_col = match *kind {
+                                "done" => OK_GREEN,
+                                "working" => ACCENT,
+                                "error" => ERROR_RED,
+                                _ => TEXT_TERTIARY,
+                            };
+                            p.circle_filled(dot_c, 3.8, dot_col);
+                            let card = Rect::from_min_size(
+                                Pos2::new(rail_x + 14.0, ry + 2.0),
+                                Vec2::new((tl_area.right() - rail_x - 20.0).max(180.0), 34.0),
+                            );
+                            p.rect_filled(card.translate(Vec2::new(0.0, 1.5)), 9.0, shadow_a(12));
+                            p.rect_filled(card, 9.0, card_bg);
+                            p.rect_stroke(card, 9.0, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+
+                            let shown = truncate_to_width(&p, label, font_prop(12.2), card.width() - 56.0);
+                            p.circle_filled(Pos2::new(card.left() + 14.0, card.center().y), 3.0, dot_col);
+                            p.text(Pos2::new(card.left() + 25.0, card.center().y), Align2::LEFT_CENTER, shown, font_prop(12.2), ink);
+
+                            let rc = Pos2::new(card.right() - 18.0, card.center().y);
+                            match *kind {
+                                "done" => paint_check(&p, rc, OK_GREEN, 11.0),
+                                "working" => {
+                                    if self.orb_ctrl.reduced_motion {
+                                        p.circle_filled(rc, 4.0, ACCENT);
+                                    } else {
+                                        paint_step_ring(&p, rc, 6.2, t, ACCENT);
+                                    }
+                                }
+                                "error" => {
+                                    p.text(rc, Align2::CENTER_CENTER, "!", font_semibold(12.0), ERROR_RED);
+                                }
+                                _ => {
+                                    p.circle_stroke(rc, 4.5, Stroke::new(1.2_f32, TEXT_TERTIARY));
+                                }
+                            }
+                        }
+
+                        // Subtle live activity status line beneath timeline.
+                        if !self.activity.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(62.0);
+                                let col = match self.activity_kind {
+                                    ActivityKind::Error => ERROR_RED,
+                                    ActivityKind::Warn => WARN_AMBER,
+                                    ActivityKind::Success => OK_GREEN,
+                                    ActivityKind::Info => ink_sec,
+                                };
+                                ui.label(RichText::new(&self.activity).font(font_prop(11.0)).color(col));
+                            });
+                        }
+                    } else {
+                        // Calm, minimal empty state featuring our static luminous orb.
+                        ui.add_space(46.0);
+                        let (e_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.0), Sense::hover());
+                        let p = ui.painter().clone();
+                        paint_orb_controlled(&p, Pos2::new(e_rect.center().x, e_rect.top() + 44.0), 66.0, &self.orb_ctrl, t);
+                        p.text(Pos2::new(e_rect.center().x, e_rect.top() + 104.0), Align2::CENTER_CENTER, "Ready when you are", font_semibold(16.0), ink);
+                        p.text(Pos2::new(e_rect.center().x, e_rect.top() + 128.0), Align2::CENTER_CENTER, "Try “Open OBS Studio”, “Snap Edge top-left”, or press the mic.", font_prop(12.0), ink_sec);
+                    }
+                });
+        });
+    }
+
+    fn render_about_page(
+        &mut self,
+        ui: &mut Ui,
+        _ctx: &Context,
+        rect: Rect,
+        t: f32,
+        dark: bool,
+        ink: Color32,
+        ink_sec: Color32,
+        border_col: Color32,
+    ) {
+        let inner = rect.shrink(28.0);
+        let p = ui.painter().clone();
+        ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
+            let (lock, _) = ui.allocate_exact_size(Vec2::new(inner.width(), 90.0), Sense::hover());
+            paint_orb_controlled(&p, Pos2::new(lock.left() + 38.0, lock.center().y), 64.0, &self.orb_ctrl, t);
+            p.text(Pos2::new(lock.left() + 86.0, lock.center().y - 10.0), Align2::LEFT_CENTER, "SkyDesk", font_semibold(22.0), ink);
+            p.text(Pos2::new(lock.left() + 86.0, lock.center().y + 14.0), Align2::LEFT_CENTER, "Your local-first Windows desktop assistant · v0.1.0", font_prop(12.0), ink_sec);
+
+            ui.add_space(12.0);
+            let card = ui.allocate_exact_size(Vec2::new(inner.width(), 120.0), Sense::hover()).0;
+            p.rect_filled(card, 12.0, if dark { DARK_CARD } else { CARD_BG });
+            p.rect_stroke(card, 12.0, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+            p.text(Pos2::new(card.left() + 18.0, card.top() + 26.0), Align2::LEFT_CENTER, "Listen · Understand · Act · Verify", font_semibold(13.5), ink);
+            p.text(
+                Pos2::new(card.left() + 18.0, card.top() + 54.0),
+                Align2::LEFT_CENTER,
+                "Built natively in Rust with Windows UI Automation, CDP browser control, DWM window snapping,",
+                font_prop(11.8),
+                ink_sec,
+            );
+            p.text(
+                Pos2::new(card.left() + 18.0, card.top() + 74.0),
+                Align2::LEFT_CENTER,
+                "DPAPI-encrypted credentials, and strict zero-out-of-pocket-cost operation.",
+                font_prop(11.8),
+                ink_sec,
+            );
+            p.text(
+                Pos2::new(card.left() + 18.0, card.top() + 98.0),
+                Align2::LEFT_CENTER,
+                format!("Reduced motion: {} · WinEvent sync: {}", if self.orb_ctrl.reduced_motion { "On" } else { "Off" }, if crate::desktop_state::hook_active() { "Active" } else { "Idle" }),
+                font_mono(10.5),
+                TEXT_TERTIARY,
+            );
+        });
     }
 
     fn top_bar(&mut self, ui: &mut Ui, ctx: &Context, _t: f32) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
         let p = ui.painter().clone();
+        let dark = self.settings.dark_mode;
+        let ink = if dark { DARK_TEXT } else { TEXT };
 
-        // Crisp top-left SkyDesk title (leaves center clear for the single iconic floating blossom orb).
-        let brand_font = font_semibold(14.5);
-        let cy = rect.center().y + 0.5;
-        let text_shadow = rgba(10, 56, 140, 82);
-        p.text(Pos2::new(rect.left() + 18.0, cy + 0.9), Align2::LEFT_CENTER, "SkyDesk", brand_font.clone(), text_shadow);
-        p.text(Pos2::new(rect.left() + 18.0, cy), Align2::LEFT_CENTER, "SkyDesk", brand_font, WHITE);
+        // Mini orb + SkyDesk wordmark on top-left.
+        paint_orb_controlled(&p, Pos2::new(rect.left() + 24.0, rect.center().y), 22.0, &self.orb_ctrl, 0.0);
+        p.text(Pos2::new(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, "SkyDesk", font_semibold(13.5), ink);
 
-        // Right-hand round window controls: menu (gear), minimize, stop-and-hide.
+        // Clean Windows-style caption controls on top-right: minimize (—), float widget (□), close (×).
         let btn = 28.0;
-        let gap_c = 2.0;
-        let close_center = Pos2::new(rect.right() - 22.0, rect.center().y);
-        let close_rect = Rect::from_center_size(close_center, Vec2::splat(btn));
-        let min_rect = close_rect.translate(Vec2::new(-(btn + gap_c), 0.0));
-        let menu_rect = min_rect.translate(Vec2::new(-(btn + gap_c), 0.0));
+        let gap_c = 4.0;
+        let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), Vec2::splat(btn));
+        let float_rect = close_rect.translate(Vec2::new(-(btn + gap_c), 0.0));
+        let min_rect = float_rect.translate(Vec2::new(-(btn + gap_c), 0.0));
 
-        let close_resp = ui
-            .interact(close_rect, Id::new("win_close"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Stop and hide composer");
-        let min_resp = ui
-            .interact(min_rect, Id::new("win_min"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Minimize");
-        let menu_resp = ui
-            .interact(menu_rect, Id::new("win_menu"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Menu: Reasoning, Model Speed, Settings, Feedback, Quit");
+        let close_resp = ui.interact(close_rect, Id::new("win_close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Collapse to floating assistant");
+        let float_resp = ui.interact(float_rect, Id::new("win_float"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Floating compact mode");
+        let min_resp = ui.interact(min_rect, Id::new("win_min"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Minimize");
 
-        for (resp, rect_) in [(&close_resp, close_rect), (&min_resp, min_rect), (&menu_resp, menu_rect)] {
-            if resp.hovered() || resp.is_pointer_button_down_on() {
-                p.circle_filled(rect_.center(), 12.0, white_a(42));
-            }
-        }
-        if close_resp.hovered() {
-            p.circle_filled(close_rect.center(), 12.0, Color32::from_rgb(0xD9, 0x3B, 0x3B));
-        }
-        p.circle_filled(close_rect.center(), 12.0, if close_resp.hovered() { Color32::from_rgb(0xD9, 0x3B, 0x3B) } else { white_a(26) });
-        p.circle_filled(min_rect.center(), 12.0, if min_resp.hovered() || min_resp.is_pointer_button_down_on() { white_a(48) } else { white_a(26) });
-        p.circle_filled(
-            menu_rect.center(),
-            12.0,
-            if menu_resp.hovered() || menu_resp.is_pointer_button_down_on() || self.menu.is_some() {
-                white_a(48)
-            } else {
-                white_a(26)
-            },
-        );
-        paint_close_x(&p, close_rect.center(), WHITE);
-        paint_minus(&p, min_rect.center(), WHITE);
-        paint_gear(&p, menu_rect.center(), WHITE);
+        if close_resp.hovered() { p.rect_filled(close_rect, 6.0, ERROR_RED); }
+        if float_resp.hovered() { p.rect_filled(float_rect, 6.0, if dark { white_a(18) } else { ink_a(14) }); }
+        if min_resp.hovered() { p.rect_filled(min_rect, 6.0, if dark { white_a(18) } else { ink_a(14) }); }
 
-        // Drag the bar to move the window.
-        let drag_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 12.0, rect.top()),
-            Pos2::new(menu_rect.left() - 10.0, rect.bottom()),
-        );
+        paint_close_x(&p, close_rect.center(), if close_resp.hovered() { WHITE } else { ink });
+        p.rect_stroke(Rect::from_center_size(float_rect.center(), Vec2::splat(9.0)), 1.5, Stroke::new(1.3_f32, ink), StrokeKind::Middle);
+        paint_minus(&p, min_rect.center(), ink);
+
+        // Drag titlebar to move window.
+        let drag_rect = Rect::from_min_max(Pos2::new(rect.left() + 110.0, rect.top()), Pos2::new(min_rect.left() - 8.0, rect.bottom()));
         let drag_resp = ui.interact(drag_rect, Id::new("title_drag"), Sense::click_and_drag());
         if drag_resp.drag_started() && !self.is_screenshot_mode() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
-        if close_resp.clicked() {
+        if close_resp.clicked() || float_resp.clicked() {
             self.set_compact_hud(ctx, true);
         }
         if min_resp.clicked() {
             self.stop_and_minimize(ctx);
         }
-        if menu_resp.clicked() {
-            if self.menu.is_some() {
-                self.menu = None;
-            } else {
-                self.menu = Some(MenuKind::Main);
-                self.menu_just_opened = true;
-            }
-        }
     }
 
     fn pill_row(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 94.0), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 116.0), Sense::hover());
         let p = ui.painter().clone();
 
-        let working = self.working.is_some();
-        let listening = self.voice_state == VoiceState::Listening;
-        let starting = self.voice_state == VoiceState::Starting;
-        let active = working || listening || starting;
-
-        // Working pill shows only the task title (reference: "Create four Chrome windows").
-        let (full_text, anim_t) = if working {
-            let title = self
-                .active_task_index()
+        let st = self.orb_ctrl.state;
+        let active = st.is_active();
+        let label = st.label();
+        let sub_text = if st == OrbState::Working {
+            self.active_task_index()
                 .and_then(|i| self.tasks.get(i))
-                .map(|task| task.title.clone())
-                .unwrap_or_else(|| "Working".to_string());
-            (
-                title,
-                self.working_since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(t),
-            )
-        } else if listening {
-            (
-                "Listening".to_string(),
-                self.voice_started_at.map(|s| s.elapsed().as_secs_f32()).unwrap_or(t),
-            )
-        } else if starting {
-            ("Starting voice".to_string(), t)
+                .map(|tk| tk.title.clone())
         } else {
-            ("Ready".to_string(), t)
+            None
         };
 
-        let font = font_semibold(12.5);
-        let text = truncate_to_width(&p, &full_text, font.clone(), 360.0);
-        let text_w = text_width(&p, &text, font.clone());
-        let stop_d = 20.0;
-        let pad_left = 15.0;
-        let pad_right = if active { 5.0 } else { 15.0 };
-        let reserve = if active { stop_d + 7.0 } else { 0.0 };
-        let pill_w = (pad_left + text_w + reserve + pad_right).max(if active { 106.0 } else { 74.0 });
-        let pill_h = 30.0;
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(row.center().x - pill_w * 0.5, row.top() + 58.0),
-            Vec2::new(pill_w, pill_h),
-        );
+        // Luminous state-driven orb floating cleanly above the readable state pill.
+        let orb_center = Pos2::new(row.center().x, row.top() + 34.0);
+        paint_orb_controlled(&p, orb_center, 62.0, &self.orb_ctrl, t);
 
-        // The six-lobed blossom floats above and just overlaps the pill.
-        let orb_center = Pos2::new(row.center().x, row.top() + 30.0);
-        let energy = if working {
-            0.92 + 0.08 * (t * 3.0).sin().abs()
-        } else if listening {
-            0.82 + 0.16 * (t * 4.8).sin().abs()
-        } else if starting {
-            0.62
-        } else {
-            0.38
-        };
-        paint_orb(&p, orb_center, 58.0, energy, t);
-
-        let orb_rect = Rect::from_center_size(orb_center, Vec2::splat(58.0));
         let orb_resp = ui
-            .interact(orb_rect, Id::new("hero_orb"), Sense::click_and_drag())
+            .interact(Rect::from_center_size(orb_center, Vec2::splat(64.0)), Id::new("hero_orb"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if active { "Stop voice" } else { "Speak to Skydive" });
+            .on_hover_text(if active { "Stop" } else { "Speak to SkyDesk" });
         let orb_clicked = orb_resp.clicked();
 
-        // Frosted white capsule with a soft blue shadow.
-        let pill_resp = ui
-            .interact(pill_rect, Id::new("task_pill"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let stop_rect = Rect::from_center_size(
-            Pos2::new(pill_rect.right() - 5.0 - stop_d * 0.5, pill_rect.center().y),
-            Vec2::splat(stop_d),
-        );
-        let stop_resp = if active {
-            Some(
-                ui.interact(stop_rect, Id::new("pill_stop"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Stop Skydive"),
-            )
+        // Frosted white capsule displaying clear text state (no guessing from animation!).
+        let lbl_font = font_semibold(12.8);
+        let sub_font = font_prop(10.2);
+        let lw = text_width(&p, label, lbl_font.clone());
+        let sw = sub_text.as_ref().map(|s| text_width(&p, &truncate_to_width(&p, s, sub_font.clone(), 165.0), sub_font.clone())).unwrap_or(0.0);
+        let has_stop = matches!(st, OrbState::Listening | OrbState::Understanding | OrbState::Speaking);
+        let has_ring = st == OrbState::Working;
+        let right_slot = if has_stop || has_ring { 28.0 } else { 0.0 };
+        let pill_w = (18.0 + lw.max(sw) + right_slot + 14.0).clamp(112.0, row.width() - 16.0);
+        let pill_h = if sub_text.is_some() { 40.0 } else { 32.0 };
+        let pill_rect = Rect::from_center_size(Pos2::new(row.center().x, row.top() + 90.0), Vec2::new(pill_w, pill_h));
+
+        let pill_resp = ui.interact(pill_rect, Id::new("task_pill"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let stop_center = Pos2::new(pill_rect.right() - 18.0, pill_rect.center().y);
+        let stop_rect = Rect::from_center_size(stop_center, Vec2::splat(22.0));
+        let stop_resp = if has_stop || has_ring {
+            Some(ui.interact(stop_rect, Id::new("pill_stop"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Stop SkyDesk"))
         } else {
             None
         };
         let stop_clicked = stop_resp.as_ref().map(|r| r.clicked()).unwrap_or(false);
         let pill_clicked = pill_resp.clicked() && !stop_clicked;
 
-        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 4.0)).expand(3.0), 18, shadow_a(38));
-        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 2.0)).expand(1.0), 16, shadow_a(34));
-        let hovered = pill_resp.hovered() && !stop_resp.as_ref().map(|r| r.hovered()).unwrap_or(false);
-        p.rect_filled(
-            pill_rect,
-            15.0,
-            if hovered { rgba(255, 255, 255, 252) } else { rgba(248, 252, 255, 238) },
-        );
-        p.rect_stroke(pill_rect, 15.0, Stroke::new(1.0_f32, white_a(240)), StrokeKind::Inside);
-        p.line_segment(
-            [
-                Pos2::new(pill_rect.left() + 14.0, pill_rect.top() + 1.6),
-                Pos2::new(pill_rect.right() - 14.0, pill_rect.top() + 1.6),
-            ],
-            Stroke::new(1.0_f32, white_a(245)),
-        );
+        // Feathered multi-layer soft shadow under the frosted white pill (no hard dark rim!).
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 4.0)).expand(3.0), pill_h * 0.5 + 3.0, shadow_a(8));
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), pill_h * 0.5 + 1.5, shadow_a(12));
+        p.rect_filled(pill_rect.translate(Vec2::new(0.0, 1.0)), pill_h * 0.5, shadow_a(16));
+        p.rect_filled(pill_rect, pill_h * 0.5, if pill_resp.hovered() { WHITE } else { rgba(252, 254, 255, 248) });
+        p.rect_stroke(pill_rect, pill_h * 0.5, Stroke::new(1.0_f32, white_a(240)), StrokeKind::Inside);
 
-        // Dark navy title on the light capsule (shimmer sweep while working).
-        let ink = Color32::from_rgb(0x0C, 0x1D, 0x40);
-        let highlight = Color32::from_rgb(0x2D, 0x86, 0xF7);
-        paint_shimmer_text(
-            &p,
-            Pos2::new(pill_rect.left() + pad_left, pill_rect.center().y + 0.5),
-            Align2::LEFT_CENTER,
-            &text,
-            font,
-            anim_t,
-            ink,
-            highlight,
-            working,
-        );
+        let text_col = if st == OrbState::Error { ERROR_RED } else if st == OrbState::Success { OK_GREEN } else { TEXT };
+        let text_x = if has_stop || has_ring { pill_rect.left() + 18.0 } else { pill_rect.center().x };
+        let align = if has_stop || has_ring { Align2::LEFT_CENTER } else { Align2::CENTER_CENTER };
+        if let Some(sub) = &sub_text {
+            let shown_sub = truncate_to_width(&p, sub, sub_font.clone(), pill_w - right_slot - 28.0);
+            p.text(Pos2::new(text_x, pill_rect.top() + 13.0), align, label, lbl_font, text_col);
+            p.text(Pos2::new(text_x, pill_rect.bottom() - 12.0), align, shown_sub, sub_font, TEXT_SECONDARY);
+        } else {
+            p.text(Pos2::new(text_x, pill_rect.center().y), align, label, lbl_font, text_col);
+        }
 
-        if let Some(resp) = stop_resp.as_ref() {
-            paint_stop_button(&p, stop_rect.center(), stop_d, resp.hovered(), resp.is_pointer_button_down_on());
+        if has_stop {
+            if let Some(resp) = stop_resp.as_ref() {
+                paint_stop_button(&p, stop_center, 20.0, resp.hovered(), resp.is_pointer_button_down_on());
+            }
+        } else if has_ring {
+            if self.orb_ctrl.reduced_motion {
+                p.circle_filled(stop_center, 4.5, ACCENT);
+            } else {
+                paint_step_ring(&p, stop_center, 7.0, t, ACCENT);
+            }
         }
 
         if stop_clicked {
             self.stop_all(ctx, "Stopped. Voice and desktop actions are off.");
         } else if orb_clicked {
-            if listening || starting {
+            if matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting) {
                 self.stop_voice_internal();
-                self.set_activity(ActivityKind::Info, "Voice stopped. Type a command whenever you like.");
+                self.set_activity(ActivityKind::Info, "Voice stopped.");
             } else {
                 self.start_voice(ctx);
             }
-        } else if pill_clicked {
-            if self.compact_hud {
-                self.set_compact_hud(ctx, false);
-                self.show_settings = false;
-                self.menu = None;
-                self.focus_requested = true;
-            } else {
-                self.show_settings = false;
-                self.menu = None;
-                if self.voice_state == VoiceState::Off {
-                    self.focus_requested = true;
-                }
-            }
+        } else if pill_clicked && self.compact_hud {
+            self.set_compact_hud(ctx, false);
+            self.nav_page = NavPage::Home;
+            self.show_settings = false;
+            self.menu = None;
+            self.focus_requested = true;
         }
     }
 
     fn composer_card(&mut self, ui: &mut Ui, ctx: &Context, t: f32) {
         let width = ui.available_width();
-        let approx_chars = ((width - 82.0) / 6.7).floor().max(24.0) as usize;
-        let lines = visual_line_count(&self.draft, approx_chars);
-        let text_h = (lines as f32 * 18.0 + 6.0).clamp(24.0, 102.0);
-        let card_h = (16.0 + text_h + 34.0).max(68.0);
-        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
+        let dark = self.settings.dark_mode;
+        let working = self.working.is_some();
+        let voice_active = matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting);
+        let card_h = 56.0;
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, 80.0), Sense::hover());
         let p = ui.painter().clone();
 
-        // Soft blue shadow under the frosted white composer.
-        p.rect_filled(card_rect.translate(Vec2::new(0.0, 5.0)).expand(4.0), 22, shadow_a(22));
-        p.rect_filled(card_rect.translate(Vec2::new(0.0, 2.0)).expand(1.5), 19, shadow_a(26));
+        // Outer subtle hint below composer (matches concept board: "Ctrl + Enter to send").
+        p.text(
+            Pos2::new(row_rect.left() + 56.0, row_rect.bottom() - 8.0),
+            Align2::LEFT_CENTER,
+            if working { "Working · Esc Esc to stop" } else { "Ctrl + Enter to send" },
+            font_prop(10.5),
+            TEXT_TERTIARY,
+        );
 
-        let card_id = Id::new("composer_card");
-        let card_resp = ui.interact(card_rect, card_id, Sense::click());
-        let hovered = card_resp.hovered();
+        // Left circular microphone button outside pill (exact concept board layout).
+        let mic_c = Pos2::new(row_rect.left() + 21.0, row_rect.top() + card_h * 0.5);
+        let mic_rect = Rect::from_center_size(mic_c, Vec2::splat(38.0));
+        let mic_resp = ui
+            .interact(mic_rect, Id::new("composer_mic"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if voice_active { "Stop voice" } else { "Speak to SkyDesk" });
+        let mic_bg = if voice_active {
+            ACCENT
+        } else if mic_resp.hovered() {
+            ACCENT_SOFT
+        } else if dark {
+            DARK_CARD
+        } else {
+            rgba(0xEA, 0xF2, 0xFC, 255)
+        };
+        p.circle_filled(mic_c, 19.0, mic_bg);
+        p.circle_stroke(mic_c, 19.0, Stroke::new(1.0_f32, if voice_active { ACCENT } else { if dark { DARK_HAIRLINE } else { HAIRLINE } }));
+        match self.voice_state {
+            VoiceState::Listening => paint_waveform(&p, mic_c, t, WHITE, 0.72),
+            VoiceState::Starting => paint_step_ring(&p, mic_c, 7.0, t, WHITE),
+            VoiceState::Unavailable => paint_mic_glyph(&p, mic_c, ERROR_RED, true),
+            VoiceState::Off => paint_mic_glyph(&p, mic_c, if mic_resp.hovered() { ACCENT } else { if dark { DARK_TEXT } else { TEXT } }, false),
+        }
+
+        // Main rounded command pill.
+        let card_rect = Rect::from_min_size(
+            Pos2::new(row_rect.left() + 48.0, row_rect.top()),
+            Vec2::new((row_rect.width() - 48.0).max(200.0), card_h),
+        );
         let focused_now = ctx.memory(|m| m.has_focus(self.composer_id));
-        if focused_now {
-            // Blue focus glow hugging the outside of the card (reference: accent rim).
-            p.rect_stroke(card_rect.expand(1.5), 20.0, Stroke::new(3.0_f32, rgba(77, 163, 255, 44)), StrokeKind::Outside);
-            p.rect_filled(card_rect, 18.0, WHITE);
-        } else {
-            p.rect_filled(card_rect, 18.0, if hovered { WHITE } else { rgba(255, 255, 255, 236) });
-        }
-        if focused_now {
-            p.rect_stroke(card_rect, 18.0, Stroke::new(2.2_f32, ACCENT), StrokeKind::Inside);
-        } else {
-            p.rect_stroke(
-                card_rect,
-                18.0,
-                Stroke::new(1.0_f32, if hovered { rgba(45, 134, 247, 96) } else { rgba(96, 152, 232, 56) }),
-                StrokeKind::Inside,
-            );
-        }
+        p.rect_filled(card_rect.translate(Vec2::new(0.0, 2.5)).expand(1.5), 28.0, shadow_a(18));
+        p.rect_filled(card_rect, 28.0, if dark { DARK_CARD } else { CARD_BG });
+        p.rect_stroke(
+            card_rect,
+            28.0,
+            Stroke::new(if focused_now { 1.6_f32 } else { 1.0_f32 }, if focused_now { ACCENT } else { if dark { DARK_HAIRLINE } else { HAIRLINE } }),
+            StrokeKind::Inside,
+        );
 
-        // Text input: margin 12,8,0,0, font 13, placeholder "Control computer".
-        let edit_rect = Rect::from_min_size(
-            card_rect.left_top() + Vec2::new(12.0, 9.0),
-            Vec2::new(card_rect.width() - 24.0 - 28.0, text_h),
+        // Right toolbar inside pill: paperclip (attach), monitor (screen awareness), solid blue Send (>).
+        let send_c = Pos2::new(card_rect.right() - 28.0, card_rect.center().y);
+        let send_rect = Rect::from_center_size(send_c, Vec2::splat(38.0));
+        let scr_c = Pos2::new(send_c.x - 42.0, card_rect.center().y);
+        let scr_rect = Rect::from_center_size(scr_c, Vec2::splat(28.0));
+        let clip_c = Pos2::new(scr_c.x - 32.0, card_rect.center().y);
+        let clip_rect = Rect::from_center_size(clip_c, Vec2::splat(28.0));
+
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(card_rect.left() + 20.0, card_rect.top() + 14.0),
+            Pos2::new(clip_rect.left() - 8.0, card_rect.bottom() - 10.0),
         );
         let edit = TextEdit::multiline(&mut self.draft)
             .id(self.composer_id)
             .frame(false)
             .desired_width(f32::INFINITY)
             .desired_rows(1)
-            .hint_text(RichText::new("Control computer").size(13.0).color(TEXT_TERTIARY))
+            .hint_text(RichText::new("Tell SkyDesk what you want done...").size(13.0).color(TEXT_TERTIARY))
             .font(font_prop(13.0))
-            .text_color(TEXT)
+            .text_color(if dark { DARK_TEXT } else { TEXT })
             .margin(Margin::same(0))
             .lock_focus(true);
         let edit_resp = ui
             .new_child(UiBuilder::new().max_rect(edit_rect).layout(Layout::top_down(Align::Min)))
             .add(edit);
-        if self.focus_requested || card_resp.clicked() && !focused_now {
+        if self.focus_requested {
             edit_resp.request_focus();
             self.focus_requested = false;
         }
-
-        // If Enter was consumed before drawing, submit now (draft still holds the text).
         if self.request_submit {
             self.request_submit = false;
             self.submit_draft(ctx);
         }
 
-        // Toolbar, bottom-right, margin 6.
-        let toolbar_bottom = card_rect.bottom() - 6.0;
-        let mic_d = 26.0;
-        let mic_center = Pos2::new(card_rect.right() - 7.0 - mic_d * 0.5, toolbar_bottom - mic_d * 0.5);
-        let mic_rect = Rect::from_center_size(mic_center, Vec2::splat(mic_d));
-        let working = self.working.is_some();
-        let voice_active = matches!(self.voice_state, VoiceState::Listening | VoiceState::Starting);
-        let show_stop = working || voice_active;
-        let stop_center = Pos2::new(mic_center.x - mic_d - 6.0, mic_center.y);
-        let stop_rect = Rect::from_center_size(stop_center, Vec2::splat(mic_d));
+        let clip_resp = ui.interact(clip_rect, Id::new("composer_clip"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Attach file path (paste or type path)");
+        if clip_resp.hovered() { p.circle_filled(clip_c, 13.0, if dark { white_a(16) } else { ink_a(10) }); }
+        paint_paperclip_icon(&p, clip_c, if clip_resp.hovered() { ACCENT } else { TEXT_SECONDARY });
 
-        let mic_tip = match self.voice_state {
-            VoiceState::Listening | VoiceState::Starting => "Stop Voice",
-            VoiceState::Unavailable => "Voice unavailable - click to retry",
-            VoiceState::Off => "Speak to Skydive",
-        };
-        let mic_resp = ui
-            .interact(mic_rect, Id::new("composer_mic"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(mic_tip);
-        if mic_resp.hovered() || mic_resp.is_pointer_button_down_on() {
-            p.circle_filled(mic_center, mic_d * 0.5, rgba(45, 134, 247, if mic_resp.is_pointer_button_down_on() { 44 } else { 26 }));
-        }
+        let scr_on = self.settings.screen_share_enabled;
+        let scr_resp = ui.interact(scr_rect, Id::new("composer_screen"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if scr_on { "Screen awareness: ON (click to disable)" } else { "Screen awareness: OFF (click to enable)" });
+        if scr_resp.hovered() || scr_on { p.circle_filled(scr_c, 13.0, if scr_on { ACCENT_SOFT } else if dark { white_a(16) } else { ink_a(10) }); }
+        paint_monitor_icon(&p, scr_c, if scr_on { ACCENT } else { TEXT_SECONDARY });
 
-        // Reasoning chip: soft blue-tinted capsule with accent text.
-        let chip_text = format!("Reasoning · {}", self.settings.reasoning_label());
-        let chip_font = font_semibold(10.8);
-        let chip_w = text_width(&p, &chip_text, chip_font.clone()) + 20.0;
-        let chip_right = if show_stop { stop_rect.left() - 6.0 } else { mic_rect.left() - 6.0 };
-        let chip_rect = Rect::from_min_size(Pos2::new(chip_right - chip_w, mic_center.y - 12.0), Vec2::new(chip_w, 24.0));
-        let chip_resp = ui
-            .interact(chip_rect, Id::new("composer_reasoning"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Reasoning, Model Speed and Settings");
-        let chip_open = self.menu == Some(MenuKind::Reasoning) || self.menu == Some(MenuKind::ModelSpeed);
-        p.rect_filled(
-            chip_rect,
-            12.0,
-            if chip_resp.hovered() || chip_open { rgba(45, 134, 247, 42) } else { rgba(45, 134, 247, 22) },
-        );
-        p.text(chip_rect.center(), Align2::CENTER_CENTER, &chip_text, chip_font, Color32::from_rgb(0x1B, 0x5E, 0xBF));
-
-        // Mic button (waveform while listening, spinner while starting).
-        match self.voice_state {
-            VoiceState::Starting => {
-                paint_spinner(&p, mic_center, 6.0, t, ACCENT, 1.6);
-            }
-            VoiceState::Listening => {
-                let level = 0.72 + 0.28 * (t * 2.2).sin().abs();
-                paint_waveform(&p, mic_center, t, ACCENT, level);
-            }
-            VoiceState::Unavailable => {
-                paint_mic_glyph(&p, mic_center, ERROR_RED, true);
-            }
-            VoiceState::Off => {
-                paint_mic_glyph(&p, mic_center, if mic_resp.hovered() { ACCENT } else { TEXT_SECONDARY }, false);
-            }
-        }
-
-        // Black circular stop with white square (reference).
-        let stop_clicked = if show_stop {
-            let stop_resp = ui
-                .interact(stop_rect, Id::new("composer_stop"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Stop Skydive");
-            paint_stop_button(&p, stop_center, mic_d, stop_resp.hovered(), stop_resp.is_pointer_button_down_on());
-            stop_resp.clicked()
+        let send_resp = ui.interact(send_rect, Id::new("composer_send"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if working { "Stop" } else { "Send (Ctrl+Enter)" });
+        if working {
+            paint_stop_button(&p, send_c, 36.0, send_resp.hovered(), send_resp.is_pointer_button_down_on());
         } else {
-            false
-        };
-
-        // Submission glow: 120x2 accent bar at the bottom centre, fading out.
-        if let Some(t0) = self.last_submit {
-            let el = t0.elapsed().as_secs_f32();
-            if el < 0.55 {
-                let k = (1.0 - el / 0.55).clamp(0.0, 1.0);
-                let glow_c = Rect::from_center_size(Pos2::new(card_rect.center().x, card_rect.bottom() - 1.5), Vec2::new(120.0, 2.0));
-                p.rect_filled(glow_c.expand2(Vec2::new(26.0, 3.0)), 3.0, rgba(45, 134, 247, (k * 38.0) as u8));
-                p.rect_filled(glow_c, 1.0, rgba(45, 134, 247, (k * 220.0) as u8));
-            }
+            let can_send = !self.draft.trim().is_empty();
+            let bg_s = if !can_send { fade(ACCENT, 0.45) } else if send_resp.is_pointer_button_down_on() { ACCENT_PRESSED } else if send_resp.hovered() { ACCENT_HOVER } else { ACCENT };
+            p.circle_filled(send_c, 18.0, bg_s);
+            paint_send_icon(&p, send_c, WHITE);
         }
 
         if mic_resp.clicked() {
             if voice_active {
                 self.stop_voice_internal();
-                self.set_activity(ActivityKind::Info, "Voice stopped. Type a command whenever you like.");
+                self.set_activity(ActivityKind::Info, "Voice stopped.");
             } else {
                 self.start_voice(ctx);
             }
         }
-        if stop_clicked {
-            self.stop_all(ctx, "Stopped. Voice and desktop actions are off.");
-        }
-        if chip_resp.clicked() {
-            if self.menu.is_some() {
-                self.menu = None;
+        if clip_resp.clicked() {
+            // Insert clipboard text path if available, otherwise prompt user cleanly.
+            #[cfg(windows)]
+            if let Some(txt) = win::clipboard_get_text().filter(|s| !s.trim().is_empty()) {
+                let ptxt = txt.trim();
+                if !self.draft.is_empty() && !self.draft.ends_with(' ') { self.draft.push(' '); }
+                self.draft.push_str(ptxt);
+                self.focus_requested = true;
             } else {
-                self.menu = Some(MenuKind::Main);
-                self.menu_just_opened = true;
+                self.set_activity(ActivityKind::Info, "Copy a file path to clipboard, then click Attach.");
+            }
+        }
+        if scr_resp.clicked() {
+            self.settings.screen_share_enabled = !self.settings.screen_share_enabled;
+            self.settings.save();
+            self.set_activity(
+                ActivityKind::Info,
+                if self.settings.screen_share_enabled { "Screen awareness enabled." } else { "Screen awareness disabled." },
+            );
+        }
+        if send_resp.clicked() {
+            if working {
+                self.stop_all(ctx, "Stopped. Voice and desktop actions are off.");
+            } else if !self.draft.trim().is_empty() {
+                self.submit_draft(ctx);
             }
         }
     }
@@ -2359,232 +2635,221 @@ impl SkyDeskApp {
         let mut s = self.settings.clone();
         let mut done_clicked = false;
         let mut open_folder = false;
-        let inner = Rect::from_min_max(Pos2::new(rect.left() + 16.0, rect.top() + 10.0), Pos2::new(rect.right() - 16.0, rect.bottom() - 10.0));
+        let dark = s.dark_mode;
+        let border_col = if dark { DARK_HAIRLINE } else { HAIRLINE };
+        let ink = if dark { DARK_TEXT } else { TEXT };
+        let ink_sec = if dark { DARK_TEXT_SEC } else { TEXT_SECONDARY };
+        let sub_nav_bg = if dark { rgba(20, 29, 46, 200) } else { rgba(242, 247, 253, 255) };
+        let p = ui.painter().clone();
 
+        // Compact 7-section left Settings sidebar (matching concept board).
+        let sub_w = 148.0;
+        let sub_rect = Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + sub_w, rect.bottom()));
+        p.rect_filled(sub_rect, 0.0, sub_nav_bg);
+        p.line_segment([Pos2::new(sub_rect.right(), sub_rect.top()), Pos2::new(sub_rect.right(), sub_rect.bottom())], Stroke::new(1.0_f32, border_col));
+
+        let sub_in = sub_rect.shrink2(Vec2::new(10.0, 14.0));
+        p.text(Pos2::new(sub_in.left() + 8.0, sub_in.top() + 8.0), Align2::LEFT_CENTER, "Settings", font_semibold(13.0), ink);
+        for (i, sec) in SettingsSection::ALL.iter().enumerate() {
+            let active = self.settings_section == *sec;
+            let row = Rect::from_min_size(Pos2::new(sub_in.left(), sub_in.top() + 28.0 + i as f32 * 32.0), Vec2::new(sub_in.width(), 28.0));
+            let resp = ui.interact(row, Id::new(("set_sec", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if active {
+                p.rect_filled(row, 8.0, if dark { rgba(29, 132, 245, 58) } else { ACCENT_SOFT });
+            } else if resp.hovered() {
+                p.rect_filled(row, 8.0, if dark { white_a(12) } else { ink_a(10) });
+            }
+            p.text(
+                Pos2::new(row.left() + 12.0, row.center().y),
+                Align2::LEFT_CENTER,
+                sec.label(),
+                if active { font_semibold(12.2) } else { font_prop(12.2) },
+                if active { ACCENT } else { ink_sec },
+            );
+            if resp.clicked() {
+                self.settings_section = *sec;
+            }
+        }
+
+        let inner = Rect::from_min_max(
+            Pos2::new(sub_rect.right() + 20.0, rect.top() + 16.0),
+            Pos2::new(rect.right() - 20.0, rect.bottom() - 16.0),
+        );
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+            // Ensure TextEdit & ComboBox inputs always match the active light/dark theme cleanly!
+            let input_bg = if dark { DARK_CARD } else { CARD_BG };
+            let v = ui.visuals_mut();
+            v.extreme_bg_color = input_bg;
+            v.widgets.inactive.bg_fill = input_bg;
+            v.widgets.inactive.weak_bg_fill = input_bg;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border_col);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, ink);
+            v.widgets.hovered.bg_fill = input_bg;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, ACCENT);
+            v.widgets.active.bg_fill = input_bg;
+            v.widgets.active.bg_stroke = Stroke::new(1.4_f32, ACCENT);
             ui.set_width(inner.width());
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             ScrollArea::vertical()
                 .id_salt("settings_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Header.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Settings").font(font_semibold(14.0)).color(TEXT));
-                        ui.label(RichText::new("SkyDesk · local build").font(font_prop(11.0)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new(self.settings_section.label()).font(font_semibold(15.5)).color(ink));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if soft_button(ui, "settings_done", "Done", true, 62.0) {
+                            if soft_button(ui, "settings_done", "Back", false, 58.0) {
                                 done_clicked = true;
                             }
                         });
                     });
-                    ui.add_space(2.0);
-
-                    section_label(ui, "BEHAVIOR");
-                    switch_row(ui, "set_keep_focus", "Keep focus in SkyDesk", "The composer stays focused after a task finishes.", &mut s.keep_focus);
-                    switch_row(ui, "set_virtual_cursor", "Dedicated virtual cursor", "Uses SkyDesk's own glowing cursor and restores your laptop mouse.", &mut s.virtual_cursor);
-                    switch_row(ui, "set_human_yield", "Yield when I touch mouse/keyboard", "Pauses actions when you take control (quiet-period guard).", &mut s.human_yield);
-                    switch_row(ui, "set_local_only", "Local-only mode", "Never make any cloud network call (uses local commands/math/Parakeet).", &mut s.local_only_mode);
-                    switch_row(ui, "set_tts", "Offline spoken replies (TTS)", "Uses local Piper TTS (falls back to Windows SAPI voice).", &mut s.tts_enabled);
-                    switch_row(ui, "set_confirm_risk", "Confirm risky actions", "Prompts before delete, shutdown, registry, or send actions.", &mut s.confirm_risky_actions);
-                    switch_row(ui, "set_dark_mode", "Dark mode shell", "Switch between Light Frosted Glass (default) and Dark Glass.", &mut s.dark_mode);
-                    switch_row(ui, "set_type_while", "Type to SkyDesk while it controls your apps", "The hotkey still brings the composer forward.", &mut s.type_while_controlling);
-                    switch_row(ui, "set_save_rec", "Save task recordings", "Keeps a local copy of desktop-control input on this PC.", &mut s.save_recordings);
-                    switch_row(ui, "set_rec_mic", "Include microphone in recordings", "Applies when task recordings are on.", &mut s.recording_mic);
-
                     ui.add_space(4.0);
-                    section_label(ui, "RECORDINGS");
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Save recordings to").font(font_prop(12.5)).color(TEXT_SECONDARY));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if soft_button(ui, "open_recordings_folder", "Open recordings folder", false, 154.0) {
-                                open_folder = true;
-                            }
-                        });
-                    });
-                    ui.add(
-                        TextEdit::singleline(&mut s.recordings_dir)
-                            .desired_width(f32::INFINITY)
-                            .font(font_prop(12.0))
-                            .margin(Margin::symmetric(8, 6)),
-                    );
 
-                    ui.add_space(4.0);
-                    section_label(ui, "REASONING & SPEED");
-                    combo_row(ui, "Reasoning", "set_reasoning", &mut s.reasoning, &[
-                        ("none", "None"), ("xlow", "Extra low"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("2xhigh", "2× high"), ("3xhigh", "3× high"), ("max", "Max"),
-                    ]);
-                    combo_row(ui, "Model speed", "set_model_speed", &mut s.model_speed, &[
-                        ("fast", "Default"), ("instant", "Instant"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("extra-high", "Extra high"), ("pro", "Pro"), ("max", "Max"),
-                    ]);
-                    combo_row(ui, "Cursor speed", "set_cursor_speed", &mut s.cursor_speed, &[
-                        ("deliberate", "Deliberate"), ("balanced", "Balanced"), ("fast", "Fast"),
-                    ]);
-                    combo_row(ui, "Launcher shortcut", "set_shortcut", &mut s.launcher_shortcut, &[
-                        ("ControlSpace", "Ctrl + Space"), ("ControlShiftSpace", "Ctrl + Shift + Space"), ("ControlAltSpace", "Ctrl + Alt + Space"),
-                    ]);
-                    ui.label(RichText::new("Ctrl + Space summons the composer. Ctrl + Shift + Space also starts listening.").font(font_prop(10.5)).color(TEXT_TERTIARY));
-
-                    ui.add_space(4.0);
-                    section_label(ui, "VOICE ENGINE & FREE AI BRAIN");
-                    combo_row(ui, "Speech-to-text", "set_voice_engine", &mut s.voice_engine, &[
-                        ("parakeet", "Parakeet TDT 0.6B v2 (local CPU, default)"),
-                        ("sapi", "Windows Speech (built-in, zero download)"),
-                        ("gemini_live", "Gemini Live (gemini-live-1, real-time audio, free-tier)"),
-                    ]);
-                    if s.voice_engine == "gemini_live" {
-                        ui.label(RichText::new("Uses GOOGLE_API_KEY env var or DPAPI Gemini key below. Never enables billing or switches to paid models; stops gracefully on quota exhaustion. Max session: 60 min.").font(font_prop(10.0)).color(TEXT_TERTIARY));
-                    }
-                    switch_row(
-                        ui,
-                        "set_screen_share",
-                        "Live screen awareness (event-driven)",
-                        "0 frames when idle; instant 768px JPEG on voice command, window switch, and right after each desktop action.",
-                        &mut s.screen_share_enabled,
-                    );
-                    if s.screen_share_enabled {
-                        let iv_opts: &[(&str, &str)] = &[
-                            ("1000", "Every 1s"),
-                            ("2000", "Every 2s (default)"),
-                            ("3000", "Every 3s"),
-                            ("5000", "Every 5s"),
-                            ("10000", "Every 10s"),
-                        ];
-                        let mut iv_str = s.screen_share_interval_ms.to_string();
-                        combo_row(ui, "Screen interval", "set_screen_interval", &mut iv_str, iv_opts);
-                        if let Ok(parsed) = iv_str.parse::<u64>() {
-                            s.screen_share_interval_ms = parsed;
+                    match self.settings_section {
+                        SettingsSection::General => {
+                            switch_row(ui, "set_keep_focus", "Keep focus in SkyDesk", "Stay focused in the command composer after tasks finish.", &mut s.keep_focus);
+                            switch_row(ui, "set_type_while", "Type while controlling apps", "Allow summoning the composer during active tasks.", &mut s.type_while_controlling);
+                            switch_row(ui, "set_confirm_risk", "Confirm consequential actions", "Prompt before delete, overwrite, shutdown, or submit.", &mut s.confirm_risky_actions);
+                            combo_row(ui, "Launcher shortcut", "set_shortcut", &mut s.launcher_shortcut, &[
+                                ("ControlSpace", "Ctrl + Space"),
+                                ("ControlShiftSpace", "Ctrl + Shift + Space"),
+                                ("ControlAltSpace", "Ctrl + Alt + Space"),
+                            ]);
+                            ui.label(RichText::new("Ctrl + Space opens composer · Ctrl + Shift + Space starts listening.").font(font_prop(10.5)).color(TEXT_TERTIARY));
                         }
-                        let mons = screen_perception::list_monitors();
-                        if !mons.is_empty() {
-                            let mon_idx = s.screen_share_monitor.min(mons.len().saturating_sub(1));
-                            let mon_label = mons[mon_idx].name.clone();
+                        SettingsSection::VoiceAudio => {
+                            combo_row(ui, "Speech engine", "set_voice_engine", &mut s.voice_engine, &[
+                                ("parakeet", "Parakeet TDT 0.6B v2 (local CPU)"),
+                                ("sapi", "Windows Speech (built-in)"),
+                                ("gemini_live", "Gemini Live (gemini-live-1, free tier)"),
+                            ]);
+                            switch_row(ui, "set_tts", "Spoken replies (TTS)", "Uses local Piper voice with Windows SAPI fallback.", &mut s.tts_enabled);
+                            switch_row(ui, "set_save_rec", "Save task recordings", "Stores local desktop-control recordings on this PC.", &mut s.save_recordings);
+                            switch_row(ui, "set_rec_mic", "Include microphone", "Applies when task recordings are enabled.", &mut s.recording_mic);
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Monitor").font(font_prop(12.5)).color(TEXT_SECONDARY));
+                                ui.label(RichText::new("Recordings folder").font(font_prop(12.2)).color(ink_sec));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("set_screen_monitor")
-                                        .width(230.0)
-                                        .selected_text(RichText::new(mon_label).size(11.5).color(TEXT))
-                                        .show_ui(ui, |ui| {
-                                            for m in &mons {
-                                                ui.selectable_value(&mut s.screen_share_monitor, m.index, &m.name);
-                                            }
-                                        });
+                                    if soft_button(ui, "open_recordings_folder", "Open folder", false, 92.0) {
+                                        open_folder = true;
+                                    }
                                 });
                             });
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "Stats: {} sent · {} unchanged skipped · {} sensitive skipped{}",
-                                self.screen_sched.frames_sent,
-                                self.screen_sched.skipped_unchanged,
-                                self.screen_sched.skipped_sensitive,
-                                if self.screen_sched.paused_quota { " · PAUSED (quota)" } else { "" }
-                            ))
-                            .font(font_prop(10.0))
-                            .color(if self.screen_sched.paused_quota { WARN_AMBER } else { TEXT_TERTIARY }),
-                        );
-                    }
-                    combo_row(ui, "AI provider", "set_ai_provider", &mut s.ai_provider, &[
-                        ("off", "Off (local commands only)"),
-                        ("groq", "Groq Free Tier (openai/gpt-oss-20b)"),
-                        ("gemini", "Gemini Free Tier (Google AI Studio + Vision)"),
-                        ("openrouter", "OpenRouter (:free models only)"),
-                        ("ollama", "Ollama (100% local CPU, ~1–2 GB RAM)"),
-                    ]);
-                    ui.label(RichText::new("Zero-cost policy: Cerebras (card/trial) & Grok/xAI (paid) are excluded.").font(font_prop(10.0)).color(TEXT_TERTIARY));
-                    if s.ai_provider != "off" {
-                        let def_model = ai::default_model(&s.ai_provider);
-                        ui.label(RichText::new("Model (leave blank for free-tier default)").font(font_prop(10.5)).color(TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut s.ai_model)
-                                .hint_text(RichText::new(def_model).size(11.5).color(TEXT_TERTIARY))
-                                .desired_width(f32::INFINITY)
-                                .font(font_prop(12.0))
-                                .margin(Margin::symmetric(8, 5)),
-                        );
-                        if s.ai_provider == "ollama" {
-                            ui.label(RichText::new("Ollama endpoint").font(font_prop(10.5)).color(TEXT_SECONDARY));
                             ui.add(
-                                TextEdit::singleline(&mut s.ai_endpoint)
-                                    .hint_text(RichText::new("http://localhost:11434/api/chat").size(11.5).color(TEXT_TERTIARY))
+                                TextEdit::singleline(&mut s.recordings_dir)
                                     .desired_width(f32::INFINITY)
-                                    .font(font_prop(12.0))
+                                    .font(font_prop(11.8))
                                     .margin(Margin::symmetric(8, 5)),
                             );
-                        } else {
-                            ui.label(RichText::new("Free-tier API key (Windows DPAPI encrypted)").font(font_prop(10.5)).color(TEXT_SECONDARY));
-                            let key_resp = ui.add(
-                                TextEdit::singleline(&mut s.ai_api_key)
-                                    .password(true)
-                                    .hint_text(RichText::new("Paste your free API key here").size(11.5).color(TEXT_TERTIARY))
-                                    .desired_width(f32::INFINITY)
-                                    .font(font_prop(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
-                            );
-                            if key_resp.changed() {
-                                providers::clear_all_cooldowns();
-                                self.live_quota_exhausted_until = None;
-                                self.screen_sched.paused_quota = false;
-                            }
                         }
-                        if s.ai_provider != "gemini" && !s.local_only_mode {
-                            ui.label(RichText::new("Optional Gemini free key (for Tier 2 screen vision)").font(font_prop(10.5)).color(TEXT_SECONDARY));
-                            let gkey_resp = ui.add(
-                                TextEdit::singleline(&mut s.gemini_api_key)
-                                    .password(true)
-                                    .hint_text(RichText::new("GOOGLE_API_KEY (optional)").size(11.5).color(TEXT_TERTIARY))
-                                    .desired_width(f32::INFINITY)
-                                    .font(font_prop(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
+                        SettingsSection::Appearance => {
+                            switch_row(ui, "set_dark_mode", "Dark slate theme", "Switch between Light Frosted (default) and Dark Slate.", &mut s.dark_mode);
+                            switch_row(ui, "set_virtual_cursor", "Targeting ring on real cursor", "Highlights real Windows cursor moves & clicks (no fake arrow).", &mut s.virtual_cursor);
+                            combo_row(ui, "Cursor speed", "set_cursor_speed", &mut s.cursor_speed, &[
+                                ("deliberate", "Deliberate"), ("balanced", "Balanced"), ("fast", "Fast"),
+                            ]);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Windows reduced motion: {}", if self.orb_ctrl.reduced_motion { "Enabled (static orb respected)" } else { "Off (subtle state transitions active)" }))
+                                    .font(font_prop(11.5))
+                                    .color(ink_sec),
                             );
-                            if gkey_resp.changed() {
-                                providers::clear_cooldown("gemini");
-                                self.live_quota_exhausted_until = None;
-                                self.screen_sched.paused_quota = false;
-                            }
                         }
-                        let (req_n, tok_n, rl_n, on_cd) = providers::usage_summary(&s.ai_provider);
-                        let usage_line = format!(
-                            "Session usage ({}): {} reqs · ~{} tokens · {} 429s{}",
-                            s.ai_provider,
-                            req_n,
-                            tok_n,
-                            rl_n,
-                            if on_cd { " · COOLDOWN" } else { "" }
-                        );
-                        ui.label(RichText::new(usage_line).font(font_prop(10.5)).color(if on_cd { WARN_AMBER } else { TEXT_TERTIARY }));
-                        ui.horizontal(|ui| {
-                            if soft_button(ui, "test_ai_speed", "Test AI Speed (ms)", false, 148.0) {
-                                self.ai_speed_status = Some("Testing…".to_string());
-                                let tx = self.engine_tx.clone();
-                                let ctx2 = ctx.clone();
-                                let cfg = s.clone();
-                                thread::spawn(move || {
-                                    let r = ai::test_connection(&cfg);
-                                    let _ = tx.send(EngineMsg::SpeedTest(r));
-                                    ctx2.request_repaint();
+                        SettingsSection::AiModels => {
+                            combo_row(ui, "AI provider", "set_ai_provider", &mut s.ai_provider, &[
+                                ("off", "Off (local commands only)"),
+                                ("groq", "Groq Free Tier (openai/gpt-oss-20b)"),
+                                ("gemini", "Gemini Free Tier (AI Studio + Vision)"),
+                                ("openrouter", "OpenRouter (:free models only)"),
+                                ("ollama", "Ollama (100% local CPU)"),
+                            ]);
+                            combo_row(ui, "Reasoning", "set_reasoning", &mut s.reasoning, &[
+                                ("none", "None"), ("xlow", "Extra low"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"),
+                            ]);
+                            combo_row(ui, "Model speed", "set_model_speed", &mut s.model_speed, &[
+                                ("fast", "Default"), ("instant", "Instant"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("pro", "Pro"),
+                            ]);
+                            if s.ai_provider != "off" {
+                                let def_model = ai::default_model(&s.ai_provider);
+                                ui.label(RichText::new("Model (blank = free-tier default)").font(font_prop(11.0)).color(ink_sec));
+                                ui.add(TextEdit::singleline(&mut s.ai_model).hint_text(def_model).desired_width(f32::INFINITY).font(font_prop(11.8)).margin(Margin::symmetric(8, 5)));
+                                if s.ai_provider == "ollama" {
+                                    ui.label(RichText::new("Ollama endpoint").font(font_prop(11.0)).color(ink_sec));
+                                    ui.add(TextEdit::singleline(&mut s.ai_endpoint).hint_text("http://localhost:11434/api/chat").desired_width(f32::INFINITY).font(font_prop(11.8)).margin(Margin::symmetric(8, 5)));
+                                } else {
+                                    ui.label(RichText::new("API key (DPAPI encrypted)").font(font_prop(11.0)).color(ink_sec));
+                                    let kr = ui.add(TextEdit::singleline(&mut s.ai_api_key).password(true).hint_text("Paste free API key").desired_width(f32::INFINITY).font(font_prop(11.8)).margin(Margin::symmetric(8, 5)));
+                                    if kr.changed() {
+                                        providers::clear_all_cooldowns();
+                                        self.live_quota_exhausted_until = None;
+                                        self.screen_sched.paused_quota = false;
+                                    }
+                                }
+                                if s.ai_provider != "gemini" && !s.local_only_mode {
+                                    ui.label(RichText::new("Optional Gemini key (screen vision)").font(font_prop(11.0)).color(ink_sec));
+                                    let gkr = ui.add(TextEdit::singleline(&mut s.gemini_api_key).password(true).hint_text("GOOGLE_API_KEY (optional)").desired_width(f32::INFINITY).font(font_prop(11.8)).margin(Margin::symmetric(8, 5)));
+                                    if gkr.changed() {
+                                        providers::clear_cooldown("gemini");
+                                        self.live_quota_exhausted_until = None;
+                                        self.screen_sched.paused_quota = false;
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    if soft_button(ui, "test_ai_speed", "Test speed", false, 100.0) {
+                                        self.ai_speed_status = Some("Testing…".to_string());
+                                        let tx = self.engine_tx.clone();
+                                        let ctx2 = ctx.clone();
+                                        let cfg = s.clone();
+                                        thread::spawn(move || {
+                                            let r = ai::test_connection(&cfg);
+                                            let _ = tx.send(EngineMsg::SpeedTest(r));
+                                            ctx2.request_repaint();
+                                        });
+                                    }
+                                    if let Some(status) = &self.ai_speed_status {
+                                        ui.label(RichText::new(status).font(font_prop(11.0)).color(if status.starts_with("Connected") { OK_GREEN } else { ink_sec }));
+                                    }
                                 });
                             }
-                            if let Some(status) = &self.ai_speed_status {
-                                ui.label(RichText::new(status).font(font_prop(11.0)).color(if status.starts_with("Connected") { OK_GREEN } else { TEXT_SECONDARY }));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Custom instructions").font(font_prop(11.0)).color(ink_sec));
+                            ui.add(TextEdit::multiline(&mut s.custom_instructions).desired_width(f32::INFINITY).desired_rows(2).hint_text("Keep replies concise...").font(font_prop(11.8)).margin(Margin::symmetric(8, 6)));
+                        }
+                        SettingsSection::Privacy => {
+                            switch_row(ui, "set_local_only", "Local-only mode", "Block all cloud requests (local commands & Parakeet only).", &mut s.local_only_mode);
+                            switch_row(ui, "set_human_yield", "Yield on user input", "Pause automation immediately when you touch mouse or keyboard.", &mut s.human_yield);
+                            switch_row(ui, "set_screen_share", "Screen awareness", "Captures only on command, window switch, or post-action.", &mut s.screen_share_enabled);
+                            if s.screen_share_enabled {
+                                let mut iv_str = s.screen_share_interval_ms.to_string();
+                                combo_row(ui, "Capture interval", "set_screen_interval", &mut iv_str, &[
+                                    ("1000", "1s"), ("2000", "2s (default)"), ("3000", "3s"), ("5000", "5s"),
+                                ]);
+                                if let Ok(v) = iv_str.parse::<u64>() { s.screen_share_interval_ms = v; }
+                                ui.label(
+                                    RichText::new(format!("Frames: {} sent · {} unchanged skipped · {} sensitive skipped",
+                                        self.screen_sched.frames_sent, self.screen_sched.skipped_unchanged, self.screen_sched.skipped_sensitive))
+                                        .font(font_prop(10.5))
+                                        .color(TEXT_TERTIARY),
+                                );
                             }
-                        });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("API keys are encrypted with Windows DPAPI and never logged or committed.").font(font_prop(11.0)).color(TEXT_TERTIARY));
+                        }
+                        SettingsSection::Performance => {
+                            let sync = crate::desktop_state::snapshot();
+                            ui.label(RichText::new(diagnostics::format_perf_summary()).font(font_mono(10.8)).color(ink));
+                            ui.label(RichText::new(format!("DesktopState rev={} · sync_events={} · stale_rejections={} · dialogs={}", sync.state_revision, sync.sync_events_total, sync.stale_rejections, sync.open_dialog_count)).font(font_mono(10.5)).color(ink_sec));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Recent diagnostics").font(font_semibold(12.0)).color(ink));
+                            ui.label(RichText::new(diagnostics::format_recent(14)).font(font_mono(9.8)).color(ink_sec));
+                        }
+                        SettingsSection::About => {
+                            ui.label(RichText::new("SkyDesk v0.1.0").font(font_semibold(14.0)).color(ink));
+                            ui.label(RichText::new("Zero-cost, local-first Windows desktop AI assistant built in Rust.").font(font_prop(12.0)).color(ink_sec));
+                            ui.label(RichText::new("Features: DWM 4-corner snapping, ApplicationRegistry (.lnk cwd-safe), WinEvent state sync, UIA & CDP semantic control, Parakeet / Gemini Live voice.").font(font_prop(11.5)).color(ink_sec));
+                        }
                     }
-
-                    ui.add_space(4.0);
-                    section_label(ui, "CUSTOM INSTRUCTIONS");
-                    ui.add(
-                        TextEdit::multiline(&mut s.custom_instructions)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(3)
-                            .hint_text(RichText::new("e.g. Keep replies short and confirm before closing anything.").size(12.0).color(TEXT_TERTIARY))
-                            .font(font_prop(12.0))
-                            .margin(Margin::symmetric(8, 8)),
-                    );
-                    ui.label(RichText::new("Included with every AI request when a free AI brain is on. Stored locally with your settings.").font(font_prop(10.5)).color(TEXT_TERTIARY));
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Changes are saved automatically.").font(font_prop(10.5)).color(TEXT_TERTIARY));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Changes save automatically.").font(font_prop(10.5)).color(TEXT_TERTIARY));
                 });
         });
 
@@ -2603,13 +2868,13 @@ impl SkyDeskApp {
             let _ = fs::create_dir_all(&dir);
             match std::process::Command::new("explorer.exe").arg(&dir).spawn() {
                 Ok(_) => self.set_activity(ActivityKind::Success, format!("Opened recordings folder: {}", dir.display())),
-                Err(e) => self.set_activity(ActivityKind::Error, format!("Could not open the recordings folder: {e}")),
+                Err(e) => self.set_activity(ActivityKind::Error, format!("Could not open recordings folder: {e}")),
             }
         }
         if done_clicked {
             self.show_settings = false;
+            self.nav_page = NavPage::Home;
         }
-        let _ = ctx;
     }
 
     // ------------------------------------------------------------- overlays / menu
@@ -2975,6 +3240,29 @@ impl SkyDeskApp {
                     self.live_caption = Some(self.live_in_buf.clone());
                     self.live_caption_sender = "You (Live)".to_string();
 
+                    // Incremental execution-first pipeline: as soon as a safe reversible app-launch
+                    // phrase is recognized mid-utterance (e.g. "Open OBS Studio and then..."),
+                    // resolve & prepare/launch in the background without waiting for TurnComplete!
+                    if let Some(prep_app) = self.live_intent.update_partial(&self.live_in_buf) {
+                        let rev = self.live_intent.revision;
+                        let cancel = agent::controller::global().cancel_token();
+                        diagnostics::record(0, "incremental_prep", true, format!("rev={rev} app='{prep_app}'"));
+                        self.set_activity(ActivityKind::Info, format!("Preparing {prep_app}…"));
+                        thread::spawn(move || {
+                            let res = {
+                                let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
+                                reg.open_app(&prep_app, &cancel)
+                            };
+                            diagnostics::record(
+                                0,
+                                "incremental_prep_done",
+                                res.ok,
+                                format!("rev={rev} app='{prep_app}' action={} verified={} wd='{}' {}ms",
+                                    res.action, res.verified, res.working_dir, res.elapsed_ms),
+                            );
+                        });
+                    }
+
                     // Spoken approval ONLY when a real unexpired pending action exists.
                     if let Some(pending) = self.approvals.active().cloned() {
                         if agent::approval::is_explicit_approval(&text) {
@@ -3008,6 +3296,7 @@ impl SkyDeskApp {
                     self.live_caption_sender = "Gemini Live".to_string();
                 }
                 LiveEvent::TurnComplete => {
+                    self.live_intent.reset();
                     if !self.live_in_buf.trim().is_empty() {
                         let in_full = std::mem::take(&mut self.live_in_buf);
                         self.conversations.record_user(in_full.trim(), None);
@@ -3235,6 +3524,9 @@ impl SkyDeskApp {
                         }
 
                         let ver_state = if !res.ok {
+                            if is_mut {
+                                agent::controller::global().record_failure(&res.name, &call.arguments);
+                            }
                             "failed"
                         } else if res.verified {
                             "verified"

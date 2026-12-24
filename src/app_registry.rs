@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_TTL_SECS: u64 = 6 * 3600;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -37,6 +38,12 @@ pub struct AppEntry {
     pub exe_name: String,
     pub exe_path: String,
     pub shortcut_path: String,
+    #[serde(default)]
+    pub shortcut_target: String,
+    #[serde(default)]
+    pub shortcut_args: String,
+    #[serde(default)]
+    pub working_dir: String,
     pub app_id: String, // Store / AUMID for `shell:AppsFolder\<app_id>`
     pub publisher: String,
     pub install_location: String,
@@ -61,12 +68,26 @@ pub struct MatchCandidate {
     pub exe_name: String,
     pub exe_path: String,
     pub shortcut_path: String,
+    pub shortcut_target: String,
+    pub shortcut_args: String,
+    pub working_dir: String,
     pub app_id: String,
     pub running: bool,
     pub confidence: f32,
     pub stage: String,
     pub reason: String,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchAttempt {
+    pub method: String,
+    pub executable: String,
+    pub working_dir: String,
+    pub args: String,
+    pub ok: bool,
+    pub failure_category: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,9 +110,16 @@ pub struct AppOpenResult {
     pub window_title: String,
     pub window_state: String,
     pub hwnd: isize,
+    pub pid: u32,
     pub confidence: f32,
     pub stage: String,
     pub launch_method: String,
+    pub working_dir: String,
+    pub failure_category: String,
+    #[serde(default)]
+    pub attempts: Vec<LaunchAttempt>,
+    #[serde(default)]
+    pub error_dialogs: Vec<win::DialogSnapshot>,
     pub elapsed_ms: u64,
     pub message: String,
     pub candidates: Vec<MatchCandidate>,
@@ -99,6 +127,8 @@ pub struct AppOpenResult {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RegistryCache {
+    #[serde(default)]
+    schema_version: u32,
     updated_secs: u64,
     apps: Vec<AppEntry>,
     #[serde(default)]
@@ -401,6 +431,9 @@ fn scan_start_menu_shortcuts() -> Vec<AppEntry> {
                     exe_name: String::new(),
                     exe_path: String::new(),
                     shortcut_path: path.to_string_lossy().to_string(),
+                    shortcut_target: String::new(),
+                    shortcut_args: String::new(),
+                    working_dir: String::new(),
                     app_id: String::new(),
                     publisher: String::new(),
                     install_location: String::new(),
@@ -469,6 +502,31 @@ Get-StartApps | ForEach-Object {
   $res.Add(@{ d=[string]$_.Name; e=''; p=''; pub=''; loc=''; id=[string]$_.AppID; src='start_apps' })
 }
 
+# 4. Start Menu .lnk shortcut metadata (TargetPath, Arguments, WorkingDirectory — critical for OBS Studio etc.!)
+$ws = New-Object -ComObject WScript.Shell
+foreach ($root in @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs")) {
+  if (-not (Test-Path $root)) { continue }
+  Get-ChildItem $root -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $sc = $ws.CreateShortcut($_.FullName)
+      $tgt = [string]$sc.TargetPath
+      if (-not $tgt -or $tgt.ToLower().Contains('uninstall')) { return }
+      $res.Add(@{
+        d=[System.IO.Path]::GetFileNameWithoutExtension($_.Name);
+        e=[System.IO.Path]::GetFileName($tgt);
+        p=$tgt;
+        lnk=[string]$_.FullName;
+        args=[string]$sc.Arguments;
+        wd=[string]$sc.WorkingDirectory;
+        pub='';
+        loc='';
+        id='';
+        src='start_menu_lnk'
+      })
+    } catch {}
+  }
+}
+
 $res | ConvertTo-Json -Compress -Depth 3
 "#;
         let mut cmd = Command::new("powershell.exe");
@@ -508,6 +566,10 @@ $res | ConvertTo-Json -Compress -Depth 3
             let pub_name = v.get("pub").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let loc = v.get("loc").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let app_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let lnk_path = v.get("lnk").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let sc_args = v.get("args").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let wd = v.get("wd").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let sc_target = if src == "start_menu_lnk" { exe_path.clone() } else { String::new() };
             let stem = Path::new(&exe_name)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -517,7 +579,10 @@ $res | ConvertTo-Json -Compress -Depth 3
                 display_name: d,
                 exe_name,
                 exe_path,
-                shortcut_path: String::new(),
+                shortcut_path: lnk_path,
+                shortcut_target: sc_target,
+                shortcut_args: sc_args,
+                working_dir: wd,
                 app_id,
                 publisher: pub_name,
                 install_location: loc,
@@ -577,6 +642,15 @@ fn merge_entries(base: Vec<AppEntry>) -> Vec<AppEntry> {
             }
             if existing.shortcut_path.is_empty() && !entry.shortcut_path.is_empty() {
                 existing.shortcut_path = entry.shortcut_path;
+            }
+            if existing.shortcut_target.is_empty() && !entry.shortcut_target.is_empty() {
+                existing.shortcut_target = entry.shortcut_target;
+            }
+            if existing.shortcut_args.is_empty() && !entry.shortcut_args.is_empty() {
+                existing.shortcut_args = entry.shortcut_args;
+            }
+            if existing.working_dir.is_empty() && !entry.working_dir.is_empty() {
+                existing.working_dir = entry.working_dir;
             }
             if existing.app_id.is_empty() && !entry.app_id.is_empty() {
                 existing.app_id = entry.app_id;
@@ -713,7 +787,9 @@ impl ApplicationRegistry {
             .ok()
             .and_then(|s| serde_json::from_str::<RegistryCache>(&s).ok())
             .unwrap_or_default();
-        let stale = cache.apps.is_empty() || epoch_secs().saturating_sub(cache.updated_secs) > CACHE_TTL_SECS;
+        let stale = cache.schema_version < CACHE_SCHEMA_VERSION
+            || cache.apps.is_empty()
+            || epoch_secs().saturating_sub(cache.updated_secs) > CACHE_TTL_SECS;
         if stale {
             let mut reg = Self { cache };
             reg.refresh();
@@ -729,6 +805,7 @@ impl ApplicationRegistry {
     pub fn from_entries(apps: Vec<AppEntry>) -> Self {
         Self {
             cache: RegistryCache {
+                schema_version: CACHE_SCHEMA_VERSION,
                 updated_secs: epoch_secs(),
                 apps,
                 usage: HashMap::new(),
@@ -754,6 +831,7 @@ impl ApplicationRegistry {
             }
         }
         self.cache.apps = merged;
+        self.cache.schema_version = CACHE_SCHEMA_VERSION;
         self.cache.updated_secs = epoch_secs();
         self.sync_running_state();
         self.save();
@@ -812,6 +890,9 @@ impl ApplicationRegistry {
                         exe_name: format!("{}.exe", w.exe_stem),
                         exe_path: w.exe_path,
                         shortcut_path: String::new(),
+                        shortcut_target: String::new(),
+                        shortcut_args: String::new(),
+                        working_dir: String::new(),
                         app_id: String::new(),
                         publisher: String::new(),
                         install_location: String::new(),
@@ -859,6 +940,9 @@ impl ApplicationRegistry {
                     exe_name: app.exe_name.clone(),
                     exe_path: app.exe_path.clone(),
                     shortcut_path: app.shortcut_path.clone(),
+                    shortcut_target: app.shortcut_target.clone(),
+                    shortcut_args: app.shortcut_args.clone(),
+                    working_dir: app.working_dir.clone(),
                     app_id: app.app_id.clone(),
                     running: app.running,
                     confidence: (conf * 100.0).round() / 100.0,
@@ -884,6 +968,14 @@ impl ApplicationRegistry {
     }
 
     fn resolve_with_candidates(&self, query: &str, candidates: Vec<MatchCandidate>) -> ResolutionResult {
+        // Deduplicate candidates sharing identical normalized display name so clarification
+        // never asks "Did you mean Microsoft Edge, Microsoft Edge?".
+        let mut seen_names = HashSet::new();
+        let candidates: Vec<MatchCandidate> = candidates
+            .into_iter()
+            .filter(|c| seen_names.insert(c.display_name.to_lowercase()))
+            .collect();
+
         if candidates.is_empty() {
             return ResolutionResult {
                 ok: false,
@@ -942,6 +1034,9 @@ impl ApplicationRegistry {
                         exe_name: app.exe_name.clone(),
                         exe_path: app.exe_path.clone(),
                         shortcut_path: app.shortcut_path.clone(),
+                        shortcut_target: app.shortcut_target.clone(),
+                        shortcut_args: app.shortcut_args.clone(),
+                        working_dir: app.working_dir.clone(),
                         app_id: app.app_id.clone(),
                         running: app.running,
                         confidence: 0.90,
@@ -976,6 +1071,68 @@ impl ApplicationRegistry {
         }
     }
 
+    /// Selects a verified launch working directory — NEVER SkyDesk's own cwd!
+    /// Preference: shortcut WorkingDirectory -> executable's parent directory (if exists).
+    pub fn resolve_launch_working_dir(target: &MatchCandidate, exe: &str) -> String {
+        if !target.working_dir.trim().is_empty() && Path::new(target.working_dir.trim()).is_dir() {
+            return target.working_dir.trim().to_string();
+        }
+        if !exe.trim().is_empty() {
+            if let Some(parent) = Path::new(exe).parent() {
+                if parent.is_dir() {
+                    return parent.to_string_lossy().to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn split_windows_args(raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        for ch in raw.trim().chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                c if c.is_whitespace() && !in_quotes => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    pub fn classify_launch_failure(err: &str) -> &'static str {
+        let low = err.to_lowercase();
+        if low.contains("directory name is invalid") || low.contains("os error 267") || low.contains("locale") {
+            "invalid_working_dir"
+        } else if low.contains("cannot find the file") || low.contains("os error 2") || low.contains("not found") {
+            "invalid_exe_path"
+        } else if low.contains("access is denied") || low.contains("os error 5") || low.contains("elevation") {
+            "permission_failure"
+        } else if low.contains("dll") || low.contains("vcruntime") || low.contains("missing dependency") {
+            "missing_dependency"
+        } else if low.contains("already running") || low.contains("another instance") {
+            "existing_instance_conflict"
+        } else if low.contains("argument") || low.contains("invalid option") || low.contains("unknown flag") {
+            "invalid_arguments"
+        } else if low.contains("runtime") || low.contains(".net") {
+            "missing_runtime"
+        } else if low.contains("crash") || low.contains("exit") {
+            "startup_crash"
+        } else if low.contains("dialog") {
+            "error_dialog"
+        } else {
+            "unknown"
+        }
+    }
+
     pub fn open_app(&mut self, query: &str, cancel: &AtomicBool) -> AppOpenResult {
         let t0 = std::time::Instant::now();
         let res = self.resolve(query);
@@ -989,9 +1146,14 @@ impl ApplicationRegistry {
                 window_title: String::new(),
                 window_state: String::new(),
                 hwnd: 0,
+                pid: 0,
                 confidence: res.candidates.first().map(|c| c.confidence).unwrap_or(0.0),
                 stage: "disambiguation".into(),
                 launch_method: String::new(),
+                working_dir: String::new(),
+                failure_category: String::new(),
+                attempts: Vec::new(),
+                error_dialogs: Vec::new(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 message: res.clarification,
                 candidates: res.candidates,
@@ -1007,9 +1169,14 @@ impl ApplicationRegistry {
                 window_title: String::new(),
                 window_state: String::new(),
                 hwnd: 0,
+                pid: 0,
                 confidence: 0.0,
                 stage: "none".into(),
                 launch_method: String::new(),
+                working_dir: String::new(),
+                failure_category: "invalid_exe_path".into(),
+                attempts: Vec::new(),
+                error_dialogs: Vec::new(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 message: res.clarification,
                 candidates: res.candidates,
@@ -1020,10 +1187,14 @@ impl ApplicationRegistry {
         #[cfg(windows)]
         {
             let before_windows = win::list_windows_detailed();
-            let exe_stem = Path::new(&target.exe_name)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+            let exe_stem = Path::new(if !target.exe_name.is_empty() {
+                &target.exe_name
+            } else {
+                &target.shortcut_target
+            })
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
             let d_low = target.display_name.to_lowercase();
 
             let matching_running: Vec<win::DetailedWindow> = before_windows
@@ -1031,13 +1202,13 @@ impl ApplicationRegistry {
                 .filter(|w| {
                     (!exe_stem.is_empty() && w.exe_stem == exe_stem)
                         || (!target.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&target.exe_path))
+                        || (!target.shortcut_target.is_empty() && w.exe_path.eq_ignore_ascii_case(&target.shortcut_target))
                         || (d_low.len() >= 4 && w.title.to_lowercase().contains(&d_low))
                 })
                 .cloned()
                 .collect();
 
             if !matching_running.is_empty() {
-                // Prefer non-minimized sibling window when multiple exist!
                 let pick = matching_running
                     .iter()
                     .find(|w| w.state != "minimized")
@@ -1061,9 +1232,14 @@ impl ApplicationRegistry {
                             window_title: title,
                             window_state: st.as_str().to_string(),
                             hwnd: pick.hwnd,
+                            pid: pick.pid,
                             confidence: target.confidence,
                             stage: target.stage,
                             launch_method: "activate_existing_preserving_state".into(),
+                            working_dir: String::new(),
+                            failure_category: String::new(),
+                            attempts: Vec::new(),
+                            error_dialogs: Vec::new(),
                             elapsed_ms: t0.elapsed().as_millis() as u64,
                             message: msg,
                             candidates: res.candidates,
@@ -1073,111 +1249,260 @@ impl ApplicationRegistry {
                 }
             }
 
-            // 2. Launch using the most reliable verified target:
-            //    a) Verified direct exe_path
-            //    b) Start Menu .lnk shortcut
-            //    c) Windows Store / UWP `shell:AppsFolder\<AppID>`
-            //    d) Executable name fallback
-            let (launch_method, launch_res) = if !target.exe_path.is_empty() && Path::new(&target.exe_path).is_file() {
-                let mut cmd = Command::new(&target.exe_path);
-                create_no_window(&mut cmd);
-                ("direct_exe", cmd.spawn().map(|_| ()).map_err(|e| e.to_string()))
-            } else if !target.shortcut_path.is_empty() && Path::new(&target.shortcut_path).is_file() {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/C", "start", "", &target.shortcut_path]);
-                create_no_window(&mut cmd);
-                ("start_menu_lnk", cmd.spawn().map(|_| ()).map_err(|e| e.to_string()))
-            } else if !target.app_id.is_empty() {
-                let apps_uri = format!("shell:AppsFolder\\{}", target.app_id);
-                let mut cmd = Command::new("explorer.exe");
-                cmd.arg(&apps_uri);
-                create_no_window(&mut cmd);
-                ("uwp_apps_folder", cmd.spawn().map(|_| ()).map_err(|e| e.to_string()))
-            } else if !target.exe_name.is_empty() {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/C", "start", "", &target.exe_name]);
-                create_no_window(&mut cmd);
-                ("exe_name", cmd.spawn().map(|_| ()).map_err(|e| e.to_string()))
-            } else {
-                ("none", Err("No launchable path, shortcut, or AppID found.".to_string()))
+            // 2. Build ordered, DISTINCT launch strategies (never repeats an identical failed config!).
+            //    Priority:
+            //      1) Resolved .lnk metadata (exact target + args + working_dir — fixes OBS Studio!)
+            //      2) Verified exe_path with explicit working_dir or exe parent directory (NEVER SkyDesk cwd!)
+            //      3) Start Menu .lnk shell dispatch
+            //      4) Store/UWP `shell:AppsFolder\<AppID>`
+            //      5) Bare exe_name fallback
+            let mut strategies: Vec<(String, String, String, String)> = Vec::new();
+            let mut seen_cfg: HashSet<String> = HashSet::new();
+            let mut push_strat = |method: &str, exe: String, wd: String, args: String| {
+                let sig = format!("{method}|{exe}|{wd}|{args}").to_lowercase();
+                if seen_cfg.insert(sig) {
+                    strategies.push((method.into(), exe, wd, args));
+                }
             };
 
-            if let Err(err) = launch_res {
-                return AppOpenResult {
-                    ok: false,
-                    verified: false,
-                    already_running: false,
-                    action: "error".into(),
-                    display_name: target.display_name,
-                    window_title: String::new(),
-                    window_state: String::new(),
-                    hwnd: 0,
-                    confidence: target.confidence,
-                    stage: target.stage,
-                    launch_method: launch_method.into(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    message: format!("Failed to launch via {launch_method}: {err}"),
-                    candidates: res.candidates,
-                };
+            if !target.shortcut_target.is_empty() && Path::new(&target.shortcut_target).is_file() {
+                let wd = Self::resolve_launch_working_dir(&target, &target.shortcut_target);
+                push_strat("shortcut_target_wd", target.shortcut_target.clone(), wd, target.shortcut_args.clone());
+            }
+            if !target.exe_path.is_empty() && Path::new(&target.exe_path).is_file() {
+                let wd = Self::resolve_launch_working_dir(&target, &target.exe_path);
+                push_strat("direct_exe_wd", target.exe_path.clone(), wd, String::new());
+            }
+            if !target.shortcut_path.is_empty() && Path::new(&target.shortcut_path).is_file() {
+                push_strat("start_menu_lnk", target.shortcut_path.clone(), String::new(), String::new());
+            }
+            if !target.app_id.is_empty() {
+                push_strat("uwp_apps_folder", format!("shell:AppsFolder\\{}", target.app_id), String::new(), String::new());
+            }
+            drop(push_strat);
+            if !target.exe_name.is_empty() && strategies.is_empty() {
+                strategies.push(("exe_name".into(), target.exe_name.clone(), String::new(), String::new()));
             }
 
-            // 3. Asynchronous wait for a usable window (handles Store/launcher stub PIDs by matching
-            //    display name, exe stem, OR any newly appeared top-level window!).
             let before_hwnds: HashSet<isize> = before_windows.iter().map(|w| w.hwnd).collect();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut found_win: Option<win::DetailedWindow> = None;
-            while std::time::Instant::now() < deadline {
+            let mut attempts: Vec<LaunchAttempt> = Vec::new();
+            let mut last_err = String::new();
+            let mut last_cat = "unknown".to_string();
+            let mut last_wd = String::new();
+            let mut last_method = "none".to_string();
+
+            // Try up to 2 distinct launch strategies (bounded recovery, never repeats identical config).
+            for (method, exe, wd, raw_args) in strategies.into_iter().take(2) {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+                    last_err = "Cancelled before launch.".into();
                     break;
                 }
-                thread::sleep(Duration::from_millis(120));
-                let now_wins = win::list_windows_detailed();
-                if let Some(w) = now_wins.iter().find(|w| {
-                    let is_new = !before_hwnds.contains(&w.hwnd);
-                    let m_stem = !exe_stem.is_empty() && w.exe_stem == exe_stem;
-                    let m_title = d_low.len() >= 4 && w.title.to_lowercase().contains(&d_low);
-                    (is_new && (m_stem || m_title)) || m_stem || m_title
-                }) {
-                    found_win = Some(w.clone());
-                    break;
+                last_method = method.clone();
+                last_wd = wd.clone();
+
+                let spawned_pid: Result<u32, String> = match method.as_str() {
+                    "shortcut_target_wd" | "direct_exe_wd" => {
+                        let mut cmd = Command::new(&exe);
+                        if !wd.is_empty() {
+                            cmd.current_dir(&wd);
+                        }
+                        for a in Self::split_windows_args(&raw_args) {
+                            cmd.arg(a);
+                        }
+                        cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
+                    }
+                    "start_menu_lnk" => {
+                        let mut cmd = Command::new("cmd.exe");
+                        cmd.args(["/C", "start", "", &exe]);
+                        create_no_window(&mut cmd);
+                        cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
+                    }
+                    "uwp_apps_folder" => {
+                        let mut cmd = Command::new("explorer.exe");
+                        cmd.arg(&exe);
+                        create_no_window(&mut cmd);
+                        cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
+                    }
+                    _ => {
+                        let mut cmd = Command::new("cmd.exe");
+                        cmd.args(["/C", "start", "", &exe]);
+                        create_no_window(&mut cmd);
+                        cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
+                    }
+                };
+
+                let launcher_pid = match spawned_pid {
+                    Ok(pid) => pid,
+                    Err(err) => {
+                        let cat = Self::classify_launch_failure(&err).to_string();
+                        attempts.push(LaunchAttempt {
+                            method,
+                            executable: exe,
+                            working_dir: wd,
+                            args: raw_args,
+                            ok: false,
+                            failure_category: cat.clone(),
+                            error: err.clone(),
+                        });
+                        last_err = err;
+                        last_cat = cat;
+                        continue;
+                    }
+                };
+
+                // 3. Monitor REAL window creation AND startup error dialogs (handles launcher->child PID handoff!).
+                let deadline = std::time::Instant::now() + Duration::from_secs(6);
+                let mut found_win: Option<win::DetailedWindow> = None;
+                let mut popped_dialogs: Vec<win::DialogSnapshot> = Vec::new();
+                while std::time::Instant::now() < deadline {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(140));
+                    // Detect startup error dialogs immediately instead of claiming success!
+                    let dlgs = win::inspect_dialogs(None, None)
+                        .into_iter()
+                        .filter(|d| {
+                            !before_hwnds.contains(&d.hwnd)
+                                && (d.pid == launcher_pid
+                                    || (!exe_stem.is_empty() && d.exe_stem == exe_stem)
+                                    || (d_low.len() >= 4 && d.title.to_lowercase().contains(&d_low)))
+                        })
+                        .collect::<Vec<_>>();
+                    if !dlgs.is_empty() {
+                        popped_dialogs = dlgs;
+                        break;
+                    }
+
+                    let now_wins = win::list_windows_detailed();
+                    if let Some(w) = now_wins.iter().find(|w| {
+                        let is_new = !before_hwnds.contains(&w.hwnd);
+                        let m_pid = launcher_pid != 0 && w.pid == launcher_pid;
+                        let m_stem = !exe_stem.is_empty() && w.exe_stem == exe_stem;
+                        let m_title = d_low.len() >= 4 && w.title.to_lowercase().contains(&d_low);
+                        is_new && (m_pid || m_stem || m_title)
+                            || (!is_new && (m_stem || m_title))
+                    }) {
+                        // Make sure the newly found window isn't actually a #32770 error dialog!
+                        let low_t = w.title.to_lowercase();
+                        let looks_err = low_t.contains("error") || low_t.contains("locale") || low_t.contains("failed");
+                        if !looks_err {
+                            found_win = Some(w.clone());
+                            break;
+                        }
+                    }
                 }
+
+                if !popped_dialogs.is_empty() {
+                    let first = &popped_dialogs[0];
+                    let btn_names: Vec<&str> = first.buttons.iter().map(|b| b.text.as_str()).collect();
+                    let err_msg = format!(
+                        "{} opened an error dialog “{}”: {} [buttons: {}]",
+                        target.display_name,
+                        first.title,
+                        first.body_text.replace('\n', " "),
+                        btn_names.join(", ")
+                    );
+                    let cat = Self::classify_launch_failure(&format!("dialog {}", first.body_text)).to_string();
+                    attempts.push(LaunchAttempt {
+                        method: method.clone(),
+                        executable: exe,
+                        working_dir: wd.clone(),
+                        args: raw_args,
+                        ok: false,
+                        failure_category: cat.clone(),
+                        error: err_msg.clone(),
+                    });
+                    return AppOpenResult {
+                        ok: false,
+                        verified: false,
+                        already_running: false,
+                        action: "error_dialog".into(),
+                        display_name: target.display_name,
+                        window_title: first.title.clone(),
+                        window_state: String::new(),
+                        hwnd: first.hwnd,
+                        pid: first.pid,
+                        confidence: target.confidence,
+                        stage: target.stage,
+                        launch_method: method,
+                        working_dir: wd,
+                        failure_category: cat,
+                        attempts,
+                        error_dialogs: popped_dialogs,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        message: err_msg,
+                        candidates: res.candidates,
+                    };
+                }
+
+                if let Some(w) = found_win {
+                    attempts.push(LaunchAttempt {
+                        method: method.clone(),
+                        executable: exe,
+                        working_dir: wd.clone(),
+                        args: raw_args,
+                        ok: true,
+                        failure_category: String::new(),
+                        error: String::new(),
+                    });
+                    self.record_used(&target.display_name);
+                    return AppOpenResult {
+                        ok: true,
+                        verified: true,
+                        already_running: false,
+                        action: "launched".into(),
+                        display_name: target.display_name,
+                        window_title: w.title,
+                        window_state: w.state,
+                        hwnd: w.hwnd,
+                        pid: w.pid,
+                        confidence: target.confidence,
+                        stage: target.stage,
+                        launch_method: method.clone(),
+                        working_dir: wd.clone(),
+                        failure_category: String::new(),
+                        attempts,
+                        error_dialogs: Vec::new(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        message: format!("Launched and verified via {method} (cwd='{wd}')."),
+                        candidates: res.candidates,
+                    };
+                }
+
+                attempts.push(LaunchAttempt {
+                    method,
+                    executable: exe,
+                    working_dir: wd,
+                    args: raw_args,
+                    ok: false,
+                    failure_category: "startup_timeout".into(),
+                    error: "No usable top-level window appeared within 6s.".into(),
+                });
+                last_cat = "startup_timeout".into();
+                last_err = "Launched process, but no usable window appeared within 6s.".into();
             }
 
-            self.record_used(&target.display_name);
-            if let Some(w) = found_win {
-                AppOpenResult {
-                    ok: true,
-                    verified: true,
-                    already_running: false,
-                    action: "launched".into(),
-                    display_name: target.display_name,
-                    window_title: w.title,
-                    window_state: w.state,
-                    hwnd: w.hwnd,
-                    confidence: target.confidence,
-                    stage: target.stage,
-                    launch_method: launch_method.into(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    message: format!("Launched and verified via {launch_method}."),
-                    candidates: res.candidates,
-                }
-            } else {
-                AppOpenResult {
-                    ok: true,
-                    verified: false,
-                    already_running: false,
-                    action: "launched".into(),
-                    display_name: target.display_name,
-                    window_title: String::new(),
-                    window_state: String::new(),
-                    hwnd: 0,
-                    confidence: target.confidence,
-                    stage: target.stage,
-                    launch_method: launch_method.into(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    message: format!("Launched via {launch_method}, but usable window did not appear within 5s."),
-                    candidates: res.candidates,
-                }
+            AppOpenResult {
+                ok: false,
+                verified: false,
+                already_running: false,
+                action: "error".into(),
+                display_name: target.display_name,
+                window_title: String::new(),
+                window_state: String::new(),
+                hwnd: 0,
+                pid: 0,
+                confidence: target.confidence,
+                stage: target.stage,
+                launch_method: last_method,
+                working_dir: last_wd,
+                failure_category: last_cat,
+                attempts,
+                error_dialogs: Vec::new(),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                message: if last_err.is_empty() { "No valid launch strategy available.".into() } else { last_err },
+                candidates: res.candidates,
             }
         }
         #[cfg(not(windows))]
@@ -1191,9 +1516,14 @@ impl ApplicationRegistry {
                 window_title: String::new(),
                 window_state: String::new(),
                 hwnd: 0,
+                pid: 0,
                 confidence: target.confidence,
                 stage: target.stage,
                 launch_method: "none".into(),
+                working_dir: String::new(),
+                failure_category: "unsupported_os".into(),
+                attempts: Vec::new(),
+                error_dialogs: Vec::new(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 message: "Application launching is only supported on Windows.".into(),
                 candidates: res.candidates,
@@ -1290,5 +1620,31 @@ mod tests {
         // Completely unrelated query never launches a random app!
         let r7 = reg.resolve_cached("totally_nonexistent_xyzzy_app_999");
         assert!(!r7.ok && !r7.ambiguous && r7.selected.is_none());
+
+        // Shortcut working_dir resolution, args splitting, and launch failure classification
+        let obs_cand = MatchCandidate {
+            display_name: "OBS Studio".into(),
+            exe_name: "obs64.exe".into(),
+            exe_path: r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".into(),
+            shortcut_path: String::new(),
+            shortcut_target: r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".into(),
+            shortcut_args: "--profile \"Main Profile\"".into(),
+            working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+            app_id: String::new(),
+            running: false,
+            confidence: 1.0,
+            stage: "exact".into(),
+            reason: "test".into(),
+            source: "test".into(),
+        };
+        let wd = ApplicationRegistry::resolve_launch_working_dir(&obs_cand, &obs_cand.shortcut_target);
+        assert_eq!(wd, obs_cand.working_dir);
+        assert_eq!(
+            ApplicationRegistry::split_windows_args(&obs_cand.shortcut_args),
+            vec!["--profile", "Main Profile"]
+        );
+        assert_eq!(ApplicationRegistry::classify_launch_failure("os error 267: directory name is invalid"), "invalid_working_dir");
+        assert_eq!(ApplicationRegistry::classify_launch_failure("missing locale en-US.ini"), "invalid_working_dir");
+        assert_eq!(ApplicationRegistry::classify_launch_failure("os error 5: access is denied"), "permission_failure");
     }
 }

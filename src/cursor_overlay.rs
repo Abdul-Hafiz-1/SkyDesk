@@ -277,64 +277,40 @@ mod imp {
             | ((ob * 255.0).round() as u32);
     }
 
-    fn render_frame(buf: &mut [u32], scale: f32, ripple_t: Option<f32>) {
+    fn render_frame(buf: &mut [u32], _scale: f32, ripple_t: Option<f32>) {
         buf.fill(0);
-        // Optional expanding click ripple centered at hotspot.
-        if let Some(rt) = ripple_t {
-            if (0.0..=1.0).contains(&rt) {
-                let rad = 5.0 + 28.0 * (1.0 - (1.0 - rt).powi(3));
-                let ring_a = (1.0 - rt) * 0.72;
-                let fill_a = (1.0 - rt).powi(2) * 0.16;
-                for y in 0..CANVAS {
-                    for x in 0..CANVAS {
-                        let dx = x as f32 - HOT_X;
-                        let dy = y as f32 - HOT_Y;
-                        let d = (dx * dx + dy * dy).sqrt();
-                        if d < rad {
-                            blend_pixel(&mut buf[y * CANVAS + x], 0.30, 0.78, 1.0, fill_a);
-                        }
-                        let edge = (d - rad).abs();
-                        if edge < 2.2 {
-                            let k = (1.0 - edge / 2.2) * ring_a;
-                            blend_pixel(&mut buf[y * CANVAS + x], 0.78, 0.94, 1.0, k);
-                        }
-                    }
-                }
+        // Show ONLY a restrained translucent cyan-blue targeting ring around the REAL
+        // Windows cursor (NO second fake cursor arrow!) plus a brief click ripple on clicks.
+        let (ring_rad, ring_a, fill_a, outer_ring) = match ripple_t {
+            Some(rt) if (0.0..=1.0).contains(&rt) => {
+                let ease = 1.0 - (1.0 - rt).powi(3);
+                (10.0 + 22.0 * ease, (1.0 - rt) * 0.78, (1.0 - rt).powi(2) * 0.22, Some(8.0 + 10.0 * ease))
             }
-        }
+            _ => {
+                // Subtle hover / move targeting halo — never obscures the target beneath!
+                (13.0, 0.42, 0.10, None)
+            }
+        };
 
-        // Cursor body + white glowing outline + soft drop shadow.
         for y in 0..CANVAS {
             for x in 0..CANVAS {
-                let lx = x as f32 - HOT_X;
-                let ly = y as f32 - HOT_Y;
-
-                // Soft dark drop shadow slightly down-right.
-                let sd_sh = cursor_sdf(lx - 1.2, ly - 2.2, scale);
-                if sd_sh < 5.5 {
-                    let sh_a = ((5.5 - sd_sh) / 5.5).clamp(0.0, 1.0).powi(2) * 0.34;
-                    blend_pixel(&mut buf[y * CANVAS + x], 0.02, 0.05, 0.12, sh_a);
+                let dx = x as f32 - HOT_X;
+                let dy = y as f32 - HOT_Y;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < ring_rad {
+                    blend_pixel(&mut buf[y * CANVAS + x], 0.20, 0.70, 1.0, fill_a);
                 }
-
-                // Soft glowing white halo around the cursor.
-                let sd = cursor_sdf(lx, ly, scale);
-                if sd < 4.5 && sd > 0.0 {
-                    let glow = ((4.5 - sd) / 4.5).powi(2) * 0.42;
-                    blend_pixel(&mut buf[y * CANVAS + x], 0.94, 0.98, 1.0, glow);
+                let edge = (d - ring_rad).abs();
+                if edge < 2.1 {
+                    let k = (1.0 - edge / 2.1) * ring_a;
+                    blend_pixel(&mut buf[y * CANVAS + x], 0.24, 0.76, 1.0, k);
                 }
-                // Crisp 2.1 px white rim border.
-                if sd < 2.3 {
-                    let rim_a = (2.3 - sd).clamp(0.0, 1.0);
-                    blend_pixel(&mut buf[y * CANVAS + x], 1.0, 1.0, 1.0, rim_a);
-                }
-                // Deep dark-navy/black interior fill.
-                if sd < 0.35 {
-                    let body_a = (0.35 - sd).clamp(0.0, 1.0);
-                    let grad = ((lx + ly) / (32.0 * scale)).clamp(0.0, 1.0);
-                    let r = 0.02 + 0.05 * grad;
-                    let g = 0.06 + 0.09 * grad;
-                    let b = 0.14 + 0.12 * grad;
-                    blend_pixel(&mut buf[y * CANVAS + x], r, g, b, body_a);
+                if let Some(orad) = outer_ring {
+                    let oe = (d - orad).abs();
+                    if oe < 1.8 {
+                        let ok = (1.0 - oe / 1.8) * (ring_a * 0.65);
+                        blend_pixel(&mut buf[y * CANVAS + x], 0.80, 0.94, 1.0, ok);
+                    }
                 }
             }
         }

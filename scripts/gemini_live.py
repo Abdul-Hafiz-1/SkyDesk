@@ -240,6 +240,31 @@ SKYDESK_TOOL_DECLARATIONS = [
         },
     },
     {
+        "name": "inspect_dialog",
+        "description": "Inspect real open Win32/error dialogs, reading exact title, visible body text, and verified button labels. Always call this before dismissing any dialog — never invent buttons.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"title": {"type": "STRING", "description": "Optional partial dialog title filter"}},
+        },
+    },
+    {
+        "name": "dismiss_dialog",
+        "description": "Click a verified existing button on an open native dialog (BM_CLICK) and verify the dialog actually closed.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "hwnd": {"type": "INTEGER", "description": "Dialog HWND from inspect_dialog (omit to use first open dialog)"},
+                "button": {"type": "STRING", "description": "Exact visible button label returned by inspect_dialog (e.g. OK, Yes, Cancel)"},
+            },
+            "required": ["button"],
+        },
+    },
+    {
+        "name": "get_desktop_sync_state",
+        "description": "Return authoritative live WinEvent desktop state revision, foreground window, window count, and open dialog count.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
         "name": "get_active_window",
         "description": "Return the title of the currently focused desktop window.",
         "parameters": {"type": "OBJECT", "properties": {}},

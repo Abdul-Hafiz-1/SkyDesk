@@ -98,6 +98,9 @@ Applications:
 - application_open {"app": "..."} -> resolve, activate preserving state if running, else launch via exe/shortcut/UWP AppID & verify window
 - application_list_running {} -> list usable windows with PID, HWND, exe stem, monitor, DPI, state, rect
 - application_activate {"app": "..."} -> focus running app window preserving exact maximized/restored/minimized state
+- inspect_dialog {"title": ""} -> read REAL open Win32/error dialogs, visible body text, and verified buttons (never invent buttons!)
+- dismiss_dialog {"hwnd": 0, "button": "OK"} -> click a VERIFIED button on an open dialog & verify dialog closed
+- get_desktop_sync_state {} -> authoritative live WinEvent desktop state revision, foreground app, window/dialog counts
 - open_application {"app": "chrome"} -> launches & verifies window appeared (uses ApplicationRegistry)
 - open_folder {"path": "Downloads"} -> opens directory directly in File Explorer & verifies window appeared (prefer this over double-clicking folders!)
 - maximize_window {"title": ""} -> deterministically maximizes active (or matching) window via Win32 ShowWindow & verifies IsZoomed (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
@@ -792,6 +795,46 @@ pub fn execute_tool_with_opts(
             };
             let s = serde_json::to_string(&json!({ "ok": true, "count": wins.len(), "windows": wins })).map_err(|e| e.to_string())?;
             Ok((s, true, vec![]))
+        }
+        "get_desktop_sync_state" => {
+            let st = crate::desktop_state::sync_now("tool_query");
+            let s = serde_json::to_string(&st).map_err(|e| e.to_string())?;
+            Ok((s, true, vec![]))
+        }
+        "inspect_dialog" => {
+            let title = args.get("title").and_then(|v| v.as_str());
+            #[cfg(windows)]
+            {
+                let dlgs = win::inspect_dialogs(None, title);
+                let s = serde_json::to_string(&json!({ "ok": true, "count": dlgs.len(), "dialogs": dlgs })).map_err(|e| e.to_string())?;
+                Ok((s, true, vec![]))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = title;
+                Err("Dialog inspection is only supported on Windows.".to_string())
+            }
+        }
+        "dismiss_dialog" => {
+            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("OK");
+            check_cancelled(cancel)?;
+            #[cfg(windows)]
+            {
+                let target_hwnd = if hwnd != 0 {
+                    hwnd
+                } else if let Some(first) = win::inspect_dialogs(None, None).first() {
+                    first.hwnd
+                } else {
+                    return Err("No open dialog found (may have already been dismissed by the user).".to_string());
+                };
+                win::click_dialog_button(target_hwnd, button).map(|(msg, ver)| (msg, ver, vec![]))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (hwnd, button);
+                Err("Dialog dismissal is only supported on Windows.".to_string())
+            }
         }
         "application_activate" => {
             let app = args.get("app").or_else(|| args.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();

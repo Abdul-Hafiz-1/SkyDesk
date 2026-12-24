@@ -635,6 +635,9 @@ pub fn run_turn_controlled(
                 format!("Called tool `{}` with {}", call.name, call.arguments),
             ));
             if !res.ok {
+                if is_mut {
+                    crate::agent::controller::global().record_failure(&res.name, &call.arguments);
+                }
                 let fail_cat = crate::agent::intent_engine::classify_failure(&res.output);
                 let strategy = fail_cat.recovery_strategy(&res.name);
                 recoveries += 1;
@@ -686,6 +689,7 @@ pub fn run_turn_controlled(
         };
         ledger.finished = ledger.steps.is_empty() || ledger.all_completed();
         ledger.save();
+        crate::agent::controller::global().ensure_healthy_idle();
         if !ledger.finished && !ledger.steps.is_empty() {
             let mut mem = crate::agent::context::global_memory().lock().unwrap_or_else(|e| e.into_inner());
             mem.record_partial_task(&ledger.objective, &ledger.honest_summary());
@@ -722,6 +726,7 @@ pub fn run_turn_controlled(
         "Reached maximum tool steps ({MAX_AGENT_STEPS}). {}",
         ledger.honest_summary()
     );
+    crate::agent::controller::global().ensure_healthy_idle();
     diagnostics::record(turn_id, "max_steps", false, &msg);
     emit(AgentEvent::Failed(msg));
 }
