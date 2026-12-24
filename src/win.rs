@@ -647,7 +647,39 @@ mod imp {
         Some((hwnd as isize, r.left, r.top, r.right, r.bottom))
     }
 
-    /// Geometry-guarded, cancellable drag-and-drop across the full multi-monitor virtual desktop.
+    /// Checks whether screen point `(x, y)` is currently occluded by a DIFFERENT top-level window
+    /// than `expected_hwnd` (ignoring SkyDesk's own transparent overlays).
+    /// Returns `Some(covering_window_title)` when obstructed, or `None` when clear!
+    pub fn is_point_occluded(x: i32, y: i32, expected_hwnd: isize) -> Option<String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn WindowFromPoint(pt: POINT) -> Hwnd;
+            fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+        }
+        const GA_ROOT: u32 = 2;
+        if expected_hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let hit = WindowFromPoint(POINT { x, y });
+            if hit.is_null() {
+                return None;
+            }
+            let root = GetAncestor(hit, GA_ROOT);
+            let root_hwnd = if root.is_null() { hit } else { root };
+            if root_hwnd as isize == expected_hwnd {
+                return None;
+            }
+            let title = window_title(root_hwnd);
+            if is_skydesk_title(&title) {
+                return None;
+            }
+            Some(if title.is_empty() { "another window".to_string() } else { title })
+        }
+    }
+
+    /// Geometry-guarded, occlusion-aware, cancellable drag-and-drop across the virtual desktop.
+    /// - Checks if another window is covering the destination (`WindowFromPoint` occlusion check!).
     /// - Records initial foreground window handle & rect.
     /// - Uses slower precision trajectory with intermediate checkpoints verifying the target
     ///   window has NOT unexpectedly moved or resized mid-drag.
@@ -666,6 +698,15 @@ mod imp {
             return Err("Drag cancelled before starting.".to_string());
         }
         let initial_geom = foreground_window_rect();
+        if let Some((exp_hwnd, _, _, _, _)) = initial_geom {
+            if let Some(blocker) = is_point_occluded(end_x, end_y, exp_hwnd) {
+                let msg = format!(
+                    "Drag blocked: destination ({end_x},{end_y}) is covered by “{blocker}”. Bring target to front or use browser_upload_file/browser_drag_drop instead."
+                );
+                crate::diagnostics::record(0, "drag_occluded", false, &msg);
+                return Err(msg);
+            }
+        }
         crate::input_monitor::mark_self_input();
         unsafe {
             SetCursorPos(start_x, start_y);
@@ -1605,6 +1646,9 @@ mod fallback {
     }
     pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())
+    }
+    pub fn is_point_occluded(_x: i32, _y: i32, _expected_hwnd: isize) -> Option<String> {
+        None
     }
     pub fn mouse_move_abs(_x: i32, _y: i32) -> Result<(), String> {
         Err("Mouse control is only available on Windows.".into())

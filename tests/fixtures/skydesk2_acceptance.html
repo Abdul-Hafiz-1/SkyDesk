@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SkyDesk 2.0 Acceptance Suite</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; margin: 24px; }
+    .hidden-input { display: none; }
+    .zone { width: 220px; height: 80px; border: 2px dashed #64748b; padding: 10px; margin: 8px 0; }
+    .card { display: inline-block; padding: 6px 12px; background: #2563eb; color: #fff; border-radius: 6px; }
+    .occlude-wrap { position: relative; width: 200px; height: 60px; margin: 16px 0; }
+    #blocked-btn { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #overlay-blocker { position: absolute; inset: 0; background: rgba(239, 68, 68, 0.55); z-index: 10; }
+    .spacer { height: 1500px; background: #f8fafc; margin-top: 24px; padding: 12px; }
+  </style>
+</head>
+<body>
+  <h1>SkyDesk 2.0 Suite</h1>
+
+  <div>
+    <label for="qty">Quantity</label>
+    <input id="qty" type="number" min="0" max="100" value="5" />
+  </div>
+
+  <div style="margin-top:12px;">
+    <input id="hidden-file" class="hidden-input" type="file" accept=".png,.txt,image/png" />
+    <span id="upload-status">No file uploaded</span>
+  </div>
+
+  <div class="occlude-wrap">
+    <button id="blocked-btn">Hidden Behind Modal</button>
+    <div id="overlay-blocker"></div>
+  </div>
+
+  <div id="src-zone" class="zone"><div id="drag-item" class="card" draggable="true">Doc</div></div>
+  <div id="dst-zone" class="zone">Drop here</div>
+
+  <div class="spacer">
+    <p>Scroll down for target button.</p>
+    <div style="margin-top:1200px;">
+      <button id="target-btn">Final Action</button>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('hidden-file').addEventListener('change', e => {
+      const f = e.target.files && e.target.files[0];
+      document.getElementById('upload-status').innerText = f ? 'Uploaded: ' + f.name : 'No file uploaded';
+    });
+    const item = document.getElementById('drag-item');
+    const dst = document.getElementById('dst-zone');
+    item.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', item.id));
+    dst.addEventListener('dragover', e => e.preventDefault());
+    dst.addEventListener('drop', e => {
+      e.preventDefault();
+      const el = document.getElementById(e.dataTransfer.getData('text/plain') || 'drag-item');
+      if (el) dst.appendChild(el);
+    });
+  </script>
+</body>
+</html>

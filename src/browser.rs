@@ -96,3 +96,23 @@ pub fn scroll_page(direction: &str, amount: i32) -> Result<Value, String> {
 pub fn drag_drop(source_selector: &str, dest_selector: &str) -> Result<Value, String> {
     call(json!({"cmd": "drag_drop", "source_selector": source_selector, "dest_selector": dest_selector}))
 }
+
+pub fn upload_file(file_path: &str, selector: Option<&str>) -> Result<Value, String> {
+    call(json!({
+        "cmd": "upload_file",
+        "file_path": file_path,
+        "selector": selector.unwrap_or("input[type=\"file\"]"),
+    }))
+}
+
+pub fn scroll_to_element(selector: Option<&str>, text: Option<&str>) -> Result<Value, String> {
+    call(json!({
+        "cmd": "scroll_to_element",
+        "selector": selector.unwrap_or(""),
+        "text": text.unwrap_or(""),
+    }))
+}
+
+pub fn element_state(selector: &str) -> Result<Value, String> {
+    call(json!({"cmd": "element_state", "selector": selector}))
+}

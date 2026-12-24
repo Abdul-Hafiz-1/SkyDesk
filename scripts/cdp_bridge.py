@@ -587,6 +587,163 @@ def run_cmd(req: dict) -> dict:
             return {"ok": False, "method": "cdp", "error": "scroll_page failed."}
         return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
 
+    if cmd == "upload_file":
+        # Real browser upload via CDP `DOM.setFileInputFiles` (supports hidden file inputs,
+        # checks `accept` attribute, verifies files[0].name readback — ZERO physical drag!).
+        selector = req.get("selector") or 'input[type="file"]'
+        file_path = os.path.abspath(str(req.get("file_path") or ""))
+        if not file_path or not os.path.isfile(file_path):
+            return {"ok": False, "method": "cdp", "error": f"Local file not found: {file_path}"}
+        file_name = os.path.basename(file_path)
+
+        async def _do_upload():
+            import websockets
+            async with websockets.connect(ws_url, open_timeout=2.5, close_timeout=1.0, max_size=4 * 1024 * 1024) as ws:
+                next_id = 1
+                async def call_cdp(method: str, params: dict | None = None):
+                    nonlocal next_id
+                    cid = next_id
+                    next_id += 1
+                    msg = {"id": cid, "method": method}
+                    if params:
+                        msg["params"] = params
+                    await ws.send(json.dumps(msg))
+                    while True:
+                        raw = json.loads(await asyncio.wait_for(ws.recv(), timeout=6.0))
+                        if raw.get("id") == cid:
+                            if "error" in raw:
+                                raise RuntimeError(str(raw["error"]))
+                            return raw.get("result", {})
+
+                await call_cdp("DOM.enable")
+                doc = await call_cdp("DOM.getDocument", {"depth": -1})
+                root_id = doc["root"]["nodeId"]
+                q = await call_cdp("DOM.querySelector", {"nodeId": root_id, "selector": selector})
+                node_id = q.get("nodeId", 0)
+                if not node_id:
+                    return {"ok": False, "method": "cdp", "error": f"File input `{selector}` not found on page."}
+                # Read `accept` metadata before uploading.
+                meta = await call_cdp("Runtime.evaluate", {
+                    "expression": f"""(() => {{
+                        const el = document.querySelector({json.dumps(selector)});
+                        if (!el) return null;
+                        return {{accept: el.getAttribute('accept') || '', multiple: !!el.multiple, hidden: el.offsetParent === null}};
+                    }})()""",
+                    "returnByValue": True,
+                })
+                info = (meta.get("result") or {}).get("value") or {}
+                await call_cdp("DOM.setFileInputFiles", {"nodeId": node_id, "files": [file_path]})
+                # Dispatch change/input events for frameworks (React/Vue/etc.) and verify readback!
+                ver = await call_cdp("Runtime.evaluate", {
+                    "expression": f"""(() => {{
+                        const el = document.querySelector({json.dumps(selector)});
+                        if (!el) return {{ok: false}};
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        const names = Array.from(el.files || []).map(f => f.name);
+                        const sizes = Array.from(el.files || []).map(f => f.size);
+                        return {{
+                            ok: names.length > 0,
+                            files: names,
+                            sizes: sizes,
+                            matched: names.includes({json.dumps(file_name)}),
+                            page_mentions_file: (document.body?.innerText || '').includes({json.dumps(file_name)}),
+                        }};
+                    }})()""",
+                    "returnByValue": True,
+                })
+                v = (ver.get("result") or {}).get("value") or {}
+                return {
+                    "ok": bool(v.get("ok")),
+                    "verified": bool(v.get("matched")),
+                    "method": "cdp",
+                    "tier": "browser_semantic",
+                    "moved_physical_cursor": False,
+                    "selector": selector,
+                    "accept": info.get("accept", ""),
+                    "hidden_input": bool(info.get("hidden")),
+                    "files": v.get("files", []),
+                    "sizes": v.get("sizes", []),
+                    "page_mentions_file": bool(v.get("page_mentions_file")),
+                }
+
+        return asyncio.run(_do_upload())
+
+    if cmd == "scroll_to_element":
+        selector = req.get("selector") or ""
+        text_q = req.get("text") or ""
+        if not selector and not text_q:
+            return {"ok": False, "method": "cdp", "error": "scroll_to_element requires `selector` or `text`."}
+        js = f"""(() => {{
+            const sel = {json.dumps(selector)};
+            const tq = {json.dumps(text_q)}.trim().toLowerCase();
+            let el = sel ? document.querySelector(sel) : null;
+            if (!el && tq) {{
+                const all = Array.from(document.querySelectorAll('a,button,input,select,textarea,label,h1,h2,h3,p,div,span'));
+                el = all.find(n => (n.innerText || '').trim().toLowerCase() === tq)
+                  || all.find(n => (n.innerText || '').trim().toLowerCase().includes(tq));
+            }}
+            if (!el) return {{ok: false, error: 'Element not found in DOM.'}};
+            const inView = (r) => r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth;
+            const beforeRect = el.getBoundingClientRect();
+            const wasVisible = inView(beforeRect);
+            const beforeY = window.scrollY || 0;
+            if (!wasVisible) el.scrollIntoView({{block: 'center', inline: 'nearest', behavior: 'instant'}});
+            const afterRect = el.getBoundingClientRect();
+            const nowVisible = inView(afterRect);
+            const cx = afterRect.left + afterRect.width / 2;
+            const cy = afterRect.top + afterRect.height / 2;
+            const hit = (cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)
+                ? document.elementFromPoint(cx, cy) : null;
+            const obstructed = !!(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+            return {{
+                ok: true,
+                verified: nowVisible,
+                already_visible: wasVisible,
+                scrolled: Math.abs((window.scrollY || 0) - beforeY) > 1,
+                in_viewport: nowVisible,
+                obstructed: obstructed,
+                obstructed_by: obstructed && hit ? (hit.id || hit.className || hit.tagName) : '',
+                rect: {{x: Math.round(afterRect.left), y: Math.round(afterRect.top), w: Math.round(afterRect.width), h: Math.round(afterRect.height)}},
+            }};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "scroll_to_element failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "element_state":
+        selector = req.get("selector") or ""
+        if not selector:
+            return {"ok": False, "method": "cdp", "error": "element_state requires `selector`."}
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el) return {{ok: true, exists: false, visible: false, interactable: false, obstructed: false}};
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            const visible = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const inView = cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight;
+            const hit = (visible && inView) ? document.elementFromPoint(cx, cy) : null;
+            const obstructed = !!(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+            return {{
+                ok: true,
+                exists: true,
+                visible: visible,
+                interactable: visible && !el.disabled && st.pointerEvents !== 'none' && !obstructed,
+                disabled: !!el.disabled,
+                in_viewport: inView,
+                obstructed: obstructed,
+                obstructed_by: obstructed && hit ? (hit.id || hit.className || hit.tagName) : '',
+                rect: {{x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)}},
+            }};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "element_state failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
     if cmd == "drag_drop":
         src_sel = req.get("source_selector") or ""
         dst_sel = req.get("dest_selector") or ""

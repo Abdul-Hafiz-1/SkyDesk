@@ -79,6 +79,10 @@ pub struct AppSettings {
     pub precision_capture_fps: f32,
     /// UI settle delay in ms after a mutating desktop action before post-action observation.
     pub action_settle_ms: u64,
+    /// Optional continuous real-time frame streaming (default false to protect Free-tier quota).
+    pub continuous_vision_enabled: bool,
+    /// Target FPS when continuous vision is enabled (default 1.0 fps; Precision mode raises to precision_capture_fps).
+    pub continuous_vision_fps: f32,
 }
 
 impl Default for AppSettings {
@@ -125,6 +129,8 @@ impl Default for AppSettings {
             typing_delay_ms: 18,
             precision_capture_fps: 2.0,
             action_settle_ms: 350,
+            continuous_vision_enabled: false,
+            continuous_vision_fps: 1.0,
         }
     }
 }

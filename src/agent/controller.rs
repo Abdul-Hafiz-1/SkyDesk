@@ -187,6 +187,11 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "browser_click"
             | "browser_fill"
             | "browser_fill_form"
+            | "browser_upload_file"
+            | "browser_drag_drop"
+            | "scroll_to_element"
+            | "upload_file_dialog"
+            | "run_batch"
     )
 }
 

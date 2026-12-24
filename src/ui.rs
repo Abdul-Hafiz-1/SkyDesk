@@ -3355,7 +3355,13 @@ impl SkyDeskApp {
         if !can_send {
             return;
         }
-        self.screen_sched.set_interval_ms(self.settings.screen_share_interval_ms);
+        self.screen_sched.event_driven = !self.settings.continuous_vision_enabled;
+        if self.settings.continuous_vision_enabled {
+            let ms = (1000.0 / self.settings.continuous_vision_fps.clamp(0.25, 2.0)).round() as u64;
+            self.screen_sched.set_interval_ms(ms);
+        } else {
+            self.screen_sched.set_interval_ms(self.settings.screen_share_interval_ms);
+        }
         self.screen_sched.monitor_index = self.settings.screen_share_monitor;
         match self.screen_sched.poll_next(false) {
             Ok(Some(frame)) => {

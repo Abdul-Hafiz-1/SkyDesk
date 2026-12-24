@@ -79,6 +79,11 @@ SYSTEM_INSTRUCTION = (
     "For numeric inputs, sliders, or +/- counters, ALWAYS prefer `adjust_numeric` or `uia_set_range_value` — NEVER burst-click `+` or `-`! "
     "For scrolling, ALWAYS start with `amount=1` (conservative single notch) and observe the result before scrolling again. "
     "For drag-and-drop, prefer `browser_drag_drop` inside browsers; NEVER resize or move windows as a workaround for a failed drag. "
+    "To upload a local file to a website, ALWAYS use `browser_upload_file` (CDP `DOM.setFileInputFiles`) — NEVER drag files across desktop coordinates! "
+    "For native Windows Open/Upload dialogs, use `upload_file_dialog`. "
+    "To bring an element into view without guessing scroll counts, use `scroll_to_element`. "
+    "To fill multiple form fields or perform a deterministic multi-step local workflow in one fast round-trip, use `browser_fill_form` or `run_batch`. "
+    "For compact awareness of active window, bounds, monitor, tabs, and task progress, use `get_desktop_context`. "
     "For buttons and UI controls, prefer `browser_*` (CDP) or `click(label=...)` / `uia_snapshot` + `uia_invoke` first. "
     "When targeting by position from a `[Screen snapshot]`, prefer any exact `UIA(...)` `(nx,ny)` coordinates included with the snapshot, "
     "and ALWAYS pass normalized coordinates `norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
@@ -475,6 +480,73 @@ SKYDESK_TOOL_DECLARATIONS = [
         },
     },
     {
+        "name": "browser_upload_file",
+        "description": "Upload a local file to a website via CDP DOM.setFileInputFiles (works even on hidden file inputs, checks `accept`, verifies filename readback). NEVER drag files across windows!",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "file_path": {"type": "STRING"},
+                "selector": {"type": "STRING", "description": "Optional CSS selector; defaults to input[type=\"file\"]"},
+            },
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "upload_file_dialog",
+        "description": "Select and confirm a local file inside an open native Windows Open/Upload file dialog (#32770) via UI Automation and verify it closed.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"file_path": {"type": "STRING"}},
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "scroll_to_element",
+        "description": "Scroll a browser page until a target element (CSS `selector` or visible `text`) enters the viewport; checks occlusion and stops automatically once visible.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "text": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "browser_element_state",
+        "description": "Check whether a browser element exists, is visible, interactable, in viewport, or obstructed by an overlay.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"selector": {"type": "STRING"}},
+            "required": ["selector"],
+        },
+    },
+    {
+        "name": "get_desktop_context",
+        "description": "Return compact desktop context: active window title & bounds, monitor info, open windows, CDP tabs (if reachable), and task progress.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "run_batch",
+        "description": "Execute 1-10 deterministic local tool steps in a single fast round-trip with adaptive verification (stops immediately on failure, cancel, or approval gate).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "name": {"type": "STRING"},
+                            "arguments": {"type": "OBJECT"},
+                        },
+                        "required": ["name"],
+                    },
+                }
+            },
+            "required": ["steps"],
+        },
+    },
+    {
         "name": "browser_drag_drop",
         "description": "Perform semantic HTML5 drag-and-drop between two CSS selectors via CDP without moving the physical mouse.",
         "parameters": {
@@ -692,6 +764,7 @@ def build_setup_payload(resume_handle: str | None = None) -> dict:
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
+        "contextWindowCompression": {"slidingWindow": {}},
         "sessionResumption": {"handle": resume_handle} if resume_handle else {},
         "tools": [{"functionDeclarations": SKYDESK_TOOL_DECLARATIONS}],
     }
@@ -774,6 +847,8 @@ class GeminiLiveWorker:
         self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         self.player = AudioPlayer()
         self.frames_sent = 0
+        self.frame_bytes_sent = 0
+        self.reconnect_count = 0
         self.screen_paused = False
         self._mic_stream = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -944,6 +1019,7 @@ class GeminiLiveWorker:
         }
         await self._ws_send(msg)
         self.frames_sent += 1
+        self.frame_bytes_sent += len(data_b64)
         emit({"event": "frame_ack", "frames_sent": self.frames_sent, "mime": mime})
 
     async def send_text(self, text: str) -> None:
@@ -1037,6 +1113,7 @@ class GeminiLiveWorker:
                         self.set_state("error", err_txt)
                         return
                     attempts += 1
+                    self.reconnect_count += 1
                     if attempts > MAX_RECONNECT_ATTEMPTS or self.stop_event.is_set() or self.quit_requested:
                         emit({"event": "error", "detail": f"Disconnected after {attempts} attempt(s): {err_txt}"})
                         self.set_state("error", err_txt)
@@ -1227,6 +1304,10 @@ class GeminiLiveWorker:
                     "muted": self.muted,
                     "key_source": src,
                     "has_resumption_handle": bool(self.resume_handle),
+                    "frames_sent": self.frames_sent,
+                    "frame_bytes_sent": self.frame_bytes_sent,
+                    "reconnect_count": self.reconnect_count,
+                    "uptime_secs": int(time.monotonic() - self.session_started_at) if self.session_started_at else 0,
                     "max_session_secs": self.max_session_secs,
                 })
             elif cmd == "connect":

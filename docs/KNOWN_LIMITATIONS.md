@@ -34,6 +34,13 @@ This file records real, verified limitations and intentional architectural trade
   - Adaptive `CaptureMode` (`Idle`, `Normal`, `Precision` ~2 fps during drag/positioning, `Completion`) in `src/screen_perception.rs`.
   - Conservative scrolling (default `1` notch, max `6` via CDP `scroll_page` / `8` via Win32 `SendInput`), semantic `browser_open_tab` (duplicate-checked), `adjust_numeric` & `uia_set_range_value` (readback + wrong-direction check), geometry-guarded `drag_cancellable` (aborts + releases button if window moves/resizes), `browser_drag_drop`, and natural focus-checked Unicode keyboard typing (`typing_mode = "natural"`, `typing_delay_ms = 18`) with clipboard fallback.
   - Verified live via `scripts/run_reliability_acceptance.py` (Tests A–E PASS in real headless Edge), `scripts/run_form_acceptance.py` (Test F PASS), and `cargo test` (52/52 PASS, Tests G–I included).
+- **SkyDesk 2.0 Real-Time Perception, Action Batching, File Uploads & Occlusion Guards (2026-12-24):**
+  - **Browser uploads (`browser_upload_file`):** Real CDP `DOM.setFileInputFiles` works even on hidden `<input type="file">`, reads `accept`, dispatches `input`/`change`, and verifies filename + page text readback — **zero physical drag-and-drop**.
+  - **Native file dialogs (`upload_file_dialog`):** Targets open `#32770` Open/Upload dialogs via UI Automation, enters the validated path, clicks Open, and verifies the dialog closed.
+  - **Occlusion detection:** Browser `browser_element_state` (`elementFromPoint`) and Win32 `is_point_occluded` (`WindowFromPoint` + `GetAncestor(GA_ROOT)`) block drops onto windows/overlays covering the destination.
+  - **Scroll-to-element & action batching:** `scroll_to_element` stops automatically once the target enters the viewport (`already_visible: true` no-op); `run_batch` runs 1–10 sequential local steps in one round-trip with inner permission escalation and adaptive verification.
+  - **Long-running session continuity:** Enabled `contextWindowCompression: {"slidingWindow": {}}` in `scripts/gemini_live.py`, tracked `reconnect_count`, `frames_sent`, `frame_bytes_sent`, and `uptime_secs`, and added optional `continuous_vision_enabled` (`1.0 FPS` default / `2.0 FPS` Precision) alongside event-driven mode.
+  - Verified live via `scripts/run_skydesk2_acceptance.py` (headless Edge) and `cargo test` (53/53 PASS).
 - **Zero-cost enforcement & privacy:** No paid APIs, billing, or credit-card providers; stops immediately on `429`/`RESOURCE_EXHAUSTED`; filters sensitive window titles; skips unchanged frames.
 
 ## Remaining Real Limitations & Intentional Trade-offs

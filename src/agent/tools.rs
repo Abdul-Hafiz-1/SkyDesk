@@ -114,6 +114,12 @@ Browser (Tier 1 CDP semantic — NO physical mouse movement; falls back to UIA/W
 - browser_click {"selector": "#btn"} OR {"text": "Submit"} -> click & verify (consequential actions require approval!)
 - browser_fill {"selector": "#name", "value": "..."} -> fill & verify value
 - browser_drag_drop {"source_selector": "#a", "dest_selector": "#b"} -> semantic HTML5 drag/drop without moving physical mouse
+- browser_upload_file {"file_path": "C:/path/to/file.png", "selector": "input[type=\"file\"]"} -> real CDP DOM.setFileInputFiles upload (NEVER drag files across desktop!)
+- upload_file_dialog {"file_path": "C:/path/to/file.png"} -> fills & confirms native Windows Open/Upload dialog (#32770) via UIA
+- scroll_to_element {"selector": "#btn"} OR {"text": "Submit"} -> scrolls until visible, checks occlusion, stops automatically
+- browser_element_state {"selector": "#btn"} -> checks exists/visible/interactable/obstructed
+- get_desktop_context {} -> compact active window, bounds, monitor, open windows, CDP tabs, and task progress
+- run_batch {"steps": [{"name": "browser_open_tab", "arguments": {"url": "..."}}, ...]} -> runs 1-10 local steps in ONE fast round-trip with adaptive verification
 
 Information (real zero-cost tools — NEVER guess live facts!):
 - get_weather {"location": "Mangaluru", "day_offset": 0}   (0=today, 1=tomorrow, 2..6=upcoming)
@@ -165,6 +171,19 @@ pub fn permission_for_tool(call: &ToolCall) -> PermissionLevel {
             let txt = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(txt)
         }
+        "run_batch" => {
+            if let Some(arr) = call.arguments.get("steps").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let sub_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let sub_args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let sub = ToolCall { id: call.id.clone(), name: sub_name.to_string(), arguments: sub_args };
+                    if sub_name != "run_batch" && permission_for_tool(&sub) == PermissionLevel::ConfirmRequired {
+                        return PermissionLevel::ConfirmRequired;
+                    }
+                }
+            }
+            PermissionLevel::LowRisk
+        }
         "open_application" => {
             let app = call.arguments.get("app").and_then(|v| v.as_str()).unwrap_or("");
             security::classify_command_risk(app)
@@ -185,6 +204,9 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "browser_click"
         | "browser_fill"
         | "browser_drag_drop"
+        | "browser_upload_file"
+        | "scroll_to_element"
+        | "browser_element_state"
         | "adjust_numeric" => InteractionTier::BrowserSemantic,
         "uia_snapshot"
         | "uia_invoke"
@@ -192,7 +214,8 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "uia_set_range_value"
         | "uia_toggle"
         | "uia_select"
-        | "uia_expand_collapse" => InteractionTier::WindowsUia,
+        | "uia_expand_collapse"
+        | "upload_file_dialog" => InteractionTier::WindowsUia,
         "move_mouse" | "double_click" | "right_click" | "drag" | "scroll" => InteractionTier::SharedPointer,
         "click" => {
             if call.arguments.get("label").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
@@ -247,6 +270,10 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "browser_click"
             | "browser_fill_form"
             | "browser_drag_drop"
+            | "browser_upload_file"
+            | "upload_file_dialog"
+            | "scroll_to_element"
+            | "run_batch"
             | "adjust_numeric"
             | "uia_set_range_value"
     )
@@ -802,6 +829,131 @@ pub fn execute_tool_with_opts(
                 if ok { Ok((s, verified, vec![])) } else { Err(s) }
             })
         }
+        "browser_upload_file" => {
+            let fp = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+            let sel = args.get("selector").and_then(|v| v.as_str());
+            if fp.trim().is_empty() {
+                Err("browser_upload_file requires `file_path`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                crate::browser::upload_file(fp, sel).and_then(|v| {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                    if ok { Ok((s, ver, vec![])) } else { Err(s) }
+                })
+            }
+        }
+        "upload_file_dialog" => {
+            let fp = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+            if fp.trim().is_empty() {
+                Err("upload_file_dialog requires `file_path`.".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                crate::uia_worker::fill_file_dialog(fp).and_then(|v| {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                    if ok { Ok((s, ver, vec![])) } else { Err(s) }
+                })
+            }
+        }
+        "scroll_to_element" => {
+            let sel = args.get("selector").and_then(|v| v.as_str());
+            let txt = args.get("text").and_then(|v| v.as_str());
+            check_cancelled(cancel)?;
+            crate::browser::scroll_to_element(sel, txt).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_element_state" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            crate::browser::element_state(sel).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            })
+        }
+        "get_desktop_context" => {
+            let active = win::foreground_window_title();
+            let bounds = win::foreground_window_rect()
+                .map(|(h, l, t, r, b)| json!({"hwnd": h, "left": l, "top": t, "right": r, "bottom": b}))
+                .unwrap_or(Value::Null);
+            let mon = crate::screen_perception::active_monitor()
+                .map(|m| json!({"index": m.index, "x": m.x, "y": m.y, "w": m.width, "h": m.height, "dpi": m.dpi_scale}))
+                .unwrap_or(Value::Null);
+            let wins: Vec<String> = win::list_open_windows().into_iter().take(10).map(|(_, t)| t).collect();
+            let tabs = crate::browser::detect().ok().and_then(|v| v.get("tabs").cloned()).unwrap_or_else(|| json!([]));
+            let ctx_json = json!({
+                "active_window": active,
+                "active_bounds": bounds,
+                "monitor": mon,
+                "open_windows": wins,
+                "cdp_tabs": tabs,
+                "unchanged_streak": crate::agent::controller::global().unchanged_streak(),
+            });
+            Ok((serde_json::to_string(&ctx_json).unwrap_or_default(), true, wins))
+        }
+        "run_batch" => {
+            let steps = args.get("steps").and_then(|v| v.as_array()).ok_or_else(|| "run_batch requires `steps` array.".to_string())?;
+            if steps.is_empty() || steps.len() > 10 {
+                return Err("run_batch accepts 1 to 10 steps.".to_string());
+            }
+            let mut summary: Vec<String> = Vec::new();
+            let mut all_ok = true;
+            let mut all_verified = true;
+            for (idx, item) in steps.iter().enumerate() {
+                check_cancelled(cancel)?;
+                let sub_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if sub_name.is_empty() || sub_name == "run_batch" {
+                    all_ok = false;
+                    all_verified = false;
+                    summary.push(format!("#{}: invalid nested/empty tool `{sub_name}`", idx + 1));
+                    break;
+                }
+                let sub_args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let sub_call = ToolCall {
+                    id: format!("{}_b{}", call.id, idx + 1),
+                    name: sub_name.to_string(),
+                    arguments: sub_args,
+                };
+                if !allow_risky && permission_for_tool(&sub_call) == PermissionLevel::ConfirmRequired {
+                    all_ok = false;
+                    all_verified = false;
+                    summary.push(format!("#{} {sub_name}: AWAITING_CONFIRMATION", idx + 1));
+                    break;
+                }
+                let r = execute_tool_with_opts(
+                    &sub_call,
+                    cursor_speed,
+                    typing_mode,
+                    typing_delay_ms,
+                    scroll_default_notches,
+                    cancel,
+                    allow_risky,
+                );
+                summary.push(format!(
+                    "#{} {sub_name} [ok={} ver={} {}ms]: {}",
+                    idx + 1,
+                    r.ok,
+                    r.verified,
+                    r.elapsed_ms,
+                    r.output.chars().take(120).collect::<String>()
+                ));
+                if !r.ok {
+                    all_ok = false;
+                    all_verified = false;
+                    break;
+                }
+                if !r.verified {
+                    all_verified = false;
+                }
+            }
+            Ok((summary.join("\n"), all_ok && all_verified, summary))
+        }
         "browser_navigate" => {
             let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             check_cancelled(cancel)?;
@@ -1009,6 +1161,38 @@ mod tests {
         assert!(needs_post_action_observation("scroll"));
         assert!(needs_post_action_observation("open_folder"));
         assert!(needs_post_action_observation("maximize_window"));
+        assert!(needs_post_action_observation("browser_upload_file"));
         assert!(!needs_post_action_observation("get_current_time"));
+    }
+
+    #[test]
+    fn run_batch_executes_local_steps_and_enforces_inner_permissions() {
+        let cancel = AtomicBool::new(false);
+        let batch = ToolCall {
+            id: "b1".into(),
+            name: "run_batch".into(),
+            arguments: json!({
+                "steps": [
+                    {"name": "get_current_time", "arguments": {}},
+                    {"name": "get_active_window", "arguments": {}}
+                ]
+            }),
+        };
+        let res = execute_tool(&batch, "balanced", &cancel, false);
+        assert!(res.ok && res.verified, "batch failed: {}", res.output);
+        assert_eq!(res.items.len(), 2);
+
+        // Risky inner action escalates the whole batch to ConfirmRequired!
+        let risky_batch = ToolCall {
+            id: "b2".into(),
+            name: "run_batch".into(),
+            arguments: json!({
+                "steps": [
+                    {"name": "get_current_time", "arguments": {}},
+                    {"name": "close_application", "arguments": {"title": "notepad", "force": true}}
+                ]
+            }),
+        };
+        assert_eq!(permission_for_tool(&risky_batch), PermissionLevel::ConfirmRequired);
     }
 }

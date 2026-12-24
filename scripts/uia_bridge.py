@@ -320,6 +320,70 @@ class UiaBridge:
         except Exception as exc:
             return {"ok": False, "pid": self._pid, "error": f"RangeValuePattern failed on '{name}': {exc}"}
 
+    def fill_file_dialog(self, file_path: str) -> dict:
+        """Selects a local file in an open native Windows Open/Upload file dialog (`#32770`)
+        using UI Automation patterns and verifies the dialog closed."""
+        abs_path = os.path.abspath(str(file_path or ""))
+        if not abs_path or not os.path.isfile(abs_path):
+            return {"ok": False, "error": f"File not found: {abs_path}", "pid": self._pid}
+        desk = self._get_desktop()
+        target_dlg = None
+        dlg_title = ""
+        for w in desk.windows():
+            try:
+                cls = (w.element_info.class_name or "")
+                ttl = (w.window_text() or "").strip()
+                if cls == "#32770" or any(k in ttl.lower() for k in ("open", "upload", "select file", "choose file")):
+                    if w.is_visible():
+                        target_dlg = w
+                        dlg_title = ttl
+                        break
+            except Exception:
+                continue
+        if target_dlg is None:
+            return {"ok": False, "error": "No open Windows file dialog detected.", "pid": self._pid}
+        try:
+            edit = None
+            for ctrl in target_dlg.descendants(control_type="Edit"):
+                name = (ctrl.element_info.name or "").lower()
+                if "file name" in name or edit is None:
+                    edit = ctrl
+                    if "file name" in name:
+                        break
+            if edit is None:
+                return {"ok": False, "error": f"No filename input found in dialog '{dlg_title}'.", "pid": self._pid}
+            edit.set_edit_text(abs_path)
+            btn = None
+            for b in target_dlg.descendants(control_type="Button"):
+                bname = (b.element_info.name or "").strip().lower().replace("&", "")
+                if bname in ("open", "ok", "select", "upload", "choose"):
+                    btn = b
+                    break
+            if btn is None:
+                return {"ok": False, "error": f"No Open/Confirm button found in dialog '{dlg_title}'.", "pid": self._pid}
+            try:
+                btn.invoke()
+            except Exception:
+                btn.click_input()
+            time.sleep(0.35)
+            still_open = False
+            try:
+                still_open = bool(target_dlg.is_visible())
+            except Exception:
+                still_open = False
+            return {
+                "ok": True,
+                "verified": not still_open,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "dialog": dlg_title,
+                "file": abs_path,
+                "dialog_closed": not still_open,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"File dialog upload failed: {exc}", "pid": self._pid}
+
     def read_focused_value(self) -> dict:
         try:
             desk = self._get_desktop()
@@ -406,6 +470,8 @@ def main() -> None:
                 res = bridge.expand_collapse(int(req.get("handle", 0)), int(req.get("target_id", -1)), bool(req.get("expand", True)))
             elif cmd == "set_range_value":
                 res = bridge.set_range_value(int(req.get("handle", 0)), int(req.get("target_id", -1)), float(req.get("value", 0.0)))
+            elif cmd == "fill_file_dialog":
+                res = bridge.fill_file_dialog(str(req.get("file_path", "")))
             elif cmd == "read_focused_value":
                 res = bridge.read_focused_value()
             elif cmd == "quit":

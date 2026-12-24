@@ -306,6 +306,10 @@ pub fn set_range_value(handle: i64, target_id: i64, value: f64) -> Result<Value,
     request(json!({"cmd": "set_range_value", "handle": handle, "target_id": target_id, "value": value}))
 }
 
+pub fn fill_file_dialog(file_path: &str) -> Result<Value, String> {
+    request_with_timeout(json!({"cmd": "fill_file_dialog", "file_path": file_path}), Duration::from_secs(10))
+}
+
 pub fn shutdown() {
     if let Some(m) = WORKER.get() {
         let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
