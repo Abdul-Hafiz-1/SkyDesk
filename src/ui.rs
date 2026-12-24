@@ -4400,10 +4400,10 @@ impl eframe::App for SkyDeskApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         {
-            static DWM_INIT: std::sync::Once = std::sync::Once::new();
-            DWM_INIT.call_once(|| {
-                let _ = win::remove_dwm_border_for_pid();
-            });
+            static DWM_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DWM_APPLIED.load(std::sync::atomic::Ordering::Relaxed) && win::remove_dwm_border_for_pid() > 0 {
+                DWM_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.poll_screenshot(ctx);
         let t = self.now_t();
