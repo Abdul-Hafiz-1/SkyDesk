@@ -69,6 +69,16 @@ pub struct AppSettings {
     pub pointer_quiet_ms: u64,
     pub keyboard_quiet_ms: u64,
     pub click_quiet_ms: u64,
+    /// Conservative default scroll increment in wheel notches (default 1).
+    pub scroll_default_notches: i32,
+    /// Typing strategy: "natural" (SendInput keystrokes, default) | "clipboard" | "instant".
+    pub typing_mode: String,
+    /// Delay per character in ms for natural keyboard typing (default 18 ms).
+    pub typing_delay_ms: u64,
+    /// Target frame rate during temporary Precision interaction mode (default 2.0 fps).
+    pub precision_capture_fps: f32,
+    /// UI settle delay in ms after a mutating desktop action before post-action observation.
+    pub action_settle_ms: u64,
 }
 
 impl Default for AppSettings {
@@ -110,6 +120,11 @@ impl Default for AppSettings {
             pointer_quiet_ms: 1200,
             keyboard_quiet_ms: 800,
             click_quiet_ms: 1000,
+            scroll_default_notches: 1,
+            typing_mode: "natural".to_string(),
+            typing_delay_ms: 18,
+            precision_capture_fps: 2.0,
+            action_settle_ms: 350,
         }
     }
 }

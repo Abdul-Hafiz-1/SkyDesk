@@ -108,6 +108,8 @@ struct ScreenshotCfg {
     started: Instant,
 }
 
+type LiveToolMsg = (String, String, serde_json::Value, Option<screen_perception::ScreenFrame>);
+
 pub struct SkyDeskApp {
     settings: AppSettings,
     conversations: ConversationStore,
@@ -119,8 +121,8 @@ pub struct SkyDeskApp {
 
     voice: Option<VoiceProcess>,
     live: Option<GeminiLiveProcess>,
-    live_tool_tx: Sender<(String, String, serde_json::Value)>,
-    live_tool_rx: Receiver<(String, String, serde_json::Value)>,
+    live_tool_tx: Sender<LiveToolMsg>,
+    live_tool_rx: Receiver<LiveToolMsg>,
     live_in_buf: String,
     live_out_buf: String,
     screen_sched: ScreenScheduler,
@@ -139,7 +141,6 @@ pub struct SkyDeskApp {
     active_pause: Option<Arc<AtomicBool>>,
     task_ledger: agent::ledger::TaskLedger,
     approvals: agent::approval::ApprovalQueue,
-    live_loop_guard: agent::ledger::LoopGuard,
     live_caption: Option<String>,
     live_caption_sender: String,
     subtitle_dark_theme: bool,
@@ -247,7 +248,6 @@ impl SkyDeskApp {
             active_pause: None,
             task_ledger: if is_shot { agent::ledger::TaskLedger::default() } else { agent::ledger::TaskLedger::load().unwrap_or_default() },
             approvals: agent::approval::ApprovalQueue::default(),
-            live_loop_guard: agent::ledger::LoopGuard::default(),
             live_caption: None,
             live_caption_sender: "SkyDesk".to_string(),
             subtitle_dark_theme: true,
@@ -815,6 +815,7 @@ impl SkyDeskApp {
             self.voice_started_at = None;
             self.screen_sched.reset();
             security::reset_kill_switch();
+            agent::controller::global().reset_cancel();
             self.set_activity(ActivityKind::Info, "Connecting Gemini Live (models/gemini-live-1, free-tier)…");
             match GeminiLiveProcess::spawn(ctx.clone(), self.settings.mic_device, self.settings.gemini_live_max_minutes) {
                 Ok(proc) => {
@@ -854,6 +855,8 @@ impl SkyDeskApp {
 
     fn stop_all(&mut self, ctx: &Context, message: &str) {
         security::engage_kill_switch();
+        agent::controller::global().trigger_cancel();
+        self.screen_sched.exit_precision_mode();
         cursor_overlay::send(cursor_overlay::CursorCmd::CancelAndHide);
         if let Some(tts) = self.tts.as_mut() {
             tts.stop();
@@ -2876,7 +2879,7 @@ impl SkyDeskApp {
                     "observation_id": res.observation_id,
                     "output": res.output,
                 });
-                let _ = tx.send((call_id, name, payload));
+                let _ = tx.send((call_id, name, payload, None));
             }
             ctx2.request_repaint();
         });
@@ -2886,12 +2889,30 @@ impl SkyDeskApp {
     }
 
     fn poll_live(&mut self, ctx: &Context) {
-        // Send completed async Rust tool results back to Gemini Live.
-        while let Ok((call_id, name, result)) = self.live_tool_rx.try_recv() {
+        // Send completed async Rust tool results back to Gemini Live — ALWAYS sending the
+        // guaranteed-fresh post-action ScreenFrame BEFORE the toolResponse when available!
+        while let Ok((call_id, name, result, post_frame)) = self.live_tool_rx.try_recv() {
             if let Some(live) = self.live.as_mut() {
+                if let Some(frame) = post_frame {
+                    let _ = live.send_frame(
+                        frame.mime,
+                        &frame.base64,
+                        &frame.window_title,
+                        frame.width,
+                        frame.height,
+                        frame.monitor.x,
+                        frame.monitor.y,
+                        frame.monitor.width,
+                        frame.monitor.height,
+                        &frame.uia_hint,
+                    );
+                }
                 if let Err(e) = live.send_tool_result(&call_id, &name, result) {
                     diagnostics::record(0, "live_tool_send_err", false, &e);
                 }
+            }
+            if agent::controller::is_precision_tool(&name) {
+                self.screen_sched.exit_precision_mode();
             }
         }
 
@@ -3069,40 +3090,73 @@ impl SkyDeskApp {
                         arguments: args.clone(),
                     };
 
-                    // LoopGuard + stale-observation check for Gemini Live (stops 3-4x folder re-clicks!).
-                    let sig = format!("{name}:{args}");
-                    let obs_id = screen_perception::last_observation_id();
-                    if self.live_loop_guard.should_block_with_obs(&sig, obs_id, 3) {
-                        let msg = format!(
-                            "Blocked repeated `{name}` on stale/unchanged observation (obs_id={obs_id}). Wait for fresh snapshot or use another tool (e.g. open_folder / UIA)."
-                        );
-                        diagnostics::record(0, "live_loop_guard", false, &msg);
-                        if let Some(live) = self.live.as_mut() {
-                            let _ = live.send_tool_result(
-                                &call_id,
-                                &name,
-                                serde_json::json!({"ok": false, "verified": false, "blocked_by": "loop_guard", "output": msg}),
-                            );
+                    // Serialized DesktopActionController admission gate: prevents parallel execution,
+                    // duplicate tab/click bursts, stale-observation retries, and oscillation loops!
+                    let is_mut = agent::controller::is_mutating_tool(&name);
+                    let exec_id = match agent::controller::global().try_admit(&name, &args, true) {
+                        agent::controller::Admission::Execute { exec_id }
+                        | agent::controller::Admission::ReadOnly { exec_id } => exec_id,
+                        agent::controller::Admission::RejectDuplicate { reason }
+                        | agent::controller::Admission::RejectBusy { reason, .. }
+                        | agent::controller::Admission::RejectStale { reason, .. } => {
+                            if let Some(live) = self.live.as_mut() {
+                                let _ = live.send_tool_result(
+                                    &call_id,
+                                    &name,
+                                    serde_json::json!({
+                                        "executed": false,
+                                        "observed": false,
+                                        "ok": false,
+                                        "verified": false,
+                                        "verification_state": "failed",
+                                        "blocked_by": "action_controller",
+                                        "output": reason,
+                                    }),
+                                );
+                            }
+                            continue;
                         }
-                        self.screen_sched.request_capture_in(0);
-                        continue;
-                    }
+                        agent::controller::Admission::RejectCancelled => {
+                            if let Some(live) = self.live.as_mut() {
+                                let _ = live.send_tool_result(
+                                    &call_id,
+                                    &name,
+                                    serde_json::json!({
+                                        "executed": false,
+                                        "observed": false,
+                                        "ok": false,
+                                        "verified": false,
+                                        "verification_state": "failed",
+                                        "output": "Cancelled by emergency stop.",
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+                    };
 
                     // One-time Rust-enforced approval gate for consequential actions.
                     if self.settings.confirm_risky_actions
                         && agent::tools::permission_for_tool(&call) == PermissionLevel::ConfirmRequired
                     {
+                        if is_mut {
+                            agent::controller::global().release(exec_id, 0, true);
+                        }
                         let reason = format!("Consequential action `{}` with {}", call.name, call.arguments);
                         let pending = self.approvals.create(call.clone(), reason.clone(), "live");
-                        diagnostics::record(0, "approval_created", true, format!("id={} tool={}", pending.id, call.name));
+                        diagnostics::record(exec_id, "approval_created", true, format!("id={} tool={}", pending.id, call.name));
                         self.set_activity(ActivityKind::Warn, format!("Approve `{}`? Click Approve or say yes.", call.name));
                         if let Some(live) = self.live.as_mut() {
                             let _ = live.send_tool_result(
                                 &call_id,
                                 &name,
                                 serde_json::json!({
+                                    "execution_id": exec_id,
+                                    "executed": false,
+                                    "observed": false,
                                     "ok": false,
                                     "verified": false,
+                                    "verification_state": "not_observed",
                                     "awaiting_approval": true,
                                     "approval_id": pending.id,
                                     "output": format!("AWAITING_CONFIRMATION ({}): ask user to click Approve or say yes.", pending.id),
@@ -3113,39 +3167,109 @@ impl SkyDeskApp {
                     }
 
                     let cursor_speed = self.settings.cursor_speed.clone();
+                    let typing_mode = self.settings.typing_mode.clone();
+                    let typing_delay_ms = self.settings.typing_delay_ms;
+                    let scroll_default = self.settings.scroll_default_notches;
+                    let settle_ms = self.settings.action_settle_ms.clamp(120, 1200);
+                    let monitor_idx = self.settings.screen_share_monitor;
+                    let share_screen = self.settings.screen_share_enabled && !self.settings.local_only_mode;
                     let allow_risky = !self.settings.confirm_risky_actions;
-                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel = agent::controller::global().cancel_token();
                     let tx = self.live_tool_tx.clone();
                     let ctx2 = ctx.clone();
                     let needs_obs = agent::tools::needs_post_action_observation(&name);
-                    if needs_obs && self.settings.screen_share_enabled {
-                        // Queue an immediate post-action observation after UI settles!
-                        self.screen_sched.request_capture_in(self.screen_sched.settle_ms);
+                    if is_mut && agent::controller::is_precision_tool(&name) && share_screen {
+                        self.screen_sched.enter_precision_mode(8, self.settings.precision_capture_fps);
                     }
-                    self.live_loop_guard.record_with_obs(sig, true, obs_id);
                     thread::spawn(move || {
-                        let res = agent::tools::execute_tool(&call, &cursor_speed, &cancel, allow_risky);
+                        // RAII guard ensures lock release even on error, timeout, or panic!
+                        let guard = if is_mut {
+                            Some(agent::controller::global().guard(exec_id))
+                        } else {
+                            None
+                        };
+                        let res = agent::tools::execute_tool_with_opts(
+                            &call,
+                            &cursor_speed,
+                            &typing_mode,
+                            typing_delay_ms,
+                            scroll_default,
+                            &cancel,
+                            allow_risky,
+                        );
+
+                        // Strict EXECUTE -> SETTLE -> OBSERVE -> VERIFY ordering:
+                        // Capture screenshot ONLY AFTER the desktop action finished and UI settled!
+                        let mut obs_id = res.observation_id;
+                        let mut observed = res.observed;
+                        let mut post_frame: Option<screen_perception::ScreenFrame> = None;
+                        let mut uia_summary = String::new();
+                        let mut obs_error = String::new();
+                        if is_mut {
+                            if needs_obs && share_screen {
+                                thread::sleep(Duration::from_millis(settle_ms));
+                                let (obs, frame) = screen_perception::capture_post_action_observation(
+                                    exec_id,
+                                    monitor_idx,
+                                    screen_perception::DEFAULT_MAX_FRAME_DIM,
+                                    screen_perception::DEFAULT_JPEG_QUALITY,
+                                    true,
+                                );
+                                obs_id = obs.observation_id;
+                                observed = obs.capture_ok;
+                                uia_summary = obs.uia_summary;
+                                obs_error = obs.capture_error;
+                                post_frame = frame;
+                                if let Some(g) = guard {
+                                    g.finish(obs_id, obs.capture_ok);
+                                }
+                                if obs.capture_ok {
+                                    agent::controller::global().record_observation(exec_id, obs_id, true);
+                                } else {
+                                    agent::controller::global().acknowledge_failed_observation(exec_id);
+                                }
+                            } else if let Some(g) = guard {
+                                g.finish(obs_id, true);
+                                agent::controller::global().record_observation(exec_id, obs_id, true);
+                            }
+                        }
+
+                        let ver_state = if !res.ok {
+                            "failed"
+                        } else if res.verified {
+                            "verified"
+                        } else if observed {
+                            "unverified"
+                        } else {
+                            "not_observed"
+                        };
                         diagnostics::record(
-                            0,
+                            exec_id,
                             "live_tool_result",
                             res.ok,
                             format!(
-                                "{} tier={} moved_mouse={} ok={} verified={} obs={} {}ms",
-                                res.name, res.tier, res.moved_physical_cursor, res.ok, res.verified, res.observation_id, res.elapsed_ms
+                                "{} exec=#{exec_id} tier={} moved_mouse={} ok={} obs={}({obs_id}) ver={ver_state} {}ms",
+                                res.name, res.tier, res.moved_physical_cursor, res.ok, observed, res.elapsed_ms
                             ),
                         );
                         let payload = serde_json::json!({
                             "action_id": res.call_id,
-                            "ok": res.ok,
+                            "execution_id": exec_id,
+                            "executed": res.executed,
+                            "observed": observed,
                             "verified": res.verified,
+                            "verification_state": ver_state,
+                            "ok": res.ok,
                             "tier": res.tier,
                             "moved_physical_cursor": res.moved_physical_cursor,
-                            "observation_id": res.observation_id,
+                            "observation_id": obs_id,
+                            "observation_error": obs_error,
+                            "uia_summary": uia_summary,
                             "output": res.output,
                             "items": res.items,
                             "elapsed_ms": res.elapsed_ms,
                         });
-                        let _ = tx.send((call_id, name, payload));
+                        let _ = tx.send((call_id, name, payload, post_frame));
                         ctx2.request_repaint();
                     });
                 }

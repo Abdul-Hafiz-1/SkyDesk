@@ -195,15 +195,28 @@ mod imp {
         true
     }
 
-    /// Types literal Unicode text into the currently focused window, aborting immediately on cancel.
-    pub fn type_text_cancellable(text: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    /// Types literal Unicode text into the currently focused window with configurable
+    /// human-readable delay per character. Aborts immediately on cancel OR unexpected
+    /// foreground window focus switch so text never leaks into the wrong application!
+    pub fn type_text_natural_cancellable(
+        text: &str,
+        delay_ms: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, String> {
         if text.is_empty() {
             return Err("Nothing to type.".to_string());
         }
-        thread::sleep(Duration::from_millis(80));
+        let initial_hwnd = unsafe { GetForegroundWindow() } as isize;
+        let step_delay = Duration::from_millis(delay_ms.clamp(2, 120));
+        let mut typed = 0usize;
+        thread::sleep(Duration::from_millis(45));
         for ch in text.chars() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
-                return Err("Typing cancelled.".to_string());
+                return Err(format!("Typing cancelled after {typed} char(s)."));
+            }
+            let cur_hwnd = unsafe { GetForegroundWindow() } as isize;
+            if initial_hwnd != 0 && cur_hwnd != 0 && cur_hwnd != initial_hwnd {
+                return Err(format!("Typing aborted after {typed} char(s): foreground window focus changed unexpectedly."));
             }
             crate::input_monitor::mark_self_input();
             match ch {
@@ -222,9 +235,15 @@ mod imp {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(3));
+            typed += 1;
+            thread::sleep(step_delay);
         }
-        Ok(())
+        Ok(typed)
+    }
+
+    /// Types literal Unicode text into the currently focused window, aborting immediately on cancel.
+    pub fn type_text_cancellable(text: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+        type_text_natural_cancellable(text, 6, cancel).map(|_| ())
     }
 
     /// Types literal Unicode text into the currently focused window.
@@ -615,8 +634,25 @@ mod imp {
         Ok(())
     }
 
-    /// Cancellable drag-and-drop across the full multi-monitor virtual desktop.
-    /// Always releases the left mouse button on exit or cancellation.
+    /// Returns `(hwnd, left, top, right, bottom)` for the current foreground window.
+    pub fn foreground_window_rect() -> Option<(isize, i32, i32, i32, i32)> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+            return None;
+        }
+        Some((hwnd as isize, r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Geometry-guarded, cancellable drag-and-drop across the full multi-monitor virtual desktop.
+    /// - Records initial foreground window handle & rect.
+    /// - Uses slower precision trajectory with intermediate checkpoints verifying the target
+    ///   window has NOT unexpectedly moved or resized mid-drag.
+    /// - ALWAYS releases the left mouse button safely on completion, abort, or cancellation.
+    /// - NEVER resizes or repositions a window as a workaround!
     pub fn drag_cancellable(
         start_x: i32,
         start_y: i32,
@@ -629,18 +665,32 @@ mod imp {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
             return Err("Drag cancelled before starting.".to_string());
         }
+        let initial_geom = foreground_window_rect();
         crate::input_monitor::mark_self_input();
         unsafe {
             SetCursorPos(start_x, start_y);
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(80));
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
         }
-        let steps = 16;
-        let mut aborted = false;
+        thread::sleep(Duration::from_millis(45));
+        let steps = 20;
+        let mut aborted_reason: Option<String> = None;
         for i in 1..=steps {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
-                aborted = true;
+                aborted_reason = Some("Drag cancelled mid-motion (mouse button released safely).".to_string());
                 break;
+            }
+            // Intermediate geometry checkpoint every 4 steps: abort if window unexpectedly shifted!
+            if i % 4 == 0 {
+                if let (Some((h0, l0, t0, r0, b0)), Some((h1, l1, t1, r1, b1))) = (initial_geom, foreground_window_rect()) {
+                    if h1 == h0 && ((l1 - l0).abs() > 8 || (t1 - t0).abs() > 8 || (r1 - r0).abs() > 8 || (b1 - b0).abs() > 8) {
+                        aborted_reason = Some(
+                            "Drag aborted: target window geometry moved/resized unexpectedly (mouse button released safely — verify before retrying)."
+                                .to_string(),
+                        );
+                        break;
+                    }
+                }
             }
             let p = cursor_ease_smoothstep(i as f64 / steps as f64);
             let x = (start_x as f64 + (end_x - start_x) as f64 * p).round() as i32;
@@ -649,15 +699,17 @@ mod imp {
             unsafe {
                 SetCursorPos(x, y);
             }
-            thread::sleep(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(22));
         }
+        thread::sleep(Duration::from_millis(40));
         unsafe {
             mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
         }
-        if aborted {
-            Err("Drag cancelled mid-motion (mouse button released safely).".to_string())
+        if let Some(reason) = aborted_reason {
+            crate::diagnostics::record(0, "drag_aborted", false, &reason);
+            Err(reason)
         } else {
-            Ok(format!("Dragged from {start_x},{start_y} to {end_x},{end_y}."))
+            Ok(format!("Dragged from {start_x},{start_y} to {end_x},{end_y} (mouse released; verify destination visually)."))
         }
     }
 
@@ -777,16 +829,16 @@ mod imp {
         ))
     }
 
-    /// Multi-tick `SendInput` scroll with optional target coordinate so wheel events land on
-    /// the intended scrollable pane instead of wherever the user's physical mouse happens to sit.
+    /// Conservative `SendInput` scroll (clamped to `[-8, 8]` notches per single call so
+    /// the agent never fires uncontrolled bursts without observing the result first).
     pub fn scroll_targeted(
         vertical_notches: i32,
         horizontal_notches: i32,
         target: Option<(i32, i32)>,
         restore_cursor: bool,
     ) -> Result<String, String> {
-        let v = vertical_notches.clamp(-60, 60);
-        let h = horizontal_notches.clamp(-60, 60);
+        let v = vertical_notches.clamp(-8, 8);
+        let h = horizontal_notches.clamp(-8, 8);
         if v == 0 && h == 0 {
             return Err("Say scroll up, down, left, or right.".to_string());
         }

@@ -293,6 +293,19 @@ pub fn read_focused_value() -> Option<String> {
     }
 }
 
+pub fn read_focused_meta() -> Option<Value> {
+    let v = request_with_timeout(json!({"cmd": "read_focused_value"}), Duration::from_secs(3)).ok()?;
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+pub fn set_range_value(handle: i64, target_id: i64, value: f64) -> Result<Value, String> {
+    request(json!({"cmd": "set_range_value", "handle": handle, "target_id": target_id, "value": value}))
+}
+
 pub fn shutdown() {
     if let Some(m) = WORKER.get() {
         let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());

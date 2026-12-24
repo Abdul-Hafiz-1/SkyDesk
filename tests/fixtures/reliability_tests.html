@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SkyDesk Reliability Acceptance Fixture</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; margin: 24px; }
+    .zone { width: 220px; height: 90px; border: 2px dashed #666; padding: 12px; margin: 12px 0; }
+    .card { display: inline-block; padding: 8px 14px; background: #2563eb; color: #fff; cursor: grab; border-radius: 6px; }
+    .spacer { height: 1400px; background: linear-gradient(#f8fafc, #e2e8f0); margin-top: 24px; padding: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Reliability Tests</h1>
+
+  <section>
+    <label for="qty">Quantity</label>
+    <input id="qty" name="qty" type="number" min="0" max="20" step="1" value="5" />
+  </section>
+
+  <section style="margin-top:16px;">
+    <div id="src-zone" class="zone">
+      <div id="item-a" class="card" draggable="true">Card A</div>
+    </div>
+    <div id="drop-zone" class="zone">Drop here</div>
+  </section>
+
+  <section class="spacer">
+    <p>Scrollable area for conservative 1-notch scroll verification.</p>
+    <div style="margin-top:1100px;">
+      <label for="below-fold">Below-fold note</label>
+      <input id="below-fold" name="below_fold" type="text" />
+    </div>
+  </section>
+
+  <script>
+    const item = document.getElementById('item-a');
+    const dst = document.getElementById('drop-zone');
+    item.addEventListener('dragstart', e => {
+      e.dataTransfer.setData('text/plain', item.id);
+    });
+    dst.addEventListener('dragover', e => e.preventDefault());
+    dst.addEventListener('drop', e => {
+      e.preventDefault();
+      const id = e.dataTransfer.getData('text/plain') || 'item-a';
+      const el = document.getElementById(id);
+      if (el) dst.appendChild(el);
+    });
+  </script>
+</body>
+</html>

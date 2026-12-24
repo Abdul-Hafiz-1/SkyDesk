@@ -73,3 +73,26 @@ pub fn inspect_form() -> Result<Value, String> {
 pub fn fill_form(fields: Value) -> Result<Value, String> {
     call(json!({"cmd": "fill_form", "fields": fields}))
 }
+
+pub fn open_tab(url: &str) -> Result<Value, String> {
+    call(json!({"cmd": "open_tab", "url": url}))
+}
+
+pub fn adjust_numeric(selector: &str, delta: Option<f64>, target_value: Option<f64>) -> Result<Value, String> {
+    let mut payload = json!({"cmd": "adjust_numeric", "selector": selector});
+    if let Some(d) = delta {
+        payload["delta"] = json!(d);
+    }
+    if let Some(t) = target_value {
+        payload["target_value"] = json!(t);
+    }
+    call(payload)
+}
+
+pub fn scroll_page(direction: &str, amount: i32) -> Result<Value, String> {
+    call(json!({"cmd": "scroll_page", "direction": direction, "amount": amount}))
+}
+
+pub fn drag_drop(source_selector: &str, dest_selector: &str) -> Result<Value, String> {
+    call(json!({"cmd": "drag_drop", "source_selector": source_selector, "dest_selector": dest_selector}))
+}

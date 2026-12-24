@@ -74,6 +74,11 @@ SYSTEM_INSTRUCTION = (
     "To open a folder (like Downloads/Documents/Desktop), ALWAYS use `open_folder` instead of double-clicking icons! "
     "To maximize, minimize, restore, or snap a window, ALWAYS call `maximize_window`, `minimize_window`, `restore_window`, or `snap_window` — "
     "NEVER press Win+Up, Win+Q, Win+S, Win+X, or Alt+Space hotkeys! "
+    "CRITICAL RELIABILITY RULE: Issue AT MOST ONE desktop-changing action per turn, then STOP and wait for its tool result and fresh post-action `[Screen snapshot]` before deciding the next action! "
+    "To open a browser tab, ALWAYS use `browser_open_tab` (never call `open_url` twice). "
+    "For numeric inputs, sliders, or +/- counters, ALWAYS prefer `adjust_numeric` or `uia_set_range_value` — NEVER burst-click `+` or `-`! "
+    "For scrolling, ALWAYS start with `amount=1` (conservative single notch) and observe the result before scrolling again. "
+    "For drag-and-drop, prefer `browser_drag_drop` inside browsers; NEVER resize or move windows as a workaround for a failed drag. "
     "For buttons and UI controls, prefer `browser_*` (CDP) or `click(label=...)` / `uia_snapshot` + `uia_invoke` first. "
     "When targeting by position from a `[Screen snapshot]`, prefer any exact `UIA(...)` `(nx,ny)` coordinates included with the snapshot, "
     "and ALWAYS pass normalized coordinates `norm_x` and `norm_y` from 0 to 1000 (0=left/top edge, 500=center, 1000=right/bottom edge). "
@@ -433,6 +438,53 @@ SKYDESK_TOOL_DECLARATIONS = [
         "name": "browser_status",
         "description": "Check if a browser exposes CDP remote debugging on port 9222.",
         "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_open_tab",
+        "description": "Check existing CDP browser tabs first and open AT MOST ONE new tab for an http/https URL, verifying tab count.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"url": {"type": "STRING"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "adjust_numeric",
+        "description": "Adjust a browser numeric input/counter semantically by `delta` or to `target_value` with min/max clamping, readback verification, and direction check. Never burst-click +/-!",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "selector": {"type": "STRING"},
+                "delta": {"type": "NUMBER"},
+                "target_value": {"type": "NUMBER"},
+            },
+            "required": ["selector"],
+        },
+    },
+    {
+        "name": "uia_set_range_value",
+        "description": "Set a native Windows slider/spinner control via UIA RangeValuePattern without moving the physical mouse.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+                "value": {"type": "NUMBER"},
+            },
+            "required": ["handle", "target_id", "value"],
+        },
+    },
+    {
+        "name": "browser_drag_drop",
+        "description": "Perform semantic HTML5 drag-and-drop between two CSS selectors via CDP without moving the physical mouse.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "source_selector": {"type": "STRING"},
+                "dest_selector": {"type": "STRING"},
+            },
+            "required": ["source_selector", "dest_selector"],
+        },
     },
     {
         "name": "browser_navigate",

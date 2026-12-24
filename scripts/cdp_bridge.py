@@ -181,6 +181,64 @@ def run_cmd(req: dict) -> dict:
     if cmd == "detect" or cmd == "list_tabs":
         return detect(port)
 
+    if cmd == "open_tab":
+        url = (req.get("url") or "").strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return {"ok": False, "method": "cdp", "error": "open_tab only supports http:// or https:// URLs."}
+        info = detect(port)
+        if not info.get("ok"):
+            return info
+        norm = lambda u: (u or "").strip().rstrip("/").lower()
+        existing = info.get("tabs") or []
+        for t in existing:
+            if norm(t.get("url")) == norm(url):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/json/activate/{t['id']}", timeout=1.5).read()
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "method": "cdp",
+                    "tier": "browser_semantic",
+                    "moved_physical_cursor": False,
+                    "already_open": True,
+                    "verified": True,
+                    "tab_id": t["id"],
+                    "url": t.get("url", ""),
+                    "title": t.get("title", ""),
+                    "tab_count": len(existing),
+                }
+        before_n = len(existing)
+        encoded = urllib.request.quote(url, safe=":/?&=#%+")
+        new_req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?{encoded}", method="PUT")
+        try:
+            with urllib.request.urlopen(new_req, timeout=3.0) as resp:
+                created = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            # Fallback GET for older Chromium builds
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/new?{encoded}", timeout=3.0) as resp:
+                    created = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                return {"ok": False, "method": "cdp", "error": f"Could not create tab: {exc}"}
+        after_info = detect(port)
+        after_tabs = after_info.get("tabs") or []
+        after_n = len(after_tabs)
+        verified = after_n == before_n + 1 and any(t.get("id") == created.get("id") for t in after_tabs)
+        return {
+            "ok": True,
+            "method": "cdp",
+            "tier": "browser_semantic",
+            "moved_physical_cursor": False,
+            "already_open": False,
+            "verified": verified,
+            "tab_id": created.get("id", ""),
+            "url": created.get("url", url),
+            "title": created.get("title", ""),
+            "before_tab_count": before_n,
+            "after_tab_count": after_n,
+        }
+
     try:
         ws_url, tab = _pick_page_ws(port, tab_id)
         chosen_tab_id = tab.get("id", "")
@@ -453,6 +511,107 @@ def run_cmd(req: dict) -> dict:
         if not isinstance(val, dict) or not val.get("ok"):
             return {"ok": False, "method": "cdp", "error": (val or {}).get("error", "Fill failed.")}
         return {"ok": True, "method": "cdp", "verified": bool(val.get("matches")), **val}
+
+    if cmd == "adjust_numeric":
+        selector = req.get("selector") or ""
+        delta = req.get("delta")
+        target_value = req.get("target_value")
+        if not selector:
+            return {"ok": False, "method": "cdp", "error": "adjust_numeric requires `selector`."}
+        if delta is None and target_value is None:
+            return {"ok": False, "method": "cdp", "error": "adjust_numeric requires `delta` or `target_value`."}
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el) return {{ok: false, error: 'Numeric control not found.'}};
+            const before = Number(el.value || 0);
+            const step = Number(el.step || 1) || 1;
+            const hasMin = el.min !== '' && el.min !== undefined;
+            const hasMax = el.max !== '' && el.max !== undefined;
+            const minV = hasMin ? Number(el.min) : -Infinity;
+            const maxV = hasMax ? Number(el.max) : Infinity;
+            const rawTarget = {json.dumps(target_value)} !== null
+                ? Number({json.dumps(target_value)})
+                : before + Number({json.dumps(delta)});
+            const clamped = Math.max(minV, Math.min(maxV, rawTarget));
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            el.focus();
+            if (setter) setter.call(el, String(clamped));
+            else el.value = String(clamped);
+            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+            el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            const after = Number(el.value || 0);
+            const intendedDir = Math.sign(clamped - before);
+            const actualDir = Math.sign(after - before);
+            const wrongDir = intendedDir !== 0 && actualDir !== 0 && intendedDir !== actualDir;
+            return {{
+                ok: !wrongDir,
+                verified: !wrongDir && Math.abs(after - clamped) <= 1e-6,
+                before,
+                target: clamped,
+                after,
+                step,
+                wrong_direction: wrongDir,
+            }};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "adjust_numeric failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "scroll_page":
+        direction = (req.get("direction") or "down").strip().lower()
+        amount = max(1, min(int(req.get("amount", 1)), 6))
+        px = amount * 100
+        dx, dy = 0, 0
+        if direction == "up":
+            dy = -px
+        elif direction == "left":
+            dx = -px
+        elif direction == "right":
+            dx = px
+        else:
+            dy = px
+        js = f"""(() => {{
+            const beforeX = window.scrollX || 0;
+            const beforeY = window.scrollY || 0;
+            window.scrollBy({{left: {dx}, top: {dy}, behavior: 'instant'}});
+            const afterX = window.scrollX || 0;
+            const afterY = window.scrollY || 0;
+            const changed = (afterX !== beforeX) || (afterY !== beforeY);
+            const atBottom = (window.innerHeight + afterY) >= (document.documentElement.scrollHeight - 2);
+            const atTop = afterY <= 0;
+            return {{ok: true, verified: changed, before_x: beforeX, before_y: beforeY, after_x: afterX, after_y: afterY, changed, at_top: atTop, at_bottom: atBottom, delta_px: {{dx: {dx}, dy: {dy}}}}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "scroll_page failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "drag_drop":
+        src_sel = req.get("source_selector") or ""
+        dst_sel = req.get("dest_selector") or ""
+        if not src_sel or not dst_sel:
+            return {"ok": False, "method": "cdp", "error": "drag_drop requires source_selector and dest_selector."}
+        js = f"""(() => {{
+            const src = document.querySelector({json.dumps(src_sel)});
+            const dst = document.querySelector({json.dumps(dst_sel)});
+            if (!src) return {{ok: false, error: 'Source element not found.'}};
+            if (!dst) return {{ok: false, error: 'Destination element not found.'}};
+            const dt = new DataTransfer();
+            src.scrollIntoView({{block: 'center'}});
+            dst.scrollIntoView({{block: 'center'}});
+            src.dispatchEvent(new DragEvent('dragstart', {{bubbles: true, cancelable: true, dataTransfer: dt}}));
+            dst.dispatchEvent(new DragEvent('dragenter', {{bubbles: true, cancelable: true, dataTransfer: dt}}));
+            dst.dispatchEvent(new DragEvent('dragover', {{bubbles: true, cancelable: true, dataTransfer: dt}}));
+            dst.dispatchEvent(new DragEvent('drop', {{bubbles: true, cancelable: true, dataTransfer: dt}}));
+            src.dispatchEvent(new DragEvent('dragend', {{bubbles: true, cancelable: true, dataTransfer: dt}}));
+            const movedInside = dst.contains(src);
+            return {{ok: true, verified: movedInside, moved_into_dest: movedInside}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "drag_drop failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
 
     if cmd == "wait_for":
         selector = req.get("selector") or ""

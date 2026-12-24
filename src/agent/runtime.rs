@@ -249,12 +249,69 @@ pub fn run_turn_controlled(
             });
             emit(AgentEvent::Status(format!("Executing {}…", call.name)));
 
-            let res = tools::execute_tool(
-                &call,
-                &settings.cursor_speed,
-                cancel,
-                !settings.confirm_risky_actions,
-            );
+            // Route every mutating tool through the centralized serialized DesktopActionController!
+            let is_mut = crate::agent::controller::is_mutating_tool(&call.name);
+            let exec_id = match crate::agent::controller::global().try_admit(&call.name, &call.arguments, false) {
+                crate::agent::controller::Admission::Execute { exec_id }
+                | crate::agent::controller::Admission::ReadOnly { exec_id } => exec_id,
+                crate::agent::controller::Admission::RejectDuplicate { reason }
+                | crate::agent::controller::Admission::RejectBusy { reason, .. }
+                | crate::agent::controller::Admission::RejectStale { reason, .. } => {
+                    local_history.push((Role::Tool, format!("Action rejected by controller: {reason}")));
+                    emit(AgentEvent::Status(reason));
+                    continue;
+                }
+                crate::agent::controller::Admission::RejectCancelled => {
+                    emit(AgentEvent::Cancelled("Cancelled by action controller.".to_string()));
+                    return;
+                }
+            };
+
+            let mut res = {
+                let guard = if is_mut {
+                    Some(crate::agent::controller::global().guard(exec_id))
+                } else {
+                    None
+                };
+                let r = tools::execute_tool_with_opts(
+                    &call,
+                    &settings.cursor_speed,
+                    &settings.typing_mode,
+                    settings.typing_delay_ms,
+                    settings.scroll_default_notches,
+                    cancel,
+                    !settings.confirm_risky_actions,
+                );
+                if let Some(g) = guard {
+                    if tools::needs_post_action_observation(&call.name) && r.ok {
+                        thread::sleep(Duration::from_millis(settings.action_settle_ms.clamp(120, 1200)));
+                        let (obs, _frame) = crate::screen_perception::capture_post_action_observation(
+                            exec_id,
+                            settings.screen_share_monitor,
+                            crate::screen_perception::DEFAULT_MAX_FRAME_DIM,
+                            crate::screen_perception::DEFAULT_JPEG_QUALITY,
+                            true,
+                        );
+                        g.finish(obs.observation_id, obs.capture_ok);
+                        crate::agent::controller::global().record_observation(exec_id, obs.observation_id, true);
+                        let mut rr = r;
+                        rr.execution_id = exec_id;
+                        rr.observed = obs.capture_ok;
+                        rr.observation_id = obs.observation_id;
+                        rr
+                    } else {
+                        g.finish(r.observation_id, r.verified);
+                        let mut rr = r;
+                        rr.execution_id = exec_id;
+                        rr
+                    }
+                } else {
+                    let mut rr = r;
+                    rr.execution_id = exec_id;
+                    rr
+                }
+            };
+            let _ = &mut res;
             loop_guard.record(sig, res.ok);
             diagnostics::record(
                 turn_id,

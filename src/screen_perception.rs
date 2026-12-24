@@ -23,6 +23,30 @@ pub const TRANSCRIPT_CAPTURE_COOLDOWN_MS: u64 = 4500;
 const THUMB_W: usize = 32;
 const THUMB_H: usize = 18;
 
+/// Adaptive live screen capture modes:
+/// - `Idle`: zero continuous uploads.
+/// - `Normal`: event-driven (after mutating actions, meaningful window switches, user request).
+/// - `Precision`: temporary higher-frequency feed (~2 fps default) during drag/positioning.
+/// - `Completion`: single final verification capture, then transitions back to `Normal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    Idle,
+    Normal,
+    Precision,
+    Completion,
+}
+
+impl CaptureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Normal => "normal",
+            Self::Precision => "precision",
+            Self::Completion => "completion",
+        }
+    }
+}
+
 static ACTIVE_MONITOR_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_OBS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -416,6 +440,9 @@ pub struct ScreenScheduler {
     /// When true (default), uploads ONLY on user requests / post-action settle / window switch
     /// instead of continuously polling every 2 s while idle!
     pub event_driven: bool,
+    pub mode: CaptureMode,
+    pub precision_fps: f32,
+    pub precision_until: Option<Instant>,
     pub settle_ms: u64,
     pub pending_event_capture: Option<std::time::Instant>,
     pub paused_quota: bool,
@@ -439,6 +466,9 @@ impl Default for ScreenScheduler {
             change_threshold: DEFAULT_CHANGE_THRESHOLD,
             monitor_index: 0,
             event_driven: true,
+            mode: CaptureMode::Idle,
+            precision_fps: 2.0,
+            precision_until: None,
             settle_ms: DEFAULT_SETTLE_MS,
             pending_event_capture: None,
             paused_quota: false,
@@ -468,6 +498,32 @@ impl ScreenScheduler {
 
     pub fn set_interval_ms(&mut self, ms: u64) {
         self.interval = Duration::from_millis(ms.clamp(1000, 30_000));
+    }
+
+    pub fn enter_precision_mode(&mut self, max_secs: u64, fps: f32) {
+        self.precision_fps = fps.clamp(0.5, 4.0);
+        self.mode = CaptureMode::Precision;
+        self.precision_until = Some(Instant::now() + Duration::from_secs(max_secs.clamp(2, 20)));
+        crate::diagnostics::record(0, "capture_mode", true, format!("mode=precision fps={:.1}", self.precision_fps));
+    }
+
+    pub fn exit_precision_mode(&mut self) {
+        if self.mode == CaptureMode::Precision {
+            self.mode = CaptureMode::Completion;
+            self.precision_until = None;
+            self.request_capture_in(0);
+            crate::diagnostics::record(0, "capture_mode", true, "mode=completion -> normal");
+        }
+    }
+
+    pub fn active_mode_label(&mut self) -> &'static str {
+        if self.mode == CaptureMode::Precision
+            && self.precision_until.is_some_and(|u| Instant::now() >= u)
+        {
+            self.mode = CaptureMode::Normal;
+            self.precision_until = None;
+        }
+        self.mode.as_str()
     }
 
     /// Requests a fresh event-driven capture after `delay_ms` (0 = immediate on next poll).
@@ -509,12 +565,32 @@ impl ScreenScheduler {
             .is_some_and(|when| Instant::now() >= when);
 
         if !force {
-            if self.event_driven {
+            // Auto-expire temporary precision mode once operation ends or safety cap hits.
+            if self.mode == CaptureMode::Precision
+                && self.precision_until.is_some_and(|u| Instant::now() >= u)
+            {
+                self.mode = CaptureMode::Normal;
+                self.precision_until = None;
+                crate::diagnostics::record(0, "capture_mode", true, "precision expired -> normal");
+            }
+            if self.mode == CaptureMode::Precision {
+                let period = Duration::from_millis((1000.0 / self.precision_fps.clamp(0.5, 4.0)).round() as u64);
+                let elapsed_ok = self.last_capture.map(|t| t.elapsed() >= period).unwrap_or(true);
+                if !elapsed_ok && !event_due {
+                    return Ok(None);
+                }
+                if event_due {
+                    self.pending_event_capture = None;
+                }
+            } else if self.event_driven {
                 if !event_due && !window_changed {
                     return Ok(None);
                 }
                 if event_due {
                     self.pending_event_capture = None;
+                }
+                if self.mode == CaptureMode::Completion {
+                    self.mode = CaptureMode::Normal;
                 }
             } else if let Some(last) = self.last_capture {
                 if last.elapsed() < self.interval && !event_due {
@@ -564,7 +640,7 @@ impl ScreenScheduler {
             self.last_thumb = Some(thumb);
             self.seq = next_observation_id();
             self.frames_sent += 1;
-            Ok(Some(ScreenFrame {
+            let sched_res = Ok(Some(ScreenFrame {
                 seq: self.seq,
                 mime: "image/jpeg",
                 byte_len: jpeg.len(),
@@ -575,12 +651,103 @@ impl ScreenScheduler {
                 diff_score: diff,
                 window_title: fg,
                 uia_hint: String::new(),
-            }))
+            }));
+            if self.mode == CaptureMode::Completion {
+                self.mode = CaptureMode::Normal;
+            }
+            sched_res
         }
         #[cfg(not(windows))]
         {
             Err("Screen capture is only supported on Windows.".to_string())
         }
+    }
+}
+
+/// Captures a guaranteed-fresh post-action `Observation` (screenshot + optional compact UIA hint)
+/// strictly associated with `exec_id`. Never returns a stale cached frame on failure.
+pub fn capture_post_action_observation(
+    exec_id: u64,
+    monitor_index: usize,
+    max_dim: u32,
+    quality: u8,
+    include_uia: bool,
+) -> (crate::agent::controller::Observation, Option<ScreenFrame>) {
+    use crate::agent::controller::Observation;
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor_index, max_dim, quality, include_uia);
+        return (Observation::failed(exec_id, "Screen capture unavailable on this OS."), None);
+    }
+    #[cfg(windows)]
+    {
+        let t_scr = Instant::now();
+        let fg = crate::win::foreground_window_title();
+        if is_sensitive_window(&fg) {
+            return (Observation::failed(exec_id, "Skipped capture on sensitive window."), None);
+        }
+        let monitors = list_monitors();
+        let Some(mon) = monitors.get(monitor_index).or_else(|| monitors.first()).cloned() else {
+            return (Observation::failed(exec_id, "No monitor available for capture."), None);
+        };
+        let rgba = match capture_monitor_rgba(&mon) {
+            Ok(img) => img,
+            Err(e) => return (Observation::failed(exec_id, e), None),
+        };
+        let (jpeg, w, h) = match encode_resized_jpeg(&rgba, max_dim, quality) {
+            Ok(v) => v,
+            Err(e) => return (Observation::failed(exec_id, e), None),
+        };
+        let screen_ms = t_scr.elapsed().as_millis() as u64;
+
+        let mut uia_hint = String::new();
+        let mut uia_ms = 0u64;
+        if include_uia && !fg.is_empty() && fg != "SkyDesk" && fg != "SkyDesk Cursor" {
+            let t_uia = Instant::now();
+            if let Ok(raw) = crate::uia_worker::snapshot(24) {
+                uia_hint = format_uia_coord_hint(&raw, &mon, 24);
+            }
+            uia_ms = t_uia.elapsed().as_millis() as u64;
+        }
+        let obs_id = next_observation_id();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let obs = Observation {
+            observation_id: obs_id,
+            execution_id: exec_id,
+            captured_at_ms: now_ms,
+            capture_ok: true,
+            capture_error: String::new(),
+            window_title: fg.clone(),
+            monitor_index: mon.index,
+            frame_w: w,
+            frame_h: h,
+            uia_summary: uia_hint.clone(),
+            screen_latency_ms: screen_ms,
+            uia_latency_ms: uia_ms,
+            diff_score: 0.0,
+        };
+        let frame = ScreenFrame {
+            seq: obs_id,
+            mime: "image/jpeg",
+            byte_len: jpeg.len(),
+            base64: STANDARD.encode(&jpeg),
+            width: w,
+            height: h,
+            monitor: mon,
+            diff_score: 0.0,
+            window_title: fg,
+            uia_hint,
+        };
+        crate::diagnostics::record(
+            exec_id,
+            "obs_captured",
+            true,
+            format!("obs=#{obs_id} exec=#{exec_id} scr={screen_ms}ms uia={uia_ms}ms {w}x{h}"),
+        );
+        (obs, Some(frame))
     }
 }
 

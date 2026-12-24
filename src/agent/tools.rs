@@ -24,6 +24,14 @@ pub struct ToolCall {
 pub struct ToolResult {
     pub call_id: String,
     pub name: String,
+    #[serde(default)]
+    pub execution_id: u64,
+    #[serde(default)]
+    pub executed: bool,
+    #[serde(default)]
+    pub observed: bool,
+    #[serde(default = "default_ver_state")]
+    pub verification_state: String,
     pub ok: bool,
     pub verified: bool,
     /// Interaction dispatcher tier: `browser_semantic` | `windows_uia` | `shared_pointer` | `local`.
@@ -39,6 +47,10 @@ pub struct ToolResult {
     #[serde(default)]
     pub items: Vec<String>,
     pub elapsed_ms: u64,
+}
+
+fn default_ver_state() -> String {
+    "not_observed".to_string()
 }
 
 fn default_tier() -> String {
@@ -63,19 +75,21 @@ Desktop & Semantic UI Automation (NO physical mouse movement when pattern suppor
 - uia_toggle {"handle": 123, "target_id": 1} -> UIA TogglePattern + readback
 - uia_select {"handle": 123, "target_id": 1} -> UIA SelectionItemPattern + readback
 - uia_expand_collapse {"handle": 123, "target_id": 1, "expand": true}
+- uia_set_range_value {"handle": 123, "target_id": 1, "value": 5} -> UIA RangeValuePattern for sliders/spinners (no burst clicks!)
 - capture_screen {} -> capture primary display PNG
 
-Input (full virtual-desktop coordinates, multi-monitor & DPI safe):
+Input (full virtual-desktop coordinates, multi-monitor & DPI safe — ONE action at a time, observe before next!):
 - move_mouse {"x": 500, "y": 300}
 - click {"x": 500, "y": 300} OR {"label": "Save"}
 - double_click {"x": 500, "y": 300}
 - right_click {"x": 500, "y": 300}
-- drag {"start_x": 100, "start_y": 200, "end_x": 400, "end_y": 500}
-- type_text {"text": "..."}
+- drag {"start_x": 100, "start_y": 200, "end_x": 400, "end_y": 500} -> geometry-guarded drag (never resizes windows)
+- type_text {"text": "..."} -> natural Unicode keyboard typing (focus-checked) -> clipboard fallback
 - press_key {"key": "enter"}
 - hotkey {"keys": "ctrl+s"}
 - press_keys {"keys": "ctrl+s"}
-- scroll {"direction": "down", "amount": 4}
+- scroll {"direction": "down", "amount": 1} -> conservative 1-notch default (observe before scrolling again!)
+- adjust_numeric {"selector": "#qty", "delta": 1} -> semantic numeric +/- with readback & direction check
 - verify_screen_change {} -> capture fresh screen thumbnail & report visual change score
 
 Applications:
@@ -92,12 +106,14 @@ Applications:
 
 Browser (Tier 1 CDP semantic — NO physical mouse movement; falls back to UIA/Win32):
 - browser_status {} -> detect Edge/Chrome CDP tabs on port 9222
+- browser_open_tab {"url": "https://..."} -> checks existing tabs first, opens AT MOST ONE new tab, verifies tab count
 - browser_navigate {"url": "https://..."} -> navigate & verify URL/title
 - browser_inspect {} -> read URL, title, text preview & interactive DOM elements
 - browser_inspect_form {} -> enumerate ALL form fields (incl. below fold), labels, options, required flags & validation errors
 - browser_fill_form {"fields": [{"selector": "#name", "value": "Ada"}]} -> batch fill + readback verification + conditional field detection
 - browser_click {"selector": "#btn"} OR {"text": "Submit"} -> click & verify (consequential actions require approval!)
 - browser_fill {"selector": "#name", "value": "..."} -> fill & verify value
+- browser_drag_drop {"source_selector": "#a", "dest_selector": "#b"} -> semantic HTML5 drag/drop without moving physical mouse
 
 Information (real zero-cost tools — NEVER guess live facts!):
 - get_weather {"location": "Mangaluru", "day_offset": 0}   (0=today, 1=tomorrow, 2..6=upcoming)
@@ -161,15 +177,19 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
     use crate::agent::ledger::InteractionTier;
     match call.name.as_str() {
         "browser_status"
+        | "browser_open_tab"
         | "browser_navigate"
         | "browser_inspect"
         | "browser_inspect_form"
         | "browser_fill_form"
         | "browser_click"
-        | "browser_fill" => InteractionTier::BrowserSemantic,
+        | "browser_fill"
+        | "browser_drag_drop"
+        | "adjust_numeric" => InteractionTier::BrowserSemantic,
         "uia_snapshot"
         | "uia_invoke"
         | "uia_set_value"
+        | "uia_set_range_value"
         | "uia_toggle"
         | "uia_select"
         | "uia_expand_collapse" => InteractionTier::WindowsUia,
@@ -223,8 +243,12 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "uia_toggle"
             | "uia_select"
             | "browser_navigate"
+            | "browser_open_tab"
             | "browser_click"
             | "browser_fill_form"
+            | "browser_drag_drop"
+            | "adjust_numeric"
+            | "uia_set_range_value"
     )
 }
 
@@ -243,11 +267,28 @@ pub fn execute_tool(
     cancel: &AtomicBool,
     allow_risky: bool,
 ) -> ToolResult {
+    execute_tool_with_opts(call, cursor_speed, "natural", 18, 1, cancel, allow_risky)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tool_with_opts(
+    call: &ToolCall,
+    cursor_speed: &str,
+    typing_mode: &str,
+    typing_delay_ms: u64,
+    scroll_default_notches: i32,
+    cancel: &AtomicBool,
+    allow_risky: bool,
+) -> ToolResult {
     let start = Instant::now();
     let tier = infer_tier(call);
     let fail = |msg: String| ToolResult {
         call_id: call.id.clone(),
         name: call.name.clone(),
+        execution_id: 0,
+        executed: false,
+        observed: false,
+        verification_state: "failed".to_string(),
         ok: false,
         verified: false,
         tier: tier.as_str().to_string(),
@@ -362,6 +403,34 @@ pub fn execute_tool(
                 if ok { Ok((s, ver, vec![])) } else { Err(s) }
             })
         }
+        "uia_set_range_value" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let value = args.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            check_cancelled(cancel)?;
+            crate::uia_worker::set_range_value(handle, target_id, value).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "adjust_numeric" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let delta = args.get("delta").and_then(|v| v.as_f64());
+            let target_val = args.get("target_value").and_then(|v| v.as_f64());
+            if sel.is_empty() {
+                Err("adjust_numeric requires CSS `selector` (or use `uia_set_range_value` for native Windows controls).".to_string())
+            } else {
+                check_cancelled(cancel)?;
+                crate::browser::adjust_numeric(sel, delta, target_val).and_then(|v| {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                    if ok { Ok((s, ver, vec![])) } else { Err(s) }
+                })
+            }
+        }
         "capture_screen" => engine::take_screenshot()
             .map(|(p, sz)| (format!("Captured {} ({} KB)", p.display(), (sz / 1024).max(1)), true, vec![])),
         "click" | "double_click" | "right_click" => {
@@ -470,8 +539,17 @@ pub fn execute_tool(
                         return Ok((format!("Filled `{sel}` via browser DOM ({} chars).", txt.chars().count()), ver, vec![]));
                     }
                 }
-                // 2. Reliable clipboard paste (preserves prior clipboard) -> 3. Unicode SendInput fallback.
-                let method = win::type_text_clipboard_or_unicode(txt, cancel)?;
+                // 2. Natural Unicode keyboard typing (default) -> 3. Clipboard paste fallback (preserves clipboard).
+                let method = if typing_mode == "clipboard" {
+                    win::type_text_clipboard_or_unicode(txt, cancel)?.to_string()
+                } else {
+                    let delay = if typing_mode == "instant" { 2 } else { typing_delay_ms };
+                    match win::type_text_natural_cancellable(txt, delay, cancel) {
+                        Ok(_) => "natural_keyboard".to_string(),
+                        Err(e) if e.contains("cancelled") || e.contains("focus changed") => return Err(e),
+                        Err(_) => win::type_text_clipboard_or_unicode(txt, cancel)?.to_string(),
+                    }
+                };
                 let probe = crate::uia_worker::read_focused_value();
                 if let Some(val) = probe {
                     let matched = val.contains(txt);
@@ -479,7 +557,7 @@ pub fn execute_tool(
                         format!(
                             "Typed {} char(s) via {method} ({}).",
                             txt.chars().count(),
-                            if matched { "verified via UIA readback" } else { "UIA value did not confirm match" }
+                            if matched { "verified via UIA readback" } else { "UIA value did not confirm match — unverified" }
                         ),
                         matched,
                         vec![],
@@ -516,7 +594,34 @@ pub fn execute_tool(
         }
         "scroll" => {
             let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(5).clamp(1, 30) as i32;
+            let def_amt = scroll_default_notches.clamp(1, 3) as i64;
+            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(def_amt).clamp(1, 6) as i32;
+            let has_target = args.get("norm_x").is_some() || args.get("x").is_some()
+                || args.get("label").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+            check_cancelled(cancel)?;
+            // Prefer conservative CDP semantic scrolling when no desktop coordinates/label are given.
+            if !has_target {
+                if let Ok(v) = crate::browser::scroll_page(dir, amt) {
+                    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        let changed = v.get("changed").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let edge = if v.get("at_bottom").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            " (reached bottom)"
+                        } else if v.get("at_top").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            " (reached top)"
+                        } else {
+                            ""
+                        };
+                        return Ok((
+                            format!(
+                                "Scrolled {dir} {amt} notch(es) via browser DOM{edge} ({}).",
+                                if changed { "verified: scroll position changed" } else { "no scroll movement" }
+                            ),
+                            changed,
+                            vec![],
+                        ));
+                    }
+                }
+            }
             let (dy, dx) = match dir {
                 "up" => (amt, 0),
                 "left" => (0, -amt),
@@ -530,7 +635,6 @@ pub fn execute_tool(
             } else {
                 None
             };
-            check_cancelled(cancel)?;
             let before = crate::screen_perception::capture_active_thumbnail();
             let msg = win::scroll_targeted(dy, dx, target, true)?;
             std::thread::sleep(Duration::from_millis(120));
@@ -539,12 +643,12 @@ pub fn execute_tool(
                 (Some(b), Some(a)) => crate::screen_perception::thumbnail_diff(b, a),
                 _ => 0.0,
             };
-            let verified = diff >= 1.2;
+            let verified = diff >= 1.0;
             Ok((
                 if verified {
                     format!("{msg} (verified: screen diff {diff:.1})")
                 } else {
-                    format!("{msg} (no visible screen change detected — diff {diff:.1}; target pane may not be focused or already at scroll edge)")
+                    format!("{msg} (unverified: no visible screen change — diff {diff:.1}; target pane may not be focused or already at scroll edge)")
                 },
                 verified,
                 vec![],
@@ -677,6 +781,27 @@ pub fn execute_tool(
             let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
             if ok { Ok((s, true, vec![])) } else { Err(s) }
         }),
+        "browser_open_tab" => {
+            let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::open_tab(u).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_drag_drop" => {
+            let src = args.get("source_selector").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = args.get("dest_selector").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::drag_drop(src, dst).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let verified = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, verified, vec![])) } else { Err(s) }
+            })
+        }
         "browser_navigate" => {
             let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             check_cancelled(cancel)?;
@@ -753,6 +878,10 @@ pub fn execute_tool(
         Ok((output, verified, items)) => ToolResult {
             call_id: call.id.clone(),
             name: call.name.clone(),
+            execution_id: 0,
+            executed: true,
+            observed: verified,
+            verification_state: if verified { "verified" } else { "unverified" }.to_string(),
             ok: true,
             verified,
             tier: tier.as_str().to_string(),

@@ -291,6 +291,35 @@ class UiaBridge:
         except Exception as exc:
             return {"ok": False, "pid": self._pid, "error": f"ExpandCollapsePattern failed on '{name}': {exc}"}
 
+    def set_range_value(self, expected_handle: int, target_id: int, value: float) -> dict:
+        """Sets a numeric slider/spinner control via UIA RangeValuePattern WITHOUT moving the mouse."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            rv = ctrl.iface_range_value
+            before = float(rv.CurrentValue)
+            min_v = float(rv.CurrentMinimum)
+            max_v = float(rv.CurrentMaximum)
+            clamped = max(min_v, min(max_v, float(value)))
+            rv.SetValue(clamped)
+            after = float(rv.CurrentValue)
+            return {
+                "ok": True,
+                "verified": abs(after - clamped) <= 1e-4,
+                "pid": self._pid,
+                "tier": "windows_uia",
+                "moved_physical_cursor": False,
+                "name": name,
+                "before": before,
+                "target": clamped,
+                "after": after,
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"RangeValuePattern failed on '{name}': {exc}"}
+
     def read_focused_value(self) -> dict:
         try:
             desk = self._get_desktop()
@@ -309,11 +338,14 @@ class UiaBridge:
                                 val = ctrl.window_text()
                             except Exception:
                                 val = ""
+                        role = ctrl.element_info.control_type or ""
                         return {
                             "ok": True,
                             "pid": self._pid,
+                            "handle": hwnd,
                             "name": (ctrl.element_info.name or "").strip(),
-                            "role": ctrl.element_info.control_type or "",
+                            "role": role,
+                            "editable": role in ("Edit", "Document", "ComboBox"),
                             "value": str(val)[:1000],
                         }
                 except Exception:
@@ -372,6 +404,8 @@ def main() -> None:
                 res = bridge.select_item(int(req.get("handle", 0)), int(req.get("target_id", -1)))
             elif cmd == "expand_collapse":
                 res = bridge.expand_collapse(int(req.get("handle", 0)), int(req.get("target_id", -1)), bool(req.get("expand", True)))
+            elif cmd == "set_range_value":
+                res = bridge.set_range_value(int(req.get("handle", 0)), int(req.get("target_id", -1)), float(req.get("value", 0.0)))
             elif cmd == "read_focused_value":
                 res = bridge.read_focused_value()
             elif cmd == "quit":
