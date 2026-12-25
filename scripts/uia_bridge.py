@@ -503,6 +503,9 @@ class UiaBridge:
         if not isinstance(fields, list) or not fields:
             return {"ok": False, "error": "fill_form requires non-empty `fields` list.", "pid": self._pid}
         results = []
+        failed_fields = []
+        succeeded_count = 0
+        already_matched_count = 0
         all_ok = True
         all_ver = True
         for idx, item in enumerate(fields):
@@ -511,7 +514,9 @@ class UiaBridge:
             if tid not in self._last_map:
                 all_ok = False
                 all_ver = False
-                results.append({"target_id": tid, "ok": False, "error": "Control ID missing or stale"})
+                err = {"target_id": tid, "ok": False, "error": "Control ID missing or stale", "fallback_needed": True}
+                results.append(err)
+                failed_fields.append(err)
                 if idx == 0:
                     # Stop immediately if the first field fails to avoid cascading errors!
                     return {
@@ -521,6 +526,9 @@ class UiaBridge:
                         "pid": self._pid,
                         "tier": "windows_uia",
                         "moved_physical_cursor": False,
+                        "succeeded_count": 0,
+                        "already_matched_count": 0,
+                        "failed_fields": failed_fields,
                         "results": results,
                     }
                 continue
@@ -528,9 +536,12 @@ class UiaBridge:
             if not enabled:
                 all_ok = False
                 all_ver = False
-                results.append({"target_id": tid, "name": name, "ok": False, "error": "disabled"})
+                err = {"target_id": tid, "name": name, "ok": False, "error": "disabled", "fallback_needed": False}
+                results.append(err)
+                failed_fields.append(err)
                 continue
             role = (ctrl.element_info.control_type or "").lower()
+            already_matched = False
             if role == "checkbox":
                 desired = val if isinstance(val, bool) else (str(val).strip().lower() in ("true", "1", "yes", "checked", "on"))
                 r = self.toggle(expected_handle, tid, desired_state=desired)
@@ -541,20 +552,55 @@ class UiaBridge:
             elif role == "combobox":
                 r = self.select_dropdown_option(expected_handle, tid, option_text=str(val if val is not None else ""))
             else:
-                r = self.set_value(expected_handle, tid, str(val if val is not None else ""))
+                want_s = str(val if val is not None else "")
+                cur_s = ""
+                try:
+                    cur_s = str(ctrl.get_value())
+                except Exception:
+                    pass
+                if want_s and cur_s == want_s:
+                    already_matched = True
+                    r = {"ok": True, "verified": True, "actual": cur_s}
+                else:
+                    r = self.set_value(expected_handle, tid, want_s)
             ok = bool(r.get("ok"))
             ver = bool(r.get("verified"))
-            if not ok:
-                all_ok = False
-            if not ver:
-                all_ver = False
-            results.append({"target_id": tid, "name": name, "ok": ok, "verified": ver, "actual": r.get("actual", "")})
+            if already_matched:
+                already_matched_count += 1
+            if ok and ver:
+                succeeded_count += 1
+            else:
+                if not ok:
+                    all_ok = False
+                if not ver:
+                    all_ver = False
+                failed_fields.append({
+                    "target_id": tid,
+                    "name": name,
+                    "role": role,
+                    "ok": ok,
+                    "verified": ver,
+                    "error": r.get("error", "readback mismatch"),
+                    "fallback_needed": True,
+                })
+            results.append({
+                "target_id": tid,
+                "name": name,
+                "role": role,
+                "ok": ok,
+                "verified": ver,
+                "already_matched": already_matched,
+                "actual": r.get("actual", ""),
+            })
         return {
-            "ok": all_ok,
-            "verified": all_ok and all_ver,
+            "ok": all_ok and len(failed_fields) == 0,
+            "verified": all_ok and all_ver and len(failed_fields) == 0,
             "pid": self._pid,
             "tier": "windows_uia",
             "moved_physical_cursor": False,
+            "succeeded_count": succeeded_count,
+            "already_matched_count": already_matched_count,
+            "failed_fields": failed_fields,
             "results": results,
         }
 

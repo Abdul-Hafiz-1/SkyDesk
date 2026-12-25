@@ -22,6 +22,7 @@ mod hud;
 mod info_tools;
 mod input_monitor;
 mod live_models;
+mod method_selector;
 mod procedural;
 mod providers;
 mod router;

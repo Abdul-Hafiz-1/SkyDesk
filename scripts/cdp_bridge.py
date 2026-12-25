@@ -381,21 +381,41 @@ def run_cmd(req: dict) -> dict:
                 const st = window.getComputedStyle(el);
                 return el.type !== 'hidden' && st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
             }};
+            // Framework-safe native setter (updates React/Vue/Angular internal value trackers!).
+            const setNativeValue = (el, val) => {{
+                const tag = el.tagName.toLowerCase();
+                const proto = tag === 'textarea'
+                    ? HTMLTextAreaElement.prototype
+                    : tag === 'select'
+                        ? HTMLSelectElement.prototype
+                        : HTMLInputElement.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(el, val);
+                else el.value = val;
+            }};
             const countVisible = () => Array.from(document.querySelectorAll('input,select,textarea')).filter(isVis).length;
             const beforeCount = countVisible();
             const results = [];
+            const failedFields = [];
+            let alreadyMatchedCount = 0;
+            let succeededCount = 0;
             for (let i = 0; i < items.length; i++) {{
                 const item = items[i];
                 const sel = item.selector || '';
                 const el = sel ? document.querySelector(sel) : null;
                 if (!el) {{
-                    results.push({{selector: sel, ok: false, error: 'Field not found'}});
+                    const err = {{selector: sel, ok: false, error: 'Field not found', fallback_needed: true}};
+                    results.push(err);
+                    failedFields.push(err);
                     if (i === 0) {{
                         return {{
                             ok: false,
                             verified: false,
                             aborted_on_first_field: true,
                             results,
+                            failed_fields: failedFields,
+                            succeeded_count: 0,
+                            already_matched_count: 0,
                             before_field_count: beforeCount,
                             after_field_count: beforeCount,
                             conditional_fields_added: 0,
@@ -405,23 +425,38 @@ def run_cmd(req: dict) -> dict:
                     }}
                     continue;
                 }}
-                el.scrollIntoView({{block: 'center'}});
+                el.scrollIntoView({{block: 'center', behavior: 'instant'}});
                 const type = (el.type || el.tagName).toLowerCase();
                 let verified = false;
                 let actual = null;
+                let alreadyMatched = false;
+                let usedMethod = 'cdp_native_setter';
                 if (type === 'checkbox') {{
                     const want = !!item.value;
-                    if (el.checked !== want) el.click();
-                    el.checked = want;
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    if (el.checked === want) {{
+                        alreadyMatched = true;
+                        usedMethod = 'already_matched';
+                    }} else {{
+                        el.click();
+                        if (el.checked !== want) {{
+                            el.checked = want;
+                            el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        }}
+                    }}
                     actual = !!el.checked;
                     verified = (actual === want);
                 }} else if (type === 'radio') {{
-                    el.checked = true;
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    if (el.checked) {{
+                        alreadyMatched = true;
+                        usedMethod = 'already_matched';
+                    }} else {{
+                        el.click();
+                        el.checked = true;
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}
                     actual = !!el.checked;
-                    verified = actual === true;
+                    verified = (actual === true);
                 }} else if (el.tagName.toLowerCase() === 'select') {{
                     const want = String(item.value ?? '').trim();
                     const opts = Array.from(el.options);
@@ -429,32 +464,58 @@ def run_cmd(req: dict) -> dict:
                         || opts.find(o => (o.text || '').trim().toLowerCase() === want.toLowerCase())
                         || opts.find(o => (o.text || '').trim().toLowerCase().includes(want.toLowerCase()));
                     if (!match) {{
-                        results.push({{selector: sel, ok: false, error: `Option '${{want}}' not found`}});
+                        const err = {{selector: sel, ok: false, error: `Option '${{want}}' not found`, fallback_needed: true}};
+                        results.push(err);
+                        failedFields.push(err);
                         continue;
                     }}
-                    el.value = match.value;
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    if (el.value === match.value) {{
+                        alreadyMatched = true;
+                        usedMethod = 'already_matched';
+                    }} else {{
+                        setNativeValue(el, match.value);
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}
                     actual = el.value;
                     verified = (actual === match.value);
                 }} else {{
                     const want = String(item.value ?? '');
-                    el.focus();
-                    el.value = want;
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                    if (el.value === want && want !== '') {{
+                        alreadyMatched = true;
+                        usedMethod = 'already_matched';
+                    }} else {{
+                        el.focus();
+                        setNativeValue(el, want);
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        // Handle ARIA/datalist autocomplete suggestions if rendered!
+                        if (el.getAttribute('aria-autocomplete') || el.getAttribute('role') === 'combobox') {{
+                            usedMethod = 'cdp_autocomplete';
+                            await new Promise(r => setTimeout(r, 60));
+                            const sug = Array.from(document.querySelectorAll('[role="option"],.autocomplete-item,.suggestion-item'))
+                                .find(n => n.offsetParent !== null && (n.innerText || '').trim().toLowerCase().includes(want.toLowerCase()));
+                            if (sug) sug.click();
+                        }}
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                    }}
                     actual = el.value;
-                    verified = (actual === want);
+                    verified = (actual === want) || (usedMethod === 'cdp_autocomplete' && actual.toLowerCase().includes(want.toLowerCase()));
                 }}
-                results.push({{
+                if (alreadyMatched) alreadyMatchedCount++;
+                if (verified) succeededCount++;
+                const row = {{
                     selector: sel,
-                    ok: true,
+                    ok: verified,
                     verified: verified,
+                    already_matched: alreadyMatched,
+                    method: usedMethod,
                     actual: actual,
                     invalid: !el.checkValidity(),
                     validation_message: el.validationMessage || ''
-                }});
+                }};
+                results.push(row);
+                if (!verified) failedFields.push({{...row, fallback_needed: true}});
             }}
             await new Promise(r => setTimeout(r, 80));
             const afterCount = countVisible();
@@ -466,9 +527,12 @@ def run_cmd(req: dict) -> dict:
                 .filter(el => isVis(el) && !el.checkValidity())
                 .map(el => `${{el.id || el.name}}: ${{el.validationMessage}}`);
             return {{
-                ok: results.every(r => r.ok),
-                verified: results.every(r => r.ok && r.verified) && validationErrors.length === 0,
+                ok: failedFields.length === 0,
+                verified: failedFields.length === 0 && validationErrors.length === 0,
                 results,
+                failed_fields: failedFields,
+                succeeded_count: succeededCount,
+                already_matched_count: alreadyMatchedCount,
                 before_field_count: beforeCount,
                 after_field_count: afterCount,
                 conditional_fields_added: Math.max(0, afterCount - beforeCount),
