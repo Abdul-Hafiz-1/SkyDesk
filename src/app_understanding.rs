@@ -43,9 +43,80 @@ pub struct MethodDecision {
     pub fallback_chain: Vec<InteractionMethod>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTech {
+    Win32,
+    WinUi,
+    Wpf,
+    WinForms,
+    Electron,
+    Chromium,
+    Web,
+    Unknown,
+}
+
+impl AppTech {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Win32 => "win32",
+            Self::WinUi => "winui",
+            Self::Wpf => "wpf",
+            Self::WinForms => "winforms",
+            Self::Electron => "electron",
+            Self::Chromium => "chromium",
+            Self::Web => "web",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classifies real Windows application UI technology from HWND class name, exe stem, and title.
+pub fn detect_app_tech(class_name: &str, exe_stem: &str, title: &str) -> AppTech {
+    let cls = class_name.to_lowercase();
+    let exe = exe_stem.to_lowercase();
+    let ttl = title.to_lowercase();
+    if matches!(exe.as_str(), "brave" | "chrome" | "msedge" | "vivaldi" | "opera" | "chromium") {
+        return AppTech::Chromium;
+    }
+    if exe.contains("electron")
+        || matches!(exe.as_str(), "code" | "antigravity" | "discord" | "slack" | "spotify" | "obsidian" | "cursor")
+    {
+        return AppTech::Electron;
+    }
+    if cls.contains("applicationframewindow")
+        || cls.contains("windows.ui.core")
+        || cls.contains("microsoft.ui.content")
+        || cls.contains("winui")
+        || matches!(exe.as_str(), "notepad" | "applicationframehost" | "systemsettings" | "windowsterminal")
+    {
+        return AppTech::WinUi;
+    }
+    if cls.contains("hwndwrapper") || cls.contains("wpf") {
+        return AppTech::Wpf;
+    }
+    if cls.contains("windowsforms") {
+        return AppTech::WinForms;
+    }
+    if cls.contains("chrome_widgetwin") {
+        return if ttl.contains("chrome") || ttl.contains("edge") || ttl.contains("brave") {
+            AppTech::Chromium
+        } else {
+            AppTech::Electron
+        };
+    }
+    if !cls.is_empty() {
+        AppTech::Win32
+    } else {
+        AppTech::Unknown
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppUnderstandingSnapshot {
     pub app_kind: String,
+    pub app_tech: String,
+    pub window_class: String,
     pub exe: String,
     pub title: String,
     pub hwnd: isize,
@@ -56,6 +127,7 @@ pub struct AppUnderstandingSnapshot {
     pub geometry_revision: u64,
     pub menu_open: bool,
     pub open_dialogs: usize,
+    pub scroll_container_count: usize,
     pub preferred_strategy: String,
     pub uia_element_count: usize,
     pub uia_roles: Vec<String>,
@@ -163,9 +235,17 @@ pub fn inspect_active_app(max_uia: usize) -> AppUnderstandingSnapshot {
     let rect = win::foreground_window_rect()
         .map(|(_, l, t, r, b)| [l, t, r, b])
         .unwrap_or(ds.foreground_rect);
+    let win_cls = win::class_name_of_hwnd(ds.foreground_hwnd);
+    let tech = detect_app_tech(&win_cls, &ds.foreground_exe, &ds.foreground_title);
+    let scroll_count = uia_worker::list_scroll_containers()
+        .ok()
+        .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
+        .unwrap_or(0) as usize;
 
     AppUnderstandingSnapshot {
         app_kind: app_kind.as_str().to_string(),
+        app_tech: tech.as_str().to_string(),
+        window_class: win_cls,
         exe: ds.foreground_exe,
         title: ds.foreground_title,
         hwnd: ds.foreground_hwnd,
@@ -176,6 +256,7 @@ pub fn inspect_active_app(max_uia: usize) -> AppUnderstandingSnapshot {
         geometry_revision: ds.geometry_revision,
         menu_open: ds.menu_open,
         open_dialogs: ds.open_dialog_count,
+        scroll_container_count: scroll_count,
         preferred_strategy: app_kind.preferred_strategy().to_string(),
         uia_element_count: uia_count,
         uia_roles: roles,
@@ -196,5 +277,11 @@ mod tests {
         assert_eq!(select_best_method("click Save", AppKind::Editor, true, false).method, InteractionMethod::UiaSemantic);
         assert_eq!(select_best_method("press enter", AppKind::Terminal, false, false).method, InteractionMethod::Keyboard);
         assert_eq!(select_best_method("draw on canvas", AppKind::Unknown, false, false).method, InteractionMethod::CalibratedMouse);
+        assert_eq!(detect_app_tech("Chrome_WidgetWin_1", "brave", "Brave").as_str(), "chromium");
+        assert_eq!(detect_app_tech("Chrome_WidgetWin_1", "antigravity", "Antigravity").as_str(), "electron");
+        assert_eq!(detect_app_tech("ApplicationFrameWindow", "applicationframehost", "Clock").as_str(), "winui");
+        assert_eq!(detect_app_tech("HwndWrapper[App]", "mywpf", "Tool").as_str(), "wpf");
+        assert_eq!(detect_app_tech("WindowsForms10.Window", "legacy", "Form").as_str(), "winforms");
+        assert_eq!(detect_app_tech("Notepad", "calc", "Win32 App").as_str(), "win32");
     }
 }

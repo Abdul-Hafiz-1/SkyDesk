@@ -6,8 +6,135 @@
 #![allow(dead_code)]
 
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static NEXT_CDP_ID: AtomicU64 = AtomicU64::new(1);
+static CDP_WORKER: OnceLock<Mutex<CdpWorker>> = OnceLock::new();
+
+struct CdpWorker {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: Option<Receiver<String>>,
+}
+
+impl CdpWorker {
+    fn empty() -> Self {
+        Self { child: None, stdin: None, rx: None }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.as_mut().and_then(|c| c.try_wait().ok()), Some(None))
+    }
+
+    fn spawn(&mut self) -> Result<(), String> {
+        self.kill();
+        let script = script_path().ok_or_else(|| "scripts/cdp_bridge.py not found.".to_string())?;
+        let mut cmd = Command::new("python");
+        cmd.arg("-u")
+            .arg(script)
+            .arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start persistent CDP worker: {e}"))?;
+        let stdin = child.stdin.take().ok_or_else(|| "CDP worker missing stdin.".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "CDP worker missing stdout.".to_string())?;
+        let (tx, rx) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let t = line.trim().to_string();
+                if !t.is_empty() && tx.send(t).is_err() {
+                    break;
+                }
+            }
+        });
+        self.child = Some(child);
+        self.stdin = Some(stdin);
+        self.rx = Some(rx);
+        Ok(())
+    }
+
+    fn kill(&mut self) {
+        self.stdin = None;
+        self.rx = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn graceful_shutdown(&mut self) {
+        if let Some(mut sin) = self.stdin.take() {
+            let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+            let _ = writeln!(sin, "{}", json!({"id": id, "cmd": "quit"}));
+            let _ = sin.flush();
+        }
+        self.kill();
+    }
+
+    fn send(&mut self, mut payload: Value, timeout: Duration) -> Result<Value, String> {
+        if !self.is_alive() {
+            self.spawn()?;
+        }
+        let req_id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("id".into(), json!(req_id));
+        }
+        let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        if let Some(rx) = self.rx.as_ref() {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(sin) = self.stdin.as_mut() {
+            writeln!(sin, "{line}").and_then(|_| sin.flush()).map_err(|e| {
+                self.kill();
+                format!("CDP worker write failed: {e}")
+            })?;
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let Some(rx) = self.rx.as_ref() else { break };
+            match rx.recv_timeout(rem) {
+                Ok(raw) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) || v.get("id").is_none() {
+                            return Ok(v);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.kill();
+                    return Err(format!("CDP request timed out after {} ms.", timeout.as_millis()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.kill();
+                    return Err("CDP worker exited unexpectedly.".to_string());
+                }
+            }
+        }
+        Err("CDP worker returned no response.".to_string())
+    }
+}
+
+pub fn shutdown() {
+    if let Some(m) = CDP_WORKER.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.graceful_shutdown();
+    }
+}
 
 fn script_path() -> Option<PathBuf> {
     let candidates = [
@@ -24,39 +151,21 @@ fn script_path() -> Option<PathBuf> {
 }
 
 pub fn call(payload: Value) -> Result<Value, String> {
-    let script = script_path().ok_or_else(|| "scripts/cdp_bridge.py not found.".to_string())?;
-    let arg = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let mut last_err = String::new();
-    // Bounded single retry on transient CDP socket drops (never retries mutating calls blindly).
     let cmd_name = payload.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-    let max_tries = if matches!(cmd_name, "detect" | "inspect" | "inspect_form" | "extract_content" | "find_element" | "chess_read_board") {
-        2
-    } else {
-        1
-    };
+    let read_only = matches!(cmd_name, "detect" | "inspect" | "inspect_form" | "extract_content" | "find_element" | "chess_read_board" | "list_accounts");
+    let max_tries = if read_only { 2 } else { 1 };
+    let mut last_err = String::new();
     for attempt in 0..max_tries {
-        let mut cmd = Command::new("python");
-        cmd.arg("-u").arg(&script).arg(&arg);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        match cmd.output() {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if stdout.is_empty() {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    last_err = if err.is_empty() { "CDP bridge returned empty output.".to_string() } else { err };
-                } else {
-                    return serde_json::from_str::<Value>(&stdout)
-                        .map_err(|e| format!("Bad CDP bridge JSON: {e}"));
-                }
-            }
-            Err(e) => last_err = format!("Could not invoke CDP bridge: {e}"),
+        let res = {
+            let mut g = CDP_WORKER.get_or_init(|| Mutex::new(CdpWorker::empty())).lock().unwrap_or_else(|e| e.into_inner());
+            g.send(payload.clone(), Duration::from_secs(12))
+        };
+        match res {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
         }
         if attempt + 1 < max_tries {
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(80));
         }
     }
     Err(last_err)

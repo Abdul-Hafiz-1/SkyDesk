@@ -2108,6 +2108,13 @@ mod imp {
         pub buttons: Vec<DialogButton>,
     }
 
+    pub fn class_name_of_hwnd(hwnd_raw: isize) -> String {
+        if hwnd_raw == 0 {
+            return String::new();
+        }
+        window_class_name(hwnd_raw as Hwnd)
+    }
+
     fn window_class_name(hwnd: Hwnd) -> String {
         #[link(name = "user32")]
         extern "system" {
@@ -2722,6 +2729,9 @@ mod fallback {
     }
     pub fn is_notepad_foreground() -> bool {
         false
+    }
+    pub fn class_name_of_hwnd(_hwnd_raw: isize) -> String {
+        String::new()
     }
     pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())

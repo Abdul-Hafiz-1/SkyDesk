@@ -4455,6 +4455,7 @@ impl eframe::App for SkyDeskApp {
         self.stop_voice_internal();
         self.tts = None;
         crate::uia_worker::shutdown();
+        crate::browser::shutdown();
     }
 }
 

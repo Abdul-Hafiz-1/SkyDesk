@@ -1249,6 +1249,35 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     except Exception:
         pass
+    if len(sys.argv) >= 2 and sys.argv[1] == "--serve":
+        # Persistent JSON-Lines worker mode (eliminates ~500ms cold Python/websockets import per call!).
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            req_id = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id") if isinstance(req, dict) else None
+                cmd = req.get("cmd") if isinstance(req, dict) else ""
+                if cmd == "ping":
+                    res = {"ok": True, "pid": os.getpid(), "persistent": True}
+                elif cmd == "quit":
+                    out = {"ok": True, "bye": True}
+                    if req_id is not None:
+                        out["id"] = req_id
+                    sys.stdout.write(json.dumps(out) + "\n")
+                    sys.stdout.flush()
+                    break
+                else:
+                    res = run_cmd(req)
+            except Exception as exc:
+                res = {"ok": False, "method": "cdp", "error": str(exc)}
+            if req_id is not None and isinstance(res, dict):
+                res["id"] = req_id
+            sys.stdout.write(json.dumps(res) + "\n")
+            sys.stdout.flush()
+        return
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "method": "cdp", "error": "Missing JSON request argument."}))
         return
