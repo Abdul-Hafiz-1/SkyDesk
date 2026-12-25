@@ -360,6 +360,23 @@ pub fn keyboard_activate(handle: i64, target_id: i64) -> Result<Value, String> {
     request(json!({"cmd": "keyboard_activate", "handle": handle, "target_id": target_id}))
 }
 
+pub fn inspect_hierarchy(max_nodes: usize) -> Result<Value, String> {
+    request_with_timeout(json!({"cmd": "inspect_hierarchy", "max_nodes": max_nodes}), Duration::from_secs(10))
+}
+
+pub fn act_in_context(context: &str, target: &str, action: &str, max_scrolls: i32) -> Result<Value, String> {
+    request_with_timeout(
+        json!({
+            "cmd": "act_in_context",
+            "context": context,
+            "target": target,
+            "action": action,
+            "max_scrolls": max_scrolls
+        }),
+        Duration::from_secs(15),
+    )
+}
+
 pub fn shutdown() {
     if let Some(m) = WORKER.get() {
         let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());

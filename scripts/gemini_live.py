@@ -85,6 +85,7 @@ BLOCKING_TOOL_NAMES = {
     "get_timer_status",
     "understand_app",
     "uia_scroll_containers",
+    "uia_inspect_hierarchy",
     "get_file_metadata",
     "get_current_time",
     "get_weather",
@@ -1204,6 +1205,25 @@ SKYDESK_TOOL_DECLARATIONS = [
                 "amount": {"type": "INTEGER"},
             },
             "required": ["target_id"],
+        },
+    },
+    {
+        "name": "uia_inspect_hierarchy",
+        "description": "Inspect structured UIA hierarchy including scroll containers, off-screen/clipped flags, enabled states, bounds, and supported UIA patterns.",
+        "parameters": {"type": "OBJECT", "properties": {"max_nodes": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "uia_act_in_context",
+        "description": "Universal container-scoped spatial navigation and verified action. ALWAYS prefer this when repeated cards/rows share button labels (e.g. multiple timers, settings toggles, list items). Discovers off-screen/clipped targets inside the enclosing card matching `context`, scrolls the owning container into view, re-acquires bounds, executes via UIA->Keyboard->Mouse, and verifies real card state change.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "context": {"type": "STRING"},
+                "target": {"type": "STRING"},
+                "action": {"type": "STRING"},
+                "max_scrolls": {"type": "INTEGER"},
+            },
+            "required": ["context", "target"],
         },
     },
 ]

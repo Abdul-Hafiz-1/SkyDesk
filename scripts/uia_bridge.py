@@ -913,6 +913,418 @@ class UiaBridge:
         except Exception as exc:
             return {"ok": False, "pid": self._pid, "error": f"Keyboard activation failed on '{name}': {exc}"}
 
+    def _element_patterns(self, ctrl) -> list:
+        pats = []
+        for label, attr in (
+            ("Invoke", "iface_invoke"),
+            ("Value", "iface_value"),
+            ("RangeValue", "iface_range_value"),
+            ("Toggle", "iface_toggle"),
+            ("SelectionItem", "iface_selection_item"),
+            ("ExpandCollapse", "iface_expand_collapse"),
+            ("Scroll", "iface_scroll"),
+            ("ScrollItem", "iface_scroll_item"),
+        ):
+            try:
+                _ = getattr(ctrl, attr)
+                pats.append(label)
+            except Exception:
+                pass
+        return pats
+
+    def _find_scroll_ancestor(self, ctrl):
+        cur = ctrl
+        for _ in range(10):
+            try:
+                cur = cur.parent()
+                if cur is None:
+                    break
+                sp = cur.iface_scroll
+                if sp.CurrentVerticallyScrollable or sp.CurrentHorizontallyScrollable:
+                    return cur, sp
+            except Exception:
+                continue
+        return None, None
+
+    def inspect_hierarchy(self, max_nodes: int = 80) -> dict:
+        """Returns structured application understanding: window bounds, scroll containers,
+        off-screen/clipped controls, states, and supported UIA patterns."""
+        hwnd = self._foreground_hwnd()
+        if not hwnd:
+            return {"ok": False, "error": "No foreground window.", "pid": self._pid}
+        win = self._get_desktop().window(handle=hwnd)
+        wr = win.rectangle()
+        nodes = []
+        scroll_containers = []
+        for ctrl in win.descendants():
+            if len(nodes) >= max_nodes:
+                break
+            try:
+                info = ctrl.element_info
+                ct = info.control_type or ""
+                nm = (info.name or "").strip()
+                aid = (getattr(info, "automation_id", None) or "").strip()
+                r = info.rectangle
+                off = False
+                try:
+                    off = bool(info.element.CurrentIsOffscreen)
+                except Exception:
+                    pass
+                clipped = off or (r.width() == 0 and r.height() == 0) or (
+                    r.top < wr.top or r.bottom > wr.bottom or r.left < wr.left or r.right > wr.right
+                )
+                is_scroll = False
+                vpct = None
+                try:
+                    sp = ctrl.iface_scroll
+                    if sp.CurrentVerticallyScrollable or sp.CurrentHorizontallyScrollable:
+                        is_scroll = True
+                        vpct = round(float(sp.CurrentVerticalScrollPercent), 1)
+                        scroll_containers.append({
+                            "name": nm[:60],
+                            "automation_id": aid[:60],
+                            "role": ct,
+                            "vert_pct": vpct,
+                            "bounds": [r.left, r.top, r.right, r.bottom],
+                        })
+                except Exception:
+                    pass
+                if ct in INTERACTIVE_TYPES or ct == "Text" or is_scroll:
+                    if not nm and not aid and not is_scroll:
+                        continue
+                    en = True
+                    try:
+                        en = bool(ctrl.is_enabled())
+                    except Exception:
+                        pass
+                    nodes.append({
+                        "role": ct,
+                        "name": nm[:80],
+                        "automation_id": aid[:60],
+                        "enabled": en,
+                        "offscreen": off,
+                        "clipped": clipped,
+                        "scrollable": is_scroll,
+                        "vert_pct": vpct,
+                        "bounds": [r.left, r.top, r.right, r.bottom],
+                        "patterns": self._element_patterns(ctrl) if ct in INTERACTIVE_TYPES else [],
+                    })
+            except Exception:
+                continue
+        return {
+            "ok": True,
+            "pid": self._pid,
+            "window": (win.window_text() or "").strip(),
+            "handle": hwnd,
+            "window_rect": [wr.left, wr.top, wr.right, wr.bottom],
+            "scroll_container_count": len(scroll_containers),
+            "scroll_containers": scroll_containers,
+            "node_count": len(nodes),
+            "nodes": nodes,
+        }
+
+    def _card_text_snapshot(self, container) -> list:
+        vals = []
+        try:
+            for d in container.descendants():
+                try:
+                    nm = (d.element_info.name or "").strip()
+                    if nm and len(nm) <= 90 and nm not in vals:
+                        vals.append(nm)
+                    if len(vals) >= 12:
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return vals
+
+    def act_in_context(
+        self,
+        context_query: str,
+        target_query: str,
+        action: str = "invoke",
+        max_scrolls: int = 8,
+    ) -> dict:
+        """Universal container-scoped spatial navigation & verified execution!
+        Finds the smallest enclosing card/row/item containing `context_query` (e.g. '5 min',
+        'Wi-Fi', 'report.pdf') AND an interactive control matching `target_query` (e.g. 'Start',
+        'Pause', 'Toggle', 'Delete'), EVEN IF OFF-SCREEN OR CLIPPED (including r=[0,0,0,0]!).
+        Scrolls its owning ScrollPattern container / ScrollIntoView, re-acquires fresh bounds,
+        executes via multi-method fallback (UIA -> Keyboard -> Mouse), and verifies state change
+        inside that exact same card! Zero app-specific hardcoding."""
+        t0 = time.perf_counter()
+        hwnd = self._foreground_hwnd()
+        if not hwnd:
+            return {"ok": False, "lifecycle": "failed", "error": "No foreground window.", "pid": self._pid}
+        ctx_q = str(context_query or "").strip().lower()
+        tgt_q = str(target_query or "").strip().lower()
+        if not ctx_q or not tgt_q:
+            return {"ok": False, "lifecycle": "failed", "error": "act_in_context requires both `context` and `target`.", "pid": self._pid}
+
+        win = self._get_desktop().window(handle=hwnd)
+        wr = win.rectangle()
+
+        def locate_card_and_target():
+            # Step 1: Locate all elements matching `context_query` (INCLUDING offscreen & zero-rect!)
+            ctx_hits = []
+            for el in win.descendants():
+                try:
+                    info = el.element_info
+                    nm = (info.name or "").strip()
+                    aid = (getattr(info, "automation_id", None) or "").strip()
+                    low_nm = nm.lower()
+                    if ctx_q == low_nm or ctx_q in low_nm or ctx_q == aid.lower():
+                        ctx_hits.append((0 if low_nm == ctx_q else 1, el, nm or aid))
+                except Exception:
+                    continue
+            ctx_hits.sort(key=lambda x: x[0])
+
+            # Step 2: Walk up parents from each context match to find the smallest enclosing
+            # container holding BOTH context_query AND an interactive control matching target_query!
+            # Avoid matching the root window / huge scroll viewer containing ALL cards!
+            for _prio, ctx_el, ctx_name in ctx_hits:
+                cur = ctx_el
+                for depth in range(6):
+                    try:
+                        cur = cur.parent()
+                        if cur is None:
+                            break
+                        cur_info = cur.element_info
+                        if cur_info.control_type in ("Window", "Document"):
+                            break
+                        # Do NOT walk up past a ScrollViewer (that would span multiple sibling cards!)
+                        is_scroll_root = False
+                        try:
+                            sp = cur.iface_scroll
+                            if sp.CurrentVerticallyScrollable:
+                                is_scroll_root = True
+                        except Exception:
+                            pass
+                        if is_scroll_root:
+                            break
+                        matches = []
+                        for child in cur.descendants():
+                            try:
+                                ci = child.element_info
+                                ct = ci.control_type or ""
+                                if ct not in INTERACTIVE_TYPES:
+                                    continue
+                                cn = (ci.name or "").strip()
+                                ca = (getattr(ci, "automation_id", None) or "").strip()
+                                cl = cn.lower()
+                                if tgt_q == cl or tgt_q in cl or tgt_q == ca.lower():
+                                    matches.append((0 if cl == tgt_q else 1, child, cn or ca, ct))
+                            except Exception:
+                                continue
+                        if matches:
+                            matches.sort(key=lambda x: x[0])
+                            # Prefer a card that does NOT contain multiple distinct cards (matches <= 3)
+                            if len(matches) <= 3 or depth <= 2:
+                                return cur, ctx_name, matches[0][1], matches[0][2], matches[0][3]
+                    except Exception:
+                        continue
+            return None
+
+        located = locate_card_and_target()
+        if located is None:
+            return {
+                "ok": False,
+                "lifecycle": "failed",
+                "error": f"Could not find control matching '{target_query}' inside any container matching '{context_query}'.",
+                "pid": self._pid,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        card_el, ctx_name, tgt_el, tgt_name, tgt_role = located
+        before_texts = self._card_text_snapshot(card_el)
+        before_offscreen = False
+        try:
+            before_offscreen = bool(tgt_el.element_info.element.CurrentIsOffscreen)
+        except Exception:
+            pass
+        br = tgt_el.element_info.rectangle
+        before_clipped = before_offscreen or br.width() == 0 or br.height() == 0 or br.top < wr.top or br.bottom > wr.bottom
+        before_bounds = [br.left, br.top, br.right, br.bottom]
+
+        # Step 3: Navigate into view if off-screen or clipped!
+        scrolled = False
+        scroll_steps = 0
+        scroll_name = ""
+        if before_clipped:
+            # First try native UIA ScrollItemPattern on the target (or card context element).
+            for cand in (tgt_el, card_el):
+                try:
+                    cand.iface_scroll_item.ScrollIntoView()
+                    scrolled = True
+                    scroll_steps += 1
+                    time.sleep(0.22)
+                    break
+                except Exception:
+                    continue
+            # Check if still clipped/offscreen; if so, scroll the OWNING ScrollPattern ancestor!
+            try:
+                still_off = bool(tgt_el.element_info.element.CurrentIsOffscreen)
+            except Exception:
+                still_off = False
+            rr = tgt_el.element_info.rectangle
+            if still_off or rr.width() == 0 or rr.height() == 0 or rr.top < wr.top or rr.bottom > wr.bottom:
+                sc_el, sp = self._find_scroll_ancestor(card_el)
+                if sp is not None:
+                    try:
+                        scroll_name = (sc_el.element_info.automation_id or sc_el.element_info.name or sc_el.element_info.control_type or "")
+                    except Exception:
+                        scroll_name = "scroll_container"
+                    for _ in range(max(1, min(int(max_scrolls), 10))):
+                        try:
+                            bv = float(sp.CurrentVerticalScrollPercent)
+                            sp.Scroll(2, 3)  # NoAmount horizontal, LargeIncrement vertical down
+                            scroll_steps += 1
+                            scrolled = True
+                            time.sleep(0.20)
+                            av = float(sp.CurrentVerticalScrollPercent)
+                            re_loc = locate_card_and_target()
+                            if re_loc is not None:
+                                card_el, ctx_name, tgt_el, tgt_name, tgt_role = re_loc
+                                rr = tgt_el.element_info.rectangle
+                                try:
+                                    off_now = bool(tgt_el.element_info.element.CurrentIsOffscreen)
+                                except Exception:
+                                    off_now = False
+                                if not off_now and rr.width() > 0 and rr.height() > 0 and rr.top >= wr.top and rr.bottom <= wr.bottom:
+                                    break
+                            if abs(av - bv) < 0.2:
+                                break
+                        except Exception:
+                            break
+
+        # Re-acquire fresh reference & bounds before acting!
+        re_final = locate_card_and_target()
+        if re_final is not None:
+            card_el, ctx_name, tgt_el, tgt_name, tgt_role = re_final
+        fr = tgt_el.element_info.rectangle
+        after_scroll_bounds = [fr.left, fr.top, fr.right, fr.bottom]
+        enabled = True
+        try:
+            enabled = bool(tgt_el.is_enabled())
+        except Exception:
+            pass
+        if not enabled:
+            return {
+                "ok": False,
+                "lifecycle": "blocked",
+                "error": f"Control '{tgt_name}' inside '{ctx_name}' is disabled.",
+                "context": ctx_name,
+                "target": tgt_name,
+                "scrolled": scrolled,
+                "pid": self._pid,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        # Step 4: Execute using genuinely different methods (UIA Semantic -> Keyboard -> Calibrated Mouse)!
+        attempts = []
+        method_used = ""
+        dispatched = False
+        act_low = str(action or "invoke").strip().lower()
+        for method_name in ("uia_semantic", "keyboard", "mouse"):
+            if method_name == "uia_semantic":
+                ok_try = False
+                detail = ""
+                order = ("toggle", "select", "invoke") if act_low == "toggle" else ("invoke", "select", "toggle")
+                for m in order:
+                    try:
+                        fn = getattr(tgt_el, m, None)
+                        if callable(fn):
+                            fn()
+                            ok_try = True
+                            detail = f"UIA {m}()"
+                            break
+                    except Exception as exc:
+                        detail = str(exc)
+                attempts.append({"method": method_name, "ok": ok_try, "detail": detail})
+                if ok_try:
+                    method_used = method_name
+                    dispatched = True
+                    break
+            elif method_name == "keyboard":
+                try:
+                    tgt_el.set_focus()
+                    time.sleep(0.08)
+                    vk = 0x20 if tgt_role in ("CheckBox", "RadioButton", "ToggleButton") else 0x0D
+                    class KEYBDINPUT(ctypes.Structure):
+                        _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+                    class U(ctypes.Union):
+                        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_ubyte * 32)]
+                    class INPUT(ctypes.Structure):
+                        _fields_ = [("type", ctypes.c_ulong), ("u", U)]
+                    arr = (INPUT * 2)()
+                    arr[0].type = 1; arr[0].u.ki.wVk = vk; arr[0].u.ki.dwFlags = 0
+                    arr[1].type = 1; arr[1].u.ki.wVk = vk; arr[1].u.ki.dwFlags = 2
+                    ctypes.windll.user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+                    attempts.append({"method": method_name, "ok": True, "detail": f"focus+{'Space' if vk==0x20 else 'Enter'}"})
+                    method_used = method_name
+                    dispatched = True
+                    break
+                except Exception as exc:
+                    attempts.append({"method": method_name, "ok": False, "detail": str(exc)})
+            elif method_name == "mouse":
+                if fr.width() > 0 and fr.height() > 0:
+                    try:
+                        tgt_el.click_input()
+                        attempts.append({"method": method_name, "ok": True, "detail": f"click_input({after_scroll_bounds})"})
+                        method_used = method_name
+                        dispatched = True
+                        break
+                    except Exception as exc:
+                        attempts.append({"method": method_name, "ok": False, "detail": str(exc)})
+                else:
+                    attempts.append({"method": method_name, "ok": False, "detail": f"Target bounds invalid: {after_scroll_bounds}"})
+
+        if not dispatched:
+            return {
+                "ok": False,
+                "lifecycle": "failed",
+                "error": f"All interaction methods failed for '{tgt_name}' inside '{ctx_name}'.",
+                "attempts": attempts,
+                "scrolled": scrolled,
+                "scroll_steps": scroll_steps,
+                "pid": self._pid,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        # Step 5: Re-observe the EXACT SAME card to verify real state transition (NO hallucinated success!)
+        time.sleep(0.55)
+        after_texts = self._card_text_snapshot(card_el)
+        state_changed = (after_texts != before_texts)
+        if not state_changed:
+            time.sleep(0.75)
+            after_texts = self._card_text_snapshot(card_el)
+            state_changed = (after_texts != before_texts)
+
+        return {
+            "ok": True,
+            "verified": state_changed,
+            "lifecycle": "verified" if state_changed else "dispatched",
+            "state_changed": state_changed,
+            "method_used": method_used,
+            "moved_physical_cursor": method_used == "mouse",
+            "tier": "shared_pointer" if method_used == "mouse" else ("keyboard" if method_used == "keyboard" else "windows_uia"),
+            "context": ctx_name,
+            "target": tgt_name,
+            "role": tgt_role,
+            "before_bounds": before_bounds,
+            "after_scroll_bounds": after_scroll_bounds,
+            "before_clipped": before_clipped,
+            "scrolled": scrolled,
+            "scroll_container": scroll_name,
+            "scroll_steps": scroll_steps,
+            "before_state": before_texts,
+            "after_state": after_texts,
+            "attempts": attempts,
+            "pid": self._pid,
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+
     def read_focused_value(self) -> dict:
         try:
             desk = self._get_desktop()
@@ -1020,6 +1432,15 @@ def main() -> None:
                 res = bridge.find_and_reveal(str(req.get("query", "")), int(req.get("max_scrolls", 6)))
             elif cmd == "keyboard_activate":
                 res = bridge.keyboard_activate(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+            elif cmd == "inspect_hierarchy":
+                res = bridge.inspect_hierarchy(int(req.get("max_nodes", 80)))
+            elif cmd == "act_in_context":
+                res = bridge.act_in_context(
+                    str(req.get("context", "")),
+                    str(req.get("target", "")),
+                    str(req.get("action", "invoke")),
+                    int(req.get("max_scrolls", 8)),
+                )
             elif cmd == "read_focused_value":
                 res = bridge.read_focused_value()
             elif cmd == "quit":

@@ -93,6 +93,8 @@ Desktop & Semantic UI Automation (NO physical mouse movement when pattern suppor
 - uia_find_and_reveal {"query": "Start", "max_scrolls": 6} -> discovers visible OR off-screen UIA controls, scrolls ScrollPattern containers/ScrollIntoView to reveal them, and returns fresh bounds + enabled state
 - uia_scroll_containers {} -> lists real ScrollPattern containers with scroll percentages
 - uia_scroll_container {"target_id": 1, "direction": "down", "amount": 1} -> scrolls a specific container and verifies percent change
+- uia_inspect_hierarchy {"max_nodes": 80} -> structured hierarchy with scroll containers, offscreen/clipped flags, and UIA patterns
+- uia_act_in_context {"context": "5 min", "target": "Start", "action": "invoke"} -> UNIVERSAL container-scoped navigation & action! ALWAYS use this when repeated cards/rows share button names (multiple timers, settings toggles, list items, notifications) — finds the card even if off-screen, scrolls its owning container into view, executes via UIA->Keyboard->Mouse, and verifies real card state change!
 - browser_list_accounts {} -> lists visible accounts on Google/web account choosers & detects CAPTCHA/MFA/password gates
 - browser_select_account {"query": "user@example.com"} -> matches explicitly, asks on ambiguity, hands off on auth gates, verifies navigation
 - capture_screen {} -> capture primary display PNG
@@ -293,6 +295,8 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "uia_find_and_reveal"
         | "uia_scroll_containers"
         | "uia_scroll_container"
+        | "uia_inspect_hierarchy"
+        | "uia_act_in_context"
         | "uia_expand_collapse"
         | "upload_file_dialog" => InteractionTier::WindowsUia,
         "move_mouse" | "double_click" | "right_click" | "drag" | "scroll" => InteractionTier::SharedPointer,
@@ -350,6 +354,7 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "uia_select"
             | "uia_select_dropdown"
             | "uia_scroll_container"
+            | "uia_act_in_context"
             | "browser_navigate"
             | "browser_open_tab"
             | "browser_click"
@@ -1658,6 +1663,27 @@ pub fn execute_tool_with_opts(
             let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
             check_cancelled(cancel)?;
             crate::uia_worker::scroll_container(tid, dir, amt).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_inspect_hierarchy" => {
+            let max_n = args.get("max_nodes").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+            crate::uia_worker::inspect_hierarchy(max_n).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_act_in_context" => {
+            let ctx = args.get("context").and_then(|v| v.as_str()).unwrap_or("");
+            let tgt = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("invoke");
+            let max_s = args.get("max_scrolls").and_then(|v| v.as_i64()).unwrap_or(8) as i32;
+            check_cancelled(cancel)?;
+            crate::uia_worker::act_in_context(ctx, tgt, act, max_s).and_then(|v| {
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                 let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
                 let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
