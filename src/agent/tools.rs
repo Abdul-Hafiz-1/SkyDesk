@@ -84,10 +84,14 @@ Desktop & Semantic UI Automation (NO physical mouse movement when pattern suppor
 - uia_snapshot {"max_elements": 35} -> numbered interactive controls in active window
 - uia_invoke {"handle": 123, "target_id": 1} -> invoke semantically (no mouse move!)
 - uia_set_value {"handle": 123, "target_id": 1, "value": "..."} -> UIA ValuePattern + readback
-- uia_toggle {"handle": 123, "target_id": 1} -> UIA TogglePattern + readback
+- uia_toggle {"handle": 123, "target_id": 1, "checked": true} -> state-aware UIA TogglePattern (never blind-toggles!)
+- uia_inspect_dropdown {"handle": 123, "target_id": 1} -> expands ComboBox/Menu and lists real options (incl. desktop popups)
+- uia_select_dropdown {"handle": 123, "target_id": 1, "option": "English"} -> opens, selects across subtree/desktop popups & verifies
 - uia_select {"handle": 123, "target_id": 1} -> UIA SelectionItemPattern + readback
 - uia_expand_collapse {"handle": 123, "target_id": 1, "expand": true}
-- uia_set_range_value {"handle": 123, "target_id": 1, "value": 5} -> UIA RangeValuePattern for sliders/spinners (no burst clicks!)
+- uia_set_range_value {"handle": 123, "target_id": 1, "value": 5} -> UIA RangeValuePattern / calibrated drag for sliders & spinners (verified!)
+- browser_list_accounts {} -> lists visible accounts on Google/web account choosers & detects CAPTCHA/MFA/password gates
+- browser_select_account {"query": "user@example.com"} -> matches explicitly, asks on ambiguity, hands off on auth gates, verifies navigation
 - capture_screen {} -> capture primary display PNG
 
 Input fallback (full virtual-desktop coords, multi-monitor & DPI safe — observe after uncertain visual actions!):
@@ -257,6 +261,8 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "browser_find_element"
         | "browser_select_option"
         | "browser_toggle_checkbox"
+        | "browser_list_accounts"
+        | "browser_select_account"
         | "browser_extract_content"
         | "browser_inspect"
         | "browser_inspect_form"
@@ -276,6 +282,8 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "uia_set_range_value"
         | "uia_toggle"
         | "uia_select"
+        | "uia_inspect_dropdown"
+        | "uia_select_dropdown"
         | "uia_expand_collapse"
         | "upload_file_dialog" => InteractionTier::WindowsUia,
         "move_mouse" | "double_click" | "right_click" | "drag" | "scroll" => InteractionTier::SharedPointer,
@@ -331,10 +339,12 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "uia_fill_form"
             | "uia_toggle"
             | "uia_select"
+            | "uia_select_dropdown"
             | "browser_navigate"
             | "browser_open_tab"
             | "browser_click"
             | "browser_fill_form"
+            | "browser_select_account"
             | "browser_drag_drop"
             | "browser_upload_file"
             | "upload_file_dialog"
@@ -480,8 +490,33 @@ pub fn execute_tool_with_opts(
         "uia_toggle" => {
             let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
             let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let checked = args.get("checked").and_then(|v| v.as_bool());
             check_cancelled(cancel)?;
-            crate::uia_worker::toggle(handle, target_id).and_then(|v| {
+            crate::uia_worker::toggle_state(handle, target_id, checked).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_inspect_dropdown" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            check_cancelled(cancel)?;
+            crate::uia_worker::inspect_dropdown(handle, target_id).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_select_dropdown" => {
+            let handle = args.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_id = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let option = args.get("option").or_else(|| args.get("value")).and_then(|v| v.as_str()).unwrap_or("");
+            let index = args.get("index").and_then(|v| v.as_i64()).unwrap_or(-1);
+            check_cancelled(cancel)?;
+            crate::uia_worker::select_dropdown_option(handle, target_id, option, index).and_then(|v| {
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                 let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
                 let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
@@ -647,8 +682,13 @@ pub fn execute_tool_with_opts(
                         return Ok((format!("Filled `{sel}` via browser DOM ({} chars).", txt.chars().count()), ver, vec![]));
                     }
                 }
-                // 2. Natural Unicode keyboard typing (default) -> 3. Clipboard paste fallback (preserves clipboard).
-                let method = if typing_mode == "clipboard" {
+                // 2. Prefer reliable atomic clipboard paste (CF_UNICODETEXT + Ctrl+V + 220ms settle + restore)
+                //    for Notepad (Win11 RichEditD2DPT drops/repeats per-char events!), multiline, or long text!
+                let use_clipboard = typing_mode == "clipboard"
+                    || win::is_notepad_foreground()
+                    || txt.contains('\n')
+                    || txt.chars().count() > 36;
+                let method = if use_clipboard {
                     win::type_text_clipboard_or_unicode(txt, cancel)?.to_string()
                 } else {
                     let delay = if typing_mode == "instant" { 2 } else { typing_delay_ms };
@@ -660,12 +700,14 @@ pub fn execute_tool_with_opts(
                 };
                 let probe = crate::uia_worker::read_focused_value();
                 if let Some(val) = probe {
-                    let matched = val.contains(txt);
+                    let norm_val = val.replace("\r\n", "\n").replace('\r', "\n");
+                    let norm_txt = txt.replace("\r\n", "\n").replace('\r', "\n");
+                    let matched = norm_val.contains(&norm_txt);
                     Ok((
                         format!(
                             "Typed {} char(s) via {method} ({}).",
                             txt.chars().count(),
-                            if matched { "verified via UIA readback" } else { "UIA value did not confirm match — unverified" }
+                            if matched { "verified exact match via UIA readback" } else { "UIA readback did not match — unverified; do not blind-retry" }
                         ),
                         matched,
                         vec![],
@@ -995,10 +1037,25 @@ pub fn execute_tool_with_opts(
         }
         "close_application" => {
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            match win::close_window(title) {
-                Ok(msg) => Ok((msg, true, vec![])),
-                Err(e) => Err(e),
-            }
+            let confirm_all = args.get("confirm_close_all").and_then(|v| v.as_bool()).unwrap_or(true);
+            win::close_window_smart(title, confirm_all).map(|(msg, ver)| (msg, ver, vec![]))
+        }
+        "browser_list_accounts" => {
+            crate::browser::list_accounts().and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            })
+        }
+        "browser_select_account" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            check_cancelled(cancel)?;
+            crate::browser::select_account(query).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
         }
         "open_url" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();

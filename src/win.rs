@@ -336,38 +336,86 @@ mod imp {
         unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) }
     }
 
-    fn send_unicode_unit(unit: u16, key_up: bool) {
-        let flags = KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 };
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            data: INPUTUNION {
-                ki: KEYBDINPUT {
-                    w_vk: 0,
-                    w_scan: unit,
-                    dw_flags: flags,
-                    time: 0,
-                    dw_extra_info: 0,
+    /// Serializes ALL keyboard text entry across threads/workers so sentences can NEVER
+    /// interleave or double-dispatch into Notepad or other editors!
+    static TEXT_ENTRY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    fn text_lock() -> &'static std::sync::Mutex<()> {
+        TEXT_ENTRY_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// Sends one Unicode scalar value atomically as a paired down+up `SendInput` array
+    /// (prevents split down/up races, stuck keys, and repeated characters in Win11 Notepad!).
+    fn send_unicode_char_atomic(ch: char) {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
+        for unit in units.iter() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                data: INPUTUNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0,
+                        w_scan: *unit,
+                        dw_flags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
                 },
-            },
-        };
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                data: INPUTUNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0,
+                        w_scan: *unit,
+                        dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
         unsafe {
-            SendInput(1, &input, size_of::<INPUT>() as i32);
+            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
         }
     }
 
     fn key_tap(vk: u8, extended: bool) -> bool {
         let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                data: INPUTUNION {
+                    ki: KEYBDINPUT { w_vk: vk as u16, w_scan: 0, dw_flags: ext, time: 0, dw_extra_info: 0 },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                data: INPUTUNION {
+                    ki: KEYBDINPUT { w_vk: vk as u16, w_scan: 0, dw_flags: ext | KEYEVENTF_KEYUP, time: 0, dw_extra_info: 0 },
+                },
+            },
+        ];
         unsafe {
-            keybd_event(vk, 0, ext, 0);
-            thread::sleep(Duration::from_millis(14));
-            keybd_event(vk, 0, ext | KEYEVENTF_KEYUP, 0);
+            SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
         }
         true
     }
 
-    /// Types literal Unicode text into the currently focused window with configurable
-    /// human-readable delay per character. Aborts immediately on cancel OR unexpected
-    /// foreground window focus switch so text never leaks into the wrong application!
+    /// True if the foreground window belongs to Windows Notepad (`notepad.exe`).
+    pub fn is_notepad_foreground() -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        let (_pid, path) = process_exe_path_and_pid(fg);
+        let low = path.to_lowercase();
+        low.ends_with("\\notepad.exe") || window_title(fg).to_lowercase().contains("notepad")
+    }
+
+    /// Types literal Unicode text into the currently focused window with serialized
+    /// atomic down+up `SendInput` pairs, configurable delay, and focus-switch abort.
     pub fn type_text_natural_cancellable(
         text: &str,
         delay_ms: u64,
@@ -376,11 +424,13 @@ mod imp {
         if text.is_empty() {
             return Err("Nothing to type.".to_string());
         }
+        let _guard = text_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let initial_hwnd = unsafe { GetForegroundWindow() } as isize;
         let step_delay = Duration::from_millis(delay_ms.clamp(2, 120));
         let mut typed = 0usize;
         thread::sleep(Duration::from_millis(45));
-        for ch in text.chars() {
+        for ch in normalized.chars() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
                 return Err(format!("Typing cancelled after {typed} char(s)."));
             }
@@ -397,12 +447,7 @@ mod imp {
                     key_tap(0x09, false);
                 }
                 _ => {
-                    let mut buf = [0u16; 2];
-                    let units = ch.encode_utf16(&mut buf);
-                    for unit in units.iter() {
-                        send_unicode_unit(*unit, false);
-                        send_unicode_unit(*unit, true);
-                    }
+                    send_unicode_char_atomic(ch);
                 }
             }
             typed += 1;
@@ -520,17 +565,19 @@ mod imp {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::security::is_killed() {
             return Err("Typing cancelled.".to_string());
         }
+        let _guard = text_lock().lock().unwrap_or_else(|e| e.into_inner());
         let prior = clipboard_get_text();
-        if clipboard_set_text(text) {
-            thread::sleep(Duration::from_millis(35));
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+        if clipboard_set_text(&normalized) {
+            thread::sleep(Duration::from_millis(40));
             let res = if !cancel.load(std::sync::atomic::Ordering::Relaxed) && !crate::security::is_killed() {
                 crate::input_monitor::mark_self_input();
                 press_keys("ctrl+v")
             } else {
                 Err("Typing cancelled.".to_string())
             };
-            // Give the target app time to read CF_UNICODETEXT before restoring prior clipboard.
-            thread::sleep(Duration::from_millis(90));
+            // Give Win11 Notepad / Chromium enough time to read CF_UNICODETEXT before restoring prior clipboard.
+            thread::sleep(Duration::from_millis(220));
             if let Some(old) = prior {
                 let _ = clipboard_set_text(&old);
             } else {
@@ -543,6 +590,7 @@ mod imp {
                 return Err("Typing cancelled.".to_string());
             }
         }
+        drop(_guard);
         type_text_cancellable(text, cancel)?;
         Ok("unicode_sendinput")
     }
@@ -928,16 +976,17 @@ mod imp {
         mouse_move_to(x, y, px_per_sec, CursorEasing::Exponential)
     }
 
-    /// Moves the pointer to an absolute screen coordinate with an explicit curve.
+    /// Moves the pointer to an absolute virtual-desktop coordinate (supports secondary monitors
+    /// and negative monitor offsets!) using Per-Monitor DPI-aware positioning.
     pub fn mouse_move_to(x: i32, y: i32, px_per_sec: f64, easing: CursorEasing) -> Result<(), String> {
-        let (sw, sh) = screen_size();
-        if sw <= 0 || sh <= 0 {
+        let (vl, vt, vw, vh) = virtual_screen_rect();
+        if vw <= 0 || vh <= 0 {
             return Err("The screen size is unavailable.".to_string());
         }
-        if x < 0 || y < 0 || x >= sw || y >= sh {
+        if x < vl || y < vt || x >= vl + vw || y >= vt + vh {
             return Err(format!(
-                "Point {},{} is outside the primary screen ({}×{}).",
-                x, y, sw, sh
+                "Point {},{} is outside the virtual desktop ({},{} {}×{}).",
+                x, y, vl, vt, vw, vh
             ));
         }
         let (sx, sy) = cursor_pos();
@@ -966,8 +1015,8 @@ mod imp {
             };
             let px = (sx as f64 + dx * eased).round() as i32;
             let py = (sy as f64 + dy * eased).round() as i32;
-            let px = px.clamp(0, sw - 1);
-            let py = py.clamp(0, sh - 1);
+            let px = px.clamp(vl, vl + vw - 1);
+            let py = py.clamp(vt, vt + vh - 1);
             if (px, py) != last {
                 unsafe {
                     SetCursorPos(px, py);
@@ -994,15 +1043,13 @@ mod imp {
     }
 
     pub fn mouse_move_rel_smooth(dx: i32, dy: i32, px_per_sec: f64) -> Result<(), String> {
-        let (sw, sh) = screen_size();
-        if sw <= 0 || sh <= 0 {
+        let (vl, vt, vw, vh) = virtual_screen_rect();
+        if vw <= 0 || vh <= 0 {
             return mouse_move_rel(dx, dy);
         }
         let (sx, sy) = cursor_pos();
-        let tx = (sx + dx).clamp(0, sw - 1);
-        let ty = (sy + dy).clamp(0, sh - 1);
-        // Relative/tracked moves take the alternate smoothstep path in the original state
-        // machine (state+0x9e != 0); ordinary absolute moves use the exponential default.
+        let tx = (sx + dx).clamp(vl, vl + vw - 1);
+        let ty = (sy + dy).clamp(vt, vt + vh - 1);
         mouse_move_to(tx, ty, px_per_sec, CursorEasing::Smoothstep)
     }
 
@@ -2413,8 +2460,10 @@ mod imp {
         !title.is_empty() && (fg_ok || true)
     }
 
-    /// Sends `WM_CLOSE` to the first window matching `needle` and verifies it closes.
-    pub fn close_window(needle: &str) -> Result<String, String> {
+    /// Dialog-aware window closer (fixes Brave close-all-tabs confirmation & distinguishes
+    /// closed window vs confirmation dialog vs background-only browser processes!).
+    /// Returns `(message, verified_closed)`.
+    pub fn close_window_smart(needle: &str, confirm_close_all: bool) -> Result<(String, bool), String> {
         let q = needle.trim().to_lowercase();
         if q.is_empty() {
             return Err("Specify which window to close.".to_string());
@@ -2425,18 +2474,82 @@ mod imp {
         else {
             return Err(format!("No open window matching “{needle}” found."));
         };
+        let (target_pid, exe_path) = process_exe_path_and_pid(hwnd_raw as Hwnd);
+        let is_browser = ["brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "vivaldi.exe"]
+            .iter()
+            .any(|b| exe_path.to_lowercase().ends_with(b));
         const WM_CLOSE: u32 = 0x0010;
         unsafe {
             PostMessageW(hwnd_raw as Hwnd, WM_CLOSE, 0, 0);
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_millis(2800);
+        let mut handled_dialog = false;
         while std::time::Instant::now() < deadline {
             if !list_open_windows().iter().any(|(h, _)| *h == hwnd_raw) {
-                return Ok(format!("Closed “{title}” (verified)."));
+                let bg_alive = target_pid != 0 && list_open_windows().iter().any(|(h, _)| process_exe_path_and_pid(*h as Hwnd).0 == target_pid);
+                let note = if handled_dialog {
+                    "Closed window after confirming close-all-tabs dialog (verified)."
+                } else if is_browser && !bg_alive {
+                    "Closed browser window (verified; background helper processes, if any, do not keep a visible window open)."
+                } else {
+                    "Closed window (verified)."
+                };
+                return Ok((format!("“{title}”: {note}"), true));
             }
-            thread::sleep(Duration::from_millis(80));
+            // Check for a close-all-tabs confirmation dialog belonging to this browser process!
+            if is_browser && !handled_dialog {
+                let dlgs = inspect_dialogs(Some(target_pid), None);
+                for dlg in dlgs {
+                    let body_low = format!("{} {}", dlg.title, dlg.body_text).to_lowercase();
+                    let btn_names: Vec<&str> = dlg.buttons.iter().map(|b| b.text.as_str()).collect();
+                    let is_close_tabs_dlg = body_low.contains("close all")
+                        || body_low.contains("close tabs")
+                        || body_low.contains("multiple tabs")
+                        || dlg.buttons.iter().any(|b| {
+                            let bl = b.text.to_lowercase();
+                            bl.contains("close all") || bl.contains("close tabs") || bl == "close"
+                        });
+                    if !is_close_tabs_dlg {
+                        // Unexpected warning/save dialog: do NOT click blindly!
+                        return Ok((
+                            format!(
+                                "“{title}” opened an unexpected dialog “{}” with buttons {:?}. Browser remains open — ask user before proceeding.",
+                                dlg.title, btn_names
+                            ),
+                            false,
+                        ));
+                    }
+                    if !confirm_close_all {
+                        return Ok((
+                            format!(
+                                "“{title}” is showing close confirmation dialog “{}” with buttons {:?}. Window is still open.",
+                                dlg.title, btn_names
+                            ),
+                            false,
+                        ));
+                    }
+                    if let Some(btn) = dlg.buttons.iter().find(|b| {
+                        let bl = b.text.to_lowercase();
+                        bl.contains("close all") || bl.contains("close tabs") || bl == "close" || bl == "quit" || bl == "exit"
+                    }) {
+                        let _ = click_dialog_button(dlg.hwnd, &btn.text);
+                        handled_dialog = true;
+                        thread::sleep(Duration::from_millis(250));
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(90));
         }
-        Ok(format!("Sent close request to “{title}” (may be awaiting save prompt)."))
+        Ok((
+            format!("“{title}” is STILL OPEN after close request (may have a pending confirmation or save prompt; verified NOT closed)."),
+            false,
+        ))
+    }
+
+    /// Sends `WM_CLOSE` to the first window matching `needle` and verifies it closes.
+    pub fn close_window(needle: &str) -> Result<String, String> {
+        close_window_smart(needle, true).map(|(msg, _)| msg)
     }
 
     /// Condition-based dynamic wait: polls until a window matching `needle` appears or timeout expires.
@@ -2494,8 +2607,8 @@ mod imp {
         }
     }
 
-    /// Converts validated normalized `0..=1000` Tier 2 vision coordinates to physical
-    /// primary-screen coordinates. Rejects out-of-range values or low confidence (< 0.35).
+    /// Converts validated normalized `0..=1000` vision coordinates to physical desktop
+    /// coordinates using the ACTIVE monitor (multi-monitor, negative offsets & DPI safe!).
     pub fn norm_to_screen(nx: f64, ny: f64, confidence: Option<f64>) -> Result<(i32, i32), String> {
         if !nx.is_finite() || !ny.is_finite() || !(0.0..=1000.0).contains(&nx) || !(0.0..=1000.0).contains(&ny) {
             return Err("Rejected out-of-range visual click coordinate.".to_string());
@@ -2504,6 +2617,9 @@ mod imp {
             if !c.is_finite() || c < 0.35 {
                 return Err(format!("Visual target confidence too low ({c:.2}); click cancelled for safety."));
             }
+        }
+        if let Some(mon) = crate::screen_perception::active_monitor() {
+            return crate::screen_perception::frame_norm_to_desktop(nx, ny, &mon);
         }
         let (sw, sh) = screen_size();
         if sw <= 0 || sh <= 0 {
@@ -2589,6 +2705,15 @@ mod fallback {
     }
     pub fn restore_window(_needle: Option<&str>) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())
+    }
+    pub fn close_window(_needle: &str) -> Result<String, String> {
+        Err("Window control is only available on Windows.".into())
+    }
+    pub fn close_window_smart(_needle: &str, _confirm_close_all: bool) -> Result<(String, bool), String> {
+        Err("Window control is only available on Windows.".into())
+    }
+    pub fn is_notepad_foreground() -> bool {
+        false
     }
     pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())

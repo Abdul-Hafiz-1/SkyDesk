@@ -25,11 +25,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DesktopStateSnapshot {
     pub state_revision: u64,
+    pub geometry_revision: u64,
     pub foreground_hwnd: isize,
     pub foreground_title: String,
     pub foreground_exe: String,
+    pub foreground_rect: [i32; 4],
     pub visible_window_count: usize,
     pub open_dialog_count: usize,
+    pub menu_open: bool,
     pub last_event: String,
     pub last_change_ms: u128,
     pub last_user_interaction_ms: u128,
@@ -42,8 +45,10 @@ struct InnerState {
     foreground_hwnd: isize,
     foreground_title: String,
     foreground_exe: String,
+    foreground_rect: [i32; 4],
     visible_window_count: usize,
     open_dialog_count: usize,
+    menu_open: bool,
     last_event: String,
     last_change_ms: u128,
     last_user_interaction_ms: u128,
@@ -53,6 +58,7 @@ struct InnerState {
 }
 
 static STATE_REV: AtomicU64 = AtomicU64::new(1);
+static GEOM_REV: AtomicU64 = AtomicU64::new(1);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MANAGER: OnceLock<Mutex<InnerState>> = OnceLock::new();
 
@@ -69,6 +75,10 @@ fn now_ms() -> u128 {
 
 pub fn current_revision() -> u64 {
     STATE_REV.load(Ordering::Relaxed)
+}
+
+pub fn current_geometry_revision() -> u64 {
+    GEOM_REV.load(Ordering::Relaxed)
 }
 
 /// Records an authoritative desktop transition (from WinEvent hook, external user action,
@@ -91,8 +101,12 @@ pub fn notify_change(event_kind: &str, user_triggered: bool) -> u64 {
         #[cfg(windows)]
         {
             if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
+                if g.foreground_rect != fg.rect {
+                    let _ = GEOM_REV.fetch_add(1, Ordering::Relaxed);
+                }
                 g.foreground_hwnd = fg.hwnd;
                 g.foreground_exe = fg.exe_stem.clone();
+                g.foreground_rect = fg.rect;
             }
         }
         g.visible_window_count = wins.len();
@@ -123,17 +137,53 @@ pub fn snapshot() -> DesktopStateSnapshot {
     let g = inner().lock().unwrap_or_else(|e| e.into_inner());
     DesktopStateSnapshot {
         state_revision: current_revision(),
+        geometry_revision: current_geometry_revision(),
         foreground_hwnd: g.foreground_hwnd,
         foreground_title: g.foreground_title.clone(),
         foreground_exe: g.foreground_exe.clone(),
+        foreground_rect: g.foreground_rect,
         visible_window_count: g.visible_window_count,
         open_dialog_count: g.open_dialog_count,
+        menu_open: g.menu_open,
         last_event: g.last_event.clone(),
         last_change_ms: g.last_change_ms,
         last_user_interaction_ms: g.last_user_interaction_ms,
         sync_events_total: g.sync_events_total,
         stale_rejections: g.stale_rejections,
     }
+}
+
+/// Validates whether a coordinate/element observation captured at `(obs_revision, obs_geom_rev)`
+/// targeting `expected_hwnd` with `expected_rect` is still valid against live desktop state.
+pub fn is_window_observation_valid(
+    obs_revision: u64,
+    obs_geom_rev: u64,
+    expected_hwnd: Option<isize>,
+    expected_rect: Option<[i32; 4]>,
+) -> Result<(), String> {
+    is_observation_valid(obs_revision, expected_hwnd)?;
+    let cur_geom = current_geometry_revision();
+    if obs_geom_rev > 0 && cur_geom > obs_geom_rev {
+        let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+        g.stale_rejections += 1;
+        return Err(format!(
+            "Stale geometry rejected (obs_geom={obs_geom_rev} < live_geom={cur_geom}). Window moved or resized; re-observe before clicking."
+        ));
+    }
+    #[cfg(windows)]
+    if let Some([el, et, er, eb]) = expected_rect {
+        if let Some((_h, al, at, ar, ab)) = win::foreground_window_rect() {
+            if (al - el).abs() > 4 || (at - et).abs() > 4 || (ar - er).abs() > 4 || (ab - eb).abs() > 4 {
+                let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+                g.stale_rejections += 1;
+                return Err(format!(
+                    "Window geometry shifted from [{el},{et},{er},{eb}] to [{al},{at},{ar},{ab}]. Re-observe before acting."
+                ));
+            }
+        }
+    }
+    let _ = expected_rect;
+    Ok(())
 }
 
 /// Validates whether an observation captured at `obs_revision` targeting `expected_hwnd`
@@ -218,19 +268,52 @@ pub fn start_event_monitor() {
                     _time: u32,
                 ) {
                     const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+                    const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
+                    const EVENT_SYSTEM_MENUPOPUPEND: u32 = 0x0007;
                     const EVENT_SYSTEM_DIALOGSTART: u32 = 0x0010;
                     const EVENT_SYSTEM_DIALOGEND: u32 = 0x0011;
                     const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+                    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
                     const OBJID_WINDOW: i32 = 0;
 
                     match event {
                         EVENT_SYSTEM_FOREGROUND => {
                             let _ = STATE_REV.fetch_add(1, Ordering::Relaxed);
+                            let _ = GEOM_REV.fetch_add(1, Ordering::Relaxed);
                             let now = now_ms();
+                            let title = win::foreground_window_title();
                             let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+                            g.foreground_title = title;
+                            g.menu_open = false;
                             g.last_event = "foreground_changed".into();
                             g.last_change_ms = now;
                             g.last_user_interaction_ms = now;
+                            g.sync_events_total += 1;
+                        }
+                        EVENT_SYSTEM_MENUPOPUPSTART => {
+                            let _ = STATE_REV.fetch_add(1, Ordering::Relaxed);
+                            let now = now_ms();
+                            let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+                            g.menu_open = true;
+                            g.last_event = "menu_opened".into();
+                            g.last_change_ms = now;
+                            g.sync_events_total += 1;
+                        }
+                        EVENT_SYSTEM_MENUPOPUPEND => {
+                            let _ = STATE_REV.fetch_add(1, Ordering::Relaxed);
+                            let now = now_ms();
+                            let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+                            g.menu_open = false;
+                            g.last_event = "menu_closed".into();
+                            g.last_change_ms = now;
+                            g.sync_events_total += 1;
+                        }
+                        EVENT_OBJECT_LOCATIONCHANGE if id_object == OBJID_WINDOW && id_child == 0 => {
+                            let _ = GEOM_REV.fetch_add(1, Ordering::Relaxed);
+                            let now = now_ms();
+                            let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+                            g.last_event = "window_moved".into();
+                            g.last_change_ms = now;
                             g.sync_events_total += 1;
                         }
                         EVENT_SYSTEM_DIALOGSTART => {
@@ -267,8 +350,10 @@ pub fn start_event_monitor() {
                 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
                 let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
                 let h1 = unsafe { SetWinEventHook(0x0003, 0x0003, std::ptr::null_mut(), on_win_event, 0, 0, flags) };
+                let h_menu = unsafe { SetWinEventHook(0x0006, 0x0007, std::ptr::null_mut(), on_win_event, 0, 0, flags) };
                 let h2 = unsafe { SetWinEventHook(0x0010, 0x0011, std::ptr::null_mut(), on_win_event, 0, 0, flags) };
                 let h3 = unsafe { SetWinEventHook(0x8001, 0x8001, std::ptr::null_mut(), on_win_event, 0, 0, flags) };
+                let h4 = unsafe { SetWinEventHook(0x800B, 0x800B, std::ptr::null_mut(), on_win_event, 0, 0, flags) };
                 HOOK_ACTIVE.store(!h1.is_null(), Ordering::Relaxed);
 
                 let mut msg = unsafe { std::mem::zeroed::<MSG>() };
@@ -276,8 +361,10 @@ pub fn start_event_monitor() {
 
                 unsafe {
                     if !h1.is_null() { UnhookWinEvent(h1); }
+                    if !h_menu.is_null() { UnhookWinEvent(h_menu); }
                     if !h2.is_null() { UnhookWinEvent(h2); }
                     if !h3.is_null() { UnhookWinEvent(h3); }
+                    if !h4.is_null() { UnhookWinEvent(h4); }
                 }
                 HOOK_ACTIVE.store(false, Ordering::Relaxed);
             })

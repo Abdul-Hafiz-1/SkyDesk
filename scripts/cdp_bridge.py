@@ -570,7 +570,36 @@ def run_cmd(req: dict) -> dict:
             return {"ok": False, "method": "cdp", "error": "adjust_numeric requires `delta` or `target_value`."}
         js = f"""(() => {{
             const el = document.querySelector({json.dumps(selector)});
-            if (!el) return {{ok: false, error: 'Numeric control not found.'}};
+            if (!el) return {{ok: false, error: 'Numeric/slider control not found.'}};
+            const isAriaSlider = el.getAttribute('role') === 'slider';
+            if (isAriaSlider) {{
+                const minV = Number(el.getAttribute('aria-valuemin') ?? 0);
+                const maxV = Number(el.getAttribute('aria-valuemax') ?? 100);
+                const before = Number(el.getAttribute('aria-valuenow') ?? minV);
+                const rawTarget = {json.dumps(target_value)} !== null
+                    ? Number({json.dumps(target_value)})
+                    : before + Number({json.dumps(delta)});
+                const clamped = Math.max(minV, Math.min(maxV, rawTarget));
+                const r = el.getBoundingClientRect();
+                const ratio = maxV > minV ? (clamped - minV) / (maxV - minV) : 0;
+                const tx = r.left + ratio * r.width;
+                const ty = r.top + r.height / 2;
+                el.focus();
+                el.dispatchEvent(new PointerEvent('pointerdown', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new PointerEvent('pointermove', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new MouseEvent('mousemove', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new PointerEvent('pointerup', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, clientX: tx, clientY: ty}}));
+                el.dispatchEvent(new MouseEvent('click', {{bubbles: true, clientX: tx, clientY: ty}}));
+                const after = Number(el.getAttribute('aria-valuenow') ?? before);
+                return {{
+                    ok: true,
+                    verified: Math.abs(after - clamped) <= Math.max(1, (maxV - minV) * 0.02),
+                    control_type: 'aria_slider',
+                    before, target: clamped, after, min: minV, max: maxV,
+                }};
+            }}
             const before = Number(el.value || 0);
             const step = Number(el.step || 1) || 1;
             const hasMin = el.min !== '' && el.min !== undefined;
@@ -594,6 +623,7 @@ def run_cmd(req: dict) -> dict:
             return {{
                 ok: !wrongDir,
                 verified: !wrongDir && Math.abs(after - clamped) <= 1e-6,
+                control_type: el.type || 'number',
                 before,
                 target: clamped,
                 after,
@@ -824,19 +854,50 @@ def run_cmd(req: dict) -> dict:
         value = str(req.get("value") or "").strip()
         if not selector or not value:
             return {"ok": False, "method": "cdp", "error": "select_option requires `selector` and `value`."}
-        js = f"""(() => {{
+        js = f"""(async () => {{
             const el = document.querySelector({json.dumps(selector)});
-            if (!el || el.tagName.toLowerCase() !== 'select') return {{ok: false, error: 'Select dropdown not found.'}};
+            if (!el) return {{ok: false, error: 'Dropdown element not found.'}};
             const want = {json.dumps(value)}.toLowerCase();
-            const opts = Array.from(el.options);
-            const match = opts.find(o => o.value.toLowerCase() === want)
-                || opts.find(o => (o.text || '').trim().toLowerCase() === want)
-                || opts.find(o => (o.text || '').trim().toLowerCase().includes(want));
-            if (!match) return {{ok: false, error: 'Option not found in dropdown.'}};
-            el.value = match.value;
-            el.dispatchEvent(new Event('input', {{bubbles: true}}));
-            el.dispatchEvent(new Event('change', {{bubbles: true}}));
-            return {{ok: true, verified: el.value === match.value, selected_value: el.value, selected_text: (match.text || '').trim()}};
+            // 1. Native <select> element
+            if (el.tagName.toLowerCase() === 'select') {{
+                const opts = Array.from(el.options);
+                const match = opts.find(o => o.value.toLowerCase() === want)
+                    || opts.find(o => (o.text || '').trim().toLowerCase() === want)
+                    || opts.find(o => (o.text || '').trim().toLowerCase().includes(want));
+                if (!match) return {{ok: false, error: 'Option not found in dropdown.', available_options: opts.slice(0,25).map(o => (o.text||'').trim())}};
+                el.value = match.value;
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                return {{ok: true, verified: el.value === match.value, control_type: 'native_select', selected_value: el.value, selected_text: (match.text || '').trim()}};
+            }}
+            // 2. Custom JS/ARIA dropdown ([role="combobox"], [aria-haspopup], button menus, nested!)
+            const beforeText = (el.innerText || el.value || '').trim();
+            el.scrollIntoView({{block: 'center'}});
+            el.click();
+            const isVis = (n) => {{
+                if (!n) return false;
+                const r = n.getBoundingClientRect();
+                const st = window.getComputedStyle(n);
+                return (r.width > 0 || r.height > 0) && st.display !== 'none' && st.visibility !== 'hidden' && n.offsetParent !== null;
+            }};
+            let cands = [];
+            for (let attempt = 0; attempt < 6; attempt++) {{
+                await new Promise(r => setTimeout(r, 80));
+                cands = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], li[data-value], .dropdown-item, .menu-item')).filter(isVis);
+                if (cands.length > 0) break;
+            }}
+            const match = cands.find(o => (o.innerText || '').trim().toLowerCase() === want)
+                || cands.find(o => (o.getAttribute('data-value') || '').toLowerCase() === want)
+                || cands.find(o => (o.innerText || '').trim().toLowerCase().includes(want));
+            if (!match) {{
+                return {{ok: false, verified: false, control_type: 'custom_dropdown', error: 'Option not found in expanded menu.', available_options: cands.slice(0,25).map(o => (o.innerText||'').trim())}};
+            }}
+            match.click();
+            await new Promise(r => setTimeout(r, 120));
+            const afterText = (el.innerText || el.value || '').trim();
+            const ariaSel = match.getAttribute('aria-selected') === 'true';
+            const verified = ariaSel || afterText.toLowerCase().includes(want) || (afterText !== beforeText && !!afterText);
+            return {{ok: true, verified, control_type: 'custom_dropdown', before: beforeText, selected_text: (match.innerText||'').trim(), after: afterText}};
         }})()"""
         val = asyncio.run(_cdp_eval(ws_url, js))
         if not isinstance(val, dict):
@@ -850,19 +911,122 @@ def run_cmd(req: dict) -> dict:
             return {"ok": False, "method": "cdp", "error": "toggle_checkbox requires `selector`."}
         js = f"""(() => {{
             const el = document.querySelector({json.dumps(selector)});
-            if (!el || el.type !== 'checkbox') return {{ok: false, error: 'Checkbox not found.'}};
-            const before = !!el.checked;
+            if (!el) return {{ok: false, error: 'Checkbox/switch not found.'}};
+            const isNative = el.tagName.toLowerCase() === 'input' && (el.type === 'checkbox' || el.type === 'radio');
+            const isAria = ['checkbox', 'switch', 'radio'].includes(el.getAttribute('role') || '');
+            if (!isNative && !isAria) return {{ok: false, error: 'Element is not a checkbox/switch/radio.'}};
+            const readState = () => isNative ? !!el.checked : (el.getAttribute('aria-checked') === 'true');
+            const before = readState();
             const want = {json.dumps(checked)} === null ? !before : !!{json.dumps(checked)};
-            el.checked = want;
-            el.dispatchEvent(new Event('input', {{bubbles: true}}));
-            el.dispatchEvent(new Event('change', {{bubbles: true}}));
-            const after = !!el.checked;
+            if (before === want) {{
+                return {{ok: true, verified: true, unchanged: true, before, after: before}};
+            }}
+            if (isNative) {{
+                el.checked = want;
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            }} else {{
+                el.click();
+            }}
+            const after = readState();
             return {{ok: true, verified: after === want, before, after}};
         }})()"""
         val = asyncio.run(_cdp_eval(ws_url, js))
         if not isinstance(val, dict):
             return {"ok": False, "method": "cdp", "error": "toggle_checkbox failed."}
         return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "list_accounts":
+        js = r"""(() => {
+            const url = location.href;
+            const text = (document.body?.innerText || '').toLowerCase();
+            if (text.includes('verify it') || text.includes('not a robot') || document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) {
+                return {ok: true, requires_user_action: true, gate: 'captcha', url, accounts: []};
+            }
+            if (document.querySelector('input[type="password"]')) {
+                return {ok: true, requires_user_action: true, gate: 'password', url, accounts: []};
+            }
+            const nodes = Array.from(document.querySelectorAll('[data-identifier], [data-email], [data-authuser], [role="link"], [role="option"], li'));
+            const seen = new Set();
+            const accounts = [];
+            for (const n of nodes) {
+                const email = (n.getAttribute('data-identifier') || n.getAttribute('data-email') || '').trim();
+                const txt = (n.innerText || '').trim().replace(/\s+/g, ' ');
+                const foundEmail = email || (txt.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/) || [''])[0];
+                if (!foundEmail || seen.has(foundEmail.toLowerCase())) continue;
+                const r = n.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                seen.add(foundEmail.toLowerCase());
+                accounts.push({index: accounts.length, email: foundEmail, label: txt.slice(0, 120)});
+            }
+            return {ok: true, url, account_count: accounts.length, accounts};
+        })()"""
+        val = asyncio.run(_cdp_eval(ws_url, js))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "list_accounts failed."}
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+
+    if cmd == "select_account":
+        query = str(req.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "method": "cdp", "error": "select_account requires explicit `query` (email or display name); never picks first account blindly."}
+        js_click = f"""(() => {{
+            const beforeUrl = location.href;
+            const bodyLow = (document.body?.innerText || '').toLowerCase();
+            if (bodyLow.includes('not a robot') || document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) {{
+                return {{ok: false, requires_user_action: true, gate: 'captcha', error: 'CAPTCHA detected — hand control to user.'}};
+            }}
+            if (document.querySelector('input[type="password"]')) {{
+                return {{ok: false, requires_user_action: true, gate: 'password', error: 'Password required — hand control to user.'}};
+            }}
+            const nodes = Array.from(document.querySelectorAll('[data-identifier], [data-email], [data-authuser], [role="link"], [role="option"], li'));
+            const seen = new Set();
+            const candidates = [];
+            for (const n of nodes) {{
+                const email = (n.getAttribute('data-identifier') || n.getAttribute('data-email') || '').trim();
+                const txt = (n.innerText || '').trim().replace(/\\s+/g, ' ');
+                const foundEmail = email || (txt.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{{2,}}/) || [''])[0];
+                if (!foundEmail || seen.has(foundEmail.toLowerCase())) continue;
+                const r = n.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                seen.add(foundEmail.toLowerCase());
+                candidates.push({{el: n, email: foundEmail, label: txt.slice(0, 120)}});
+            }}
+            const q = {json.dumps(query)}.toLowerCase();
+            let matches = candidates.filter(c => c.email.toLowerCase() === q);
+            if (matches.length === 0) matches = candidates.filter(c => c.email.toLowerCase().includes(q) || c.label.toLowerCase().includes(q));
+            if (matches.length === 0) {{
+                return {{ok: false, error: 'No matching account found.', accounts: candidates.map(c => ({{email: c.email, label: c.label}}))}};
+            }}
+            if (matches.length > 1) {{
+                return {{ok: false, ambiguous: true, error: 'Multiple accounts match — ask user to clarify.', matches: matches.map(c => ({{email: c.email, label: c.label}}))}};
+            }}
+            const target = matches[0];
+            target.el.scrollIntoView({{block: 'center'}});
+            target.el.click();
+            return {{ok: true, clicked: true, selected_email: target.email, selected_label: target.label, before_url: beforeUrl}};
+        }})()"""
+        val = asyncio.run(_cdp_eval(ws_url, js_click))
+        if not isinstance(val, dict):
+            return {"ok": False, "method": "cdp", "error": "select_account failed."}
+        if not val.get("ok") or not val.get("clicked"):
+            return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val}
+        # Verify post-click navigation outside the destroyed execution context!
+        import time as _time
+        _time.sleep(0.45)
+        after_url = val.get("before_url", "")
+        has_pw = False
+        try:
+            ws_after, _meta = _pick_page_ws(port, tab_id)
+            state_after = asyncio.run(_cdp_eval(ws_after, "({url: location.href, has_pw: !!document.querySelector('input[type=\"password\"]')})"))
+            if isinstance(state_after, dict):
+                after_url = state_after.get("url") or after_url
+                has_pw = bool(state_after.get("has_pw"))
+        except Exception:
+            pass
+        verified = (after_url != val.get("before_url", "")) or has_pw
+        val.pop("clicked", None)
+        return {"method": "cdp", "tier": "browser_semantic", "moved_physical_cursor": False, **val, "after_url": after_url, "verified": verified}
 
     if cmd == "element_state":
         selector = req.get("selector") or ""

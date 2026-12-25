@@ -79,6 +79,8 @@ BLOCKING_TOOL_NAMES = {
     "request_observation",
     "chess_read_board",
     "chess_legal_moves",
+    "uia_inspect_dropdown",
+    "browser_list_accounts",
     "query_recycle_bin",
     "get_file_metadata",
     "get_current_time",
@@ -1093,6 +1095,46 @@ SKYDESK_TOOL_DECLARATIONS = [
         "name": "empty_recycle_bin",
         "description": "Empty the current interactive Windows user's actual Recycle Bin using SHEmptyRecycleBinW and verify afterward via SHQueryRecycleBinW that 0 items remain.",
         "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "uia_inspect_dropdown",
+        "description": "Expand a native Windows ComboBox/Menu/SplitButton via UIA and return its real visible options (including desktop-level popup windows).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+            },
+            "required": ["handle", "target_id"],
+        },
+    },
+    {
+        "name": "uia_select_dropdown",
+        "description": "Open a native Windows dropdown, find the matching option text or index across subtree and desktop popup windows, select it, and verify the resulting value.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "handle": {"type": "INTEGER"},
+                "target_id": {"type": "INTEGER"},
+                "option": {"type": "STRING"},
+                "index": {"type": "INTEGER"},
+            },
+            "required": ["handle", "target_id"],
+        },
+    },
+    {
+        "name": "browser_list_accounts",
+        "description": "List visible accounts on a Google or web account-chooser page and detect CAPTCHA/password/MFA gates without touching credentials.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "browser_select_account",
+        "description": "Match an explicit user-requested email/name on an account chooser, ask if ambiguous, hand off on CAPTCHA/password/MFA, click the matching option, and verify navigation.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
+        },
     },
 ]
 

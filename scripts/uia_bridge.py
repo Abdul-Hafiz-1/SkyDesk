@@ -22,16 +22,23 @@ import time
 INTERACTIVE_TYPES = {
     "Button",
     "MenuItem",
+    "Menu",
+    "MenuBar",
     "TabItem",
     "Hyperlink",
     "Edit",
+    "Document",
     "ComboBox",
     "CheckBox",
     "RadioButton",
+    "List",
     "ListItem",
+    "DataItem",
     "TreeItem",
     "SplitButton",
     "ToggleButton",
+    "Slider",
+    "Spinner",
 }
 
 
@@ -102,9 +109,8 @@ class UiaBridge:
                     name = (info.name or "").strip()
                     auto_id = (getattr(info, "automation_id", None) or "").strip()
                     cls_name = (getattr(info, "class_name", None) or "").strip()
-                    # Keep unnamed Edit / ComboBox controls when they expose an AutomationId or
-                    # sit inside the app chrome so unlabeled search/address bars stay discoverable!
-                    if not name and not auto_id and ctype not in ("Edit", "ComboBox"):
+                    # Keep unnamed Edit / Document / ComboBox / Slider controls discoverable!
+                    if not name and not auto_id and ctype not in ("Edit", "Document", "ComboBox", "Slider", "Spinner"):
                         continue
                     rect = info.rectangle
                     if rect.width() <= 0 or rect.height() <= 0:
@@ -224,20 +230,39 @@ class UiaBridge:
             "actual": str(actual)[:300],
         }
 
-    def toggle(self, expected_handle: int, target_id: int) -> dict:
-        """Toggles a checkbox/toggle using UIA TogglePattern WITHOUT moving the physical mouse."""
+    def toggle(self, expected_handle: int, target_id: int, desired_state=None) -> dict:
+        """State-aware checkbox/toggle via UIA TogglePattern (never blind-toggles!).
+        If `desired_state` is bool/0/1, leaves the control alone when already in that state."""
         if expected_handle != self._last_handle or target_id not in self._last_map:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
             return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
         try:
-            before = ctrl.get_toggle_state()
+            before = int(ctrl.get_toggle_state())
+            want = None
+            if isinstance(desired_state, bool):
+                want = 1 if desired_state else 0
+            elif isinstance(desired_state, (int, float)):
+                want = 1 if desired_state else 0
+            if want is not None and before == want:
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "unchanged": True,
+                    "pid": self._pid,
+                    "tier": "windows_uia",
+                    "moved_physical_cursor": False,
+                    "name": name,
+                    "before": before,
+                    "after": before,
+                }
             ctrl.toggle()
-            after = ctrl.get_toggle_state()
+            after = int(ctrl.get_toggle_state())
+            verified = (after == want) if want is not None else (after != before)
             return {
                 "ok": True,
-                "verified": after != before,
+                "verified": verified,
                 "pid": self._pid,
                 "tier": "windows_uia",
                 "moved_physical_cursor": False,
@@ -247,6 +272,172 @@ class UiaBridge:
             }
         except Exception as exc:
             return {"ok": False, "pid": self._pid, "error": f"TogglePattern failed on '{name}': {exc}"}
+
+    def _collect_popup_options(self, parent_ctrl, max_items: int = 60) -> list:
+        """Collects visible options from BOTH the dropdown's subtree AND any desktop-level
+        popup window (ComboLBox, PopupMenu, Menu, WinUI3 PopupWindowSiteBridge, etc.)."""
+        items = []
+        seen = set()
+
+        def harvest(container):
+            try:
+                for child in container.descendants():
+                    if len(items) >= max_items:
+                        return
+                    try:
+                        info = child.element_info
+                        rt = info.control_type or ""
+                        if rt not in ("ListItem", "MenuItem", "ComboBoxItem", "DataItem", "TreeItem"):
+                            continue
+                        if not child.is_visible():
+                            continue
+                        txt = (info.name or "").strip()
+                        if not txt:
+                            continue
+                        r = info.rectangle
+                        key = (txt.lower(), r.left, r.top)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        items.append((child, txt, [r.left, r.top, r.right, r.bottom]))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        harvest(parent_ctrl)
+        if not items:
+            desk = self._get_desktop()
+            for w in desk.windows():
+                try:
+                    cls = (w.element_info.class_name or "").lower()
+                    rt = (w.element_info.control_type or "").lower()
+                    if any(k in cls for k in ("combolbox", "popup", "menu", "dropdown", "xaml", "chrome_widgetwin")) or rt in ("menu", "list", "pane"):
+                        if w.is_visible():
+                            harvest(w)
+                            if len(items) >= max_items:
+                                break
+                except Exception:
+                    continue
+        return items
+
+    def inspect_dropdown(self, expected_handle: int, target_id: int) -> dict:
+        """Opens (if collapsed) a ComboBox / Menu / SplitButton and lists its real visible options."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Dropdown '{name}' is disabled.", "pid": self._pid}
+        opened = False
+        try:
+            ctrl.expand()
+            opened = True
+        except Exception:
+            try:
+                ctrl.click_input()
+                opened = True
+            except Exception:
+                pass
+        time.sleep(0.18)
+        raw_opts = self._collect_popup_options(ctrl)
+        options = [{"index": i, "text": txt, "bounds": b} for i, (_, txt, b) in enumerate(raw_opts)]
+        return {
+            "ok": opened or bool(options),
+            "verified": bool(options),
+            "pid": self._pid,
+            "tier": "windows_uia",
+            "name": name,
+            "opened": opened,
+            "option_count": len(options),
+            "options": options,
+        }
+
+    def select_dropdown_option(self, expected_handle: int, target_id: int, option_text: str = "", option_index: int = -1) -> dict:
+        """Expands a dropdown, locates the matching option across subtree & desktop popups,
+        selects it via SelectionItemPattern/InvokePattern/click, and verifies the resulting value."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Dropdown '{name}' is disabled.", "pid": self._pid}
+        before = ""
+        try:
+            before = str(ctrl.get_value() or "")
+        except Exception:
+            try:
+                before = str(ctrl.window_text() or "")
+            except Exception:
+                pass
+        opened = False
+        try:
+            ctrl.expand()
+            opened = True
+        except Exception:
+            try:
+                ctrl.click_input()
+                opened = True
+            except Exception:
+                pass
+        time.sleep(0.20)
+        opts = self._collect_popup_options(ctrl)
+        if not opts:
+            return {
+                "ok": False,
+                "verified": False,
+                "pid": self._pid,
+                "error": f"Dropdown '{name}' opened={opened} but no visible options could be inspected.",
+            }
+        chosen = None
+        want = str(option_text or "").strip().lower()
+        if option_index >= 0 and option_index < len(opts):
+            chosen = opts[option_index]
+        elif want:
+            chosen = next((o for o in opts if o[1].lower() == want), None)
+            if chosen is None:
+                chosen = next((o for o in opts if want in o[1].lower()), None)
+        if chosen is None:
+            try:
+                ctrl.collapse()
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "verified": False,
+                "pid": self._pid,
+                "error": f"Option '{option_text or option_index}' not found in '{name}'.",
+                "available_options": [o[1] for o in opts[:25]],
+            }
+        opt_ctrl, opt_name, _ob = chosen
+        moved_cursor = False
+        try:
+            opt_ctrl.select()
+        except Exception:
+            try:
+                opt_ctrl.invoke()
+            except Exception:
+                opt_ctrl.click_input()
+                moved_cursor = True
+        time.sleep(0.15)
+        after = ""
+        try:
+            after = str(ctrl.get_value() or "")
+        except Exception:
+            try:
+                after = str(ctrl.window_text() or "")
+            except Exception:
+                pass
+        verified = (want and want in after.lower()) or (opt_name.lower() in after.lower()) or (after != before and bool(after))
+        return {
+            "ok": True,
+            "verified": verified,
+            "pid": self._pid,
+            "tier": "shared_pointer" if moved_cursor else "windows_uia",
+            "moved_physical_cursor": moved_cursor,
+            "name": name,
+            "before": before,
+            "selected": opt_name,
+            "after": after,
+        }
 
     def select_item(self, expected_handle: int, target_id: int) -> dict:
         """Selects a radio/list/tab item using UIA SelectionItemPattern WITHOUT moving the physical mouse."""
@@ -335,9 +526,14 @@ class UiaBridge:
                 continue
             role = (ctrl.element_info.control_type or "").lower()
             if role == "checkbox":
-                r = self.toggle(expected_handle, tid)
+                desired = val if isinstance(val, bool) else (str(val).strip().lower() in ("true", "1", "yes", "checked", "on"))
+                r = self.toggle(expected_handle, tid, desired_state=desired)
             elif role in ("radiobutton", "listitem", "tabitem"):
                 r = self.select_item(expected_handle, tid)
+            elif role == "slider":
+                r = self.set_range_value(expected_handle, tid, float(val))
+            elif role == "combobox":
+                r = self.select_dropdown_option(expected_handle, tid, option_text=str(val if val is not None else ""))
             else:
                 r = self.set_value(expected_handle, tid, str(val if val is not None else ""))
             ok = bool(r.get("ok"))
@@ -357,33 +553,86 @@ class UiaBridge:
         }
 
     def set_range_value(self, expected_handle: int, target_id: int, value: float) -> dict:
-        """Sets a numeric slider/spinner control via UIA RangeValuePattern WITHOUT moving the mouse."""
+        """Sets a numeric slider/spinner control via UIA RangeValuePattern first, then
+        calibrated track-drag + readback verification if direct SetValue is unsupported."""
         if expected_handle != self._last_handle or target_id not in self._last_map:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
-        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        ctrl, name, bounds, enabled = self._last_map[target_id]
         if not enabled:
             return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        rv = None
+        min_v, max_v, before = 0.0, 100.0, 0.0
         try:
             rv = ctrl.iface_range_value
             before = float(rv.CurrentValue)
             min_v = float(rv.CurrentMinimum)
             max_v = float(rv.CurrentMaximum)
-            clamped = max(min_v, min(max_v, float(value)))
-            rv.SetValue(clamped)
-            after = float(rv.CurrentValue)
+        except Exception:
+            pass
+        clamped = max(min_v, min(max_v, float(value)))
+        if rv is not None:
+            try:
+                rv.SetValue(clamped)
+                after = float(rv.CurrentValue)
+                if abs(after - clamped) <= max(1e-3, (max_v - min_v) * 0.01):
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "method": "range_value_pattern",
+                        "pid": self._pid,
+                        "tier": "windows_uia",
+                        "moved_physical_cursor": False,
+                        "name": name,
+                        "before": before,
+                        "target": clamped,
+                        "after": after,
+                    }
+            except Exception:
+                pass
+        # Fallback: calibrated track drag (detect horizontal vs vertical orientation & read back!)
+        l, t, r, b = bounds
+        w = max(1, r - l)
+        h = max(1, b - t)
+        ratio = (clamped - min_v) / max(1e-6, (max_v - min_v))
+        horizontal = w >= h
+        try:
+            import ctypes as _ct
+            if horizontal:
+                cur_ratio = (before - min_v) / max(1e-6, (max_v - min_v))
+                sx = int(round(l + cur_ratio * w))
+                ex = int(round(l + ratio * w))
+                sy = ey = int(round((t + b) * 0.5))
+            else:
+                cur_ratio = (before - min_v) / max(1e-6, (max_v - min_v))
+                sx = ex = int(round((l + r) * 0.5))
+                sy = int(round(b - cur_ratio * h))
+                ey = int(round(b - ratio * h))
+            _ct.windll.user32.SetCursorPos(sx, sy)
+            time.sleep(0.04)
+            _ct.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+            for i in range(1, 11):
+                ix = int(round(sx + (ex - sx) * (i / 10.0)))
+                iy = int(round(sy + (ey - sy) * (i / 10.0)))
+                _ct.windll.user32.SetCursorPos(ix, iy)
+                time.sleep(0.015)
+            _ct.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+            time.sleep(0.08)
+            after = float(rv.CurrentValue) if rv is not None else clamped
+            verified = abs(after - clamped) <= max(1.0, (max_v - min_v) * 0.03) if rv is not None else False
             return {
                 "ok": True,
-                "verified": abs(after - clamped) <= 1e-4,
+                "verified": verified,
+                "method": "calibrated_drag",
                 "pid": self._pid,
-                "tier": "windows_uia",
-                "moved_physical_cursor": False,
+                "tier": "shared_pointer",
+                "moved_physical_cursor": True,
                 "name": name,
                 "before": before,
                 "target": clamped,
                 "after": after,
             }
         except Exception as exc:
-            return {"ok": False, "pid": self._pid, "error": f"RangeValuePattern failed on '{name}': {exc}"}
+            return {"ok": False, "pid": self._pid, "error": f"RangeValue/drag failed on '{name}': {exc}"}
 
     def fill_file_dialog(self, file_path: str) -> dict:
         """Selects a local file in an open native Windows Open/Upload file dialog (`#32770`)
@@ -530,7 +779,16 @@ def main() -> None:
             elif cmd == "fill_form":
                 res = bridge.fill_form(int(req.get("handle", 0)), req.get("fields") or [])
             elif cmd == "toggle":
-                res = bridge.toggle(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+                res = bridge.toggle(int(req.get("handle", 0)), int(req.get("target_id", -1)), req.get("checked"))
+            elif cmd == "inspect_dropdown":
+                res = bridge.inspect_dropdown(int(req.get("handle", 0)), int(req.get("target_id", -1)))
+            elif cmd == "select_dropdown_option":
+                res = bridge.select_dropdown_option(
+                    int(req.get("handle", 0)),
+                    int(req.get("target_id", -1)),
+                    str(req.get("option", "")),
+                    int(req.get("index", -1)),
+                )
             elif cmd == "select":
                 res = bridge.select_item(int(req.get("handle", 0)), int(req.get("target_id", -1)))
             elif cmd == "expand_collapse":

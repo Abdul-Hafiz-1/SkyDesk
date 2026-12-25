@@ -277,7 +277,29 @@ pub fn fill_form(handle: i64, fields: Value) -> Result<Value, String> {
 }
 
 pub fn toggle(handle: i64, target_id: i64) -> Result<Value, String> {
-    request(json!({"cmd": "toggle", "handle": handle, "target_id": target_id}))
+    toggle_state(handle, target_id, None)
+}
+
+pub fn toggle_state(handle: i64, target_id: i64, checked: Option<bool>) -> Result<Value, String> {
+    let mut payload = json!({"cmd": "toggle", "handle": handle, "target_id": target_id});
+    if let Some(c) = checked {
+        payload["checked"] = json!(c);
+    }
+    request(payload)
+}
+
+pub fn inspect_dropdown(handle: i64, target_id: i64) -> Result<Value, String> {
+    request(json!({"cmd": "inspect_dropdown", "handle": handle, "target_id": target_id}))
+}
+
+pub fn select_dropdown_option(handle: i64, target_id: i64, option: &str, index: i64) -> Result<Value, String> {
+    request(json!({
+        "cmd": "select_dropdown_option",
+        "handle": handle,
+        "target_id": target_id,
+        "option": option,
+        "index": index
+    }))
 }
 
 pub fn select_item(handle: i64, target_id: i64) -> Result<Value, String> {

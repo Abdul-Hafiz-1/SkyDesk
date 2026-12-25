@@ -176,3 +176,11 @@ pub fn chess_make_move(from_sq: &str, to_sq: &str, promotion: Option<&str>) -> R
     }
     call(payload)
 }
+
+pub fn list_accounts() -> Result<Value, String> {
+    call(json!({"cmd": "list_accounts"}))
+}
+
+pub fn select_account(query: &str) -> Result<Value, String> {
+    call(json!({"cmd": "select_account", "query": query}))
+}
