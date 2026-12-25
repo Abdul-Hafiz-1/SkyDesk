@@ -209,7 +209,12 @@ class UiaBridge:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "disabled": True, "pid": self._pid}
+        try:
+            if bool(ctrl.iface_value.CurrentIsReadOnly):
+                return {"ok": False, "error": f"Target '{name}' is read-only.", "read_only": True, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False}
+        except Exception:
+            pass
         try:
             ctrl.set_edit_text(value)
         except Exception:
@@ -243,7 +248,12 @@ class UiaBridge:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "disabled": True, "pid": self._pid}
+        try:
+            if bool(ctrl.iface_value.CurrentIsReadOnly):
+                return {"ok": False, "error": f"Target '{name}' is read-only.", "read_only": True, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False}
+        except Exception:
+            pass
         try:
             before = int(ctrl.get_toggle_state())
             want = None
@@ -451,7 +461,12 @@ class UiaBridge:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "disabled": True, "pid": self._pid}
+        try:
+            if bool(ctrl.iface_value.CurrentIsReadOnly):
+                return {"ok": False, "error": f"Target '{name}' is read-only.", "read_only": True, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False}
+        except Exception:
+            pass
         try:
             ctrl.select()
             selected = False
@@ -476,7 +491,12 @@ class UiaBridge:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "disabled": True, "pid": self._pid}
+        try:
+            if bool(ctrl.iface_value.CurrentIsReadOnly):
+                return {"ok": False, "error": f"Target '{name}' is read-only.", "read_only": True, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False}
+        except Exception:
+            pass
         try:
             if expand:
                 ctrl.expand()
@@ -506,9 +526,26 @@ class UiaBridge:
         failed_fields = []
         succeeded_count = 0
         already_matched_count = 0
+        skipped_disabled_count = 0
+        skipped_readonly_count = 0
+        text_batch_count = 0
+        special_controls_count = 0
         all_ok = True
         all_ver = True
+
+        # Phase 1: Batch text inputs (Edit / Document) before special controls.
+        text_items = []
+        special_items = []
         for idx, item in enumerate(fields):
+            tid = int(item.get("target_id", -1))
+            entry = self._last_map.get(tid)
+            role = (entry[0].element_info.control_type or "").lower() if entry else ""
+            if role in ("edit", "document"):
+                text_items.append((idx, item))
+            else:
+                special_items.append((idx, item))
+
+        for idx, item in text_items + special_items:
             tid = int(item.get("target_id", -1))
             val = item.get("value")
             if tid not in self._last_map:
@@ -518,7 +555,6 @@ class UiaBridge:
                 results.append(err)
                 failed_fields.append(err)
                 if idx == 0:
-                    # Stop immediately if the first field fails to avoid cascading errors!
                     return {
                         "ok": False,
                         "verified": False,
@@ -526,6 +562,10 @@ class UiaBridge:
                         "pid": self._pid,
                         "tier": "windows_uia",
                         "moved_physical_cursor": False,
+                        "text_batch_count": text_batch_count,
+                        "special_controls_count": special_controls_count,
+                        "skipped_disabled_count": skipped_disabled_count,
+                        "skipped_readonly_count": skipped_readonly_count,
                         "succeeded_count": 0,
                         "already_matched_count": 0,
                         "failed_fields": failed_fields,
@@ -533,14 +573,28 @@ class UiaBridge:
                     }
                 continue
             ctrl, name, _bounds, enabled = self._last_map[tid]
-            if not enabled:
-                all_ok = False
-                all_ver = False
-                err = {"target_id": tid, "name": name, "ok": False, "error": "disabled", "fallback_needed": False}
-                results.append(err)
-                failed_fields.append(err)
-                continue
             role = (ctrl.element_info.control_type or "").lower()
+            if not enabled:
+                skipped_disabled_count += 1
+                results.append({"target_id": tid, "name": name, "role": role, "ok": False, "skipped": True, "reason": "disabled", "verified": False})
+                continue
+            # Check ValuePattern read-only state before attempting writes!
+            is_ro = False
+            if role in ("edit", "document"):
+                try:
+                    is_ro = bool(ctrl.iface_value.CurrentIsReadOnly)
+                except Exception:
+                    is_ro = False
+            if is_ro:
+                skipped_readonly_count += 1
+                results.append({"target_id": tid, "name": name, "role": role, "ok": False, "skipped": True, "reason": "read_only", "verified": False})
+                continue
+
+            if role in ("edit", "document"):
+                text_batch_count += 1
+            else:
+                special_controls_count += 1
+
             already_matched = False
             if role == "checkbox":
                 desired = val if isinstance(val, bool) else (str(val).strip().lower() in ("true", "1", "yes", "checked", "on"))
@@ -598,6 +652,10 @@ class UiaBridge:
             "pid": self._pid,
             "tier": "windows_uia",
             "moved_physical_cursor": False,
+            "text_batch_count": text_batch_count,
+            "special_controls_count": special_controls_count,
+            "skipped_disabled_count": skipped_disabled_count,
+            "skipped_readonly_count": skipped_readonly_count,
             "succeeded_count": succeeded_count,
             "already_matched_count": already_matched_count,
             "failed_fields": failed_fields,
@@ -944,7 +1002,12 @@ class UiaBridge:
             return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
         ctrl, name, _bounds, enabled = self._last_map[target_id]
         if not enabled:
-            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "disabled": True, "pid": self._pid}
+        try:
+            if bool(ctrl.iface_value.CurrentIsReadOnly):
+                return {"ok": False, "error": f"Target '{name}' is read-only.", "read_only": True, "pid": self._pid, "tier": "windows_uia", "moved_physical_cursor": False}
+        except Exception:
+            pass
         try:
             ctrl.set_focus()
             time.sleep(0.08)

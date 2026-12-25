@@ -59,12 +59,20 @@ pub struct FormFieldCheckpoint {
     #[serde(default)]
     pub required: bool,
     #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub selected_method: String,
+    #[serde(default)]
     pub planned_value: Option<String>,
     #[serde(default)]
     pub observed_value: Option<String>,
     pub status: FieldStatus,
     #[serde(default)]
     pub attempts: u32,
+    #[serde(default)]
+    pub fallback_attempts: u32,
     #[serde(default)]
     pub last_error: Option<String>,
 }
@@ -232,10 +240,14 @@ mod tests {
             selector_or_target: format!("#{id}"),
             kind,
             required: req,
+            disabled: false,
+            read_only: false,
+            selected_method: String::new(),
             planned_value: val.map(String::from),
             observed_value: None,
             status: FieldStatus::Pending,
             attempts: 0,
+            fallback_attempts: 0,
             last_error: None,
         }
     }

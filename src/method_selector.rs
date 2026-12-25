@@ -208,6 +208,119 @@ pub fn next_fallback_tier(kind: TaskKind, mut cap: TargetCapabilities, failed: I
     }
 }
 
+/// All 10 control types for control-specific hybrid form automation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    SingleLineText,
+    MultilineText,
+    DateInput,
+    Dropdown,
+    Checkbox,
+    RadioButton,
+    Slider,
+    Combobox,
+    Autocomplete,
+    CustomControl,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ControlPatterns {
+    pub has_dom: bool,
+    pub has_value: bool,
+    pub has_toggle: bool,
+    pub has_selection: bool,
+    pub has_selection_item: bool,
+    pub has_range_value: bool,
+    pub has_expand_collapse: bool,
+    pub supports_keyboard: bool,
+    pub is_editable: bool,
+    pub cursor_is_proven_fastest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControlPlan {
+    pub control: ControlKind,
+    pub primary_method: &'static str,
+    pub alternatives: Vec<&'static str>,
+    pub batch_compatible: bool,
+}
+
+/// Control-specific classifier choosing the fastest reliable method for each field.
+/// Allows immediate cursor selection when evidence proves no semantic/keyboard path works.
+pub fn classify_control_method(control: ControlKind, p: &ControlPatterns) -> ControlPlan {
+    if p.cursor_is_proven_fastest {
+        return ControlPlan {
+            control,
+            primary_method: "calibrated_cursor",
+            alternatives: vec!["keyboard", "uia_semantic"],
+            batch_compatible: false,
+        };
+    }
+    match control {
+        ControlKind::SingleLineText => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_native_setter" } else if p.has_value { "uia_value_set" } else if p.supports_keyboard { "clipboard_keyboard" } else { "calibrated_cursor" },
+            alternatives: vec!["clipboard_keyboard", "calibrated_cursor"],
+            batch_compatible: p.has_dom || p.has_value,
+        },
+        ControlKind::MultilineText => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_native_setter" } else if p.has_value { "uia_value_set" } else if p.supports_keyboard { "clipboard_paste" } else { "calibrated_cursor" },
+            alternatives: vec!["clipboard_paste", "calibrated_cursor"],
+            batch_compatible: p.has_dom || p.has_value,
+        },
+        ControlKind::DateInput => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_date_setter" } else if p.has_value { "uia_date_value" } else if p.supports_keyboard { "keyboard_date_entry" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_date_entry", "calibrated_cursor"],
+            batch_compatible: p.has_dom || p.has_value,
+        },
+        ControlKind::Dropdown => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_select_option" } else if p.has_selection { "uia_selection_pattern" } else if p.has_expand_collapse { "uia_expand_collapse" } else if p.supports_keyboard { "keyboard_select" } else { "calibrated_cursor" },
+            alternatives: vec!["uia_expand_collapse", "keyboard_select", "calibrated_cursor"],
+            batch_compatible: p.has_dom,
+        },
+        ControlKind::Checkbox => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_state_aware_toggle" } else if p.has_toggle { "uia_toggle_pattern" } else if p.supports_keyboard { "keyboard_space" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_space", "calibrated_cursor"],
+            batch_compatible: p.has_dom || p.has_toggle,
+        },
+        ControlKind::RadioButton => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_radio_select" } else if p.has_selection_item { "uia_selection_item" } else if p.supports_keyboard { "keyboard_arrows" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_arrows", "calibrated_cursor"],
+            batch_compatible: p.has_dom || p.has_selection_item,
+        },
+        ControlKind::Slider => ControlPlan {
+            control,
+            primary_method: if p.has_range_value { "uia_range_value" } else if p.has_dom { "cdp_range_setter" } else if p.supports_keyboard { "keyboard_arrows" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_arrows", "calibrated_cursor"],
+            batch_compatible: p.has_range_value || p.has_dom,
+        },
+        ControlKind::Combobox => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_select_option" } else if p.has_selection { "uia_selection_pattern" } else if p.is_editable && p.has_value { "uia_value_set" } else if p.supports_keyboard { "keyboard_select" } else { "calibrated_cursor" },
+            alternatives: vec!["uia_value_set", "keyboard_select", "calibrated_cursor"],
+            batch_compatible: p.has_dom,
+        },
+        ControlKind::Autocomplete => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_autocomplete" } else if p.has_value { "uia_autocomplete" } else if p.supports_keyboard { "keyboard_selection" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_selection", "calibrated_cursor"],
+            batch_compatible: false,
+        },
+        ControlKind::CustomControl => ControlPlan {
+            control,
+            primary_method: if p.has_dom { "cdp_custom_api" } else if p.has_value || p.has_selection { "uia_semantic" } else if p.supports_keyboard { "keyboard_nav" } else { "calibrated_cursor" },
+            alternatives: vec!["keyboard_nav", "calibrated_cursor"],
+            batch_compatible: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +347,39 @@ mod tests {
         no_sem.unsupported_tiers.push(InteractionTier::Tier3KeyboardClipboard);
         let s4 = select_method(TaskKind::FormFill, &no_sem);
         assert_eq!(s4.tier, InteractionTier::Tier4PhysicalCursor);
+    }
+
+    #[test]
+    fn classifies_all_ten_control_types_and_allows_immediate_cursor_when_proven() {
+        let uia_all = ControlPatterns {
+            has_value: true,
+            has_toggle: true,
+            has_selection: true,
+            has_selection_item: true,
+            has_range_value: true,
+            has_expand_collapse: true,
+            supports_keyboard: true,
+            is_editable: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_control_method(ControlKind::SingleLineText, &uia_all).primary_method, "uia_value_set");
+        assert_eq!(classify_control_method(ControlKind::MultilineText, &uia_all).primary_method, "uia_value_set");
+        assert_eq!(classify_control_method(ControlKind::DateInput, &uia_all).primary_method, "uia_date_value");
+        assert_eq!(classify_control_method(ControlKind::Dropdown, &uia_all).primary_method, "uia_selection_pattern");
+        assert_eq!(classify_control_method(ControlKind::Checkbox, &uia_all).primary_method, "uia_toggle_pattern");
+        assert_eq!(classify_control_method(ControlKind::RadioButton, &uia_all).primary_method, "uia_selection_item");
+        assert_eq!(classify_control_method(ControlKind::Slider, &uia_all).primary_method, "uia_range_value");
+        assert_eq!(classify_control_method(ControlKind::Combobox, &uia_all).primary_method, "uia_selection_pattern");
+        assert_eq!(classify_control_method(ControlKind::Autocomplete, &uia_all).primary_method, "uia_autocomplete");
+
+        // Immediate cursor allowed when proven fastest (e.g. canvas/custom widget)
+        let custom_canvas = ControlPatterns { cursor_is_proven_fastest: true, ..Default::default() };
+        assert_eq!(classify_control_method(ControlKind::CustomControl, &custom_canvas).primary_method, "calibrated_cursor");
+
+        // UIA -> Keyboard -> Cursor fallback when semantic patterns are absent
+        let kb_only = ControlPatterns { supports_keyboard: true, ..Default::default() };
+        assert_eq!(classify_control_method(ControlKind::SingleLineText, &kb_only).primary_method, "clipboard_keyboard");
+        let none = ControlPatterns::default();
+        assert_eq!(classify_control_method(ControlKind::SingleLineText, &none).primary_method, "calibrated_cursor");
     }
 }

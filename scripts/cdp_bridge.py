@@ -335,6 +335,10 @@ def run_cmd(req: dict) -> dict:
                     label: findLabel(el).slice(0, 100),
                     required: !!(el.required || el.getAttribute('aria-required') === 'true'),
                     disabled: !!el.disabled,
+                    read_only: !!el.readOnly,
+                    min: el.min !== undefined && el.min !== '' ? el.min : undefined,
+                    max: el.max !== undefined && el.max !== '' ? el.max : undefined,
+                    step: el.step !== undefined && el.step !== '' ? el.step : undefined,
                     value: (typeof el.value === 'string' ? el.value.slice(0, 160) : ''),
                     checked: (type === 'checkbox' || type === 'radio') ? !!el.checked : undefined,
                     below_fold: rect.top > window.innerHeight || rect.bottom < 0,
@@ -399,8 +403,22 @@ def run_cmd(req: dict) -> dict:
             const failedFields = [];
             let alreadyMatchedCount = 0;
             let succeededCount = 0;
-            for (let i = 0; i < items.length; i++) {{
-                const item = items[i];
+            let skippedDisabledCount = 0;
+            let skippedReadonlyCount = 0;
+            let textBatchCount = 0;
+            let specialControlsCount = 0;
+            const isTextItem = (it) => {{
+                const el = it.selector ? document.querySelector(it.selector) : null;
+                if (!el) return false;
+                const t = (el.type || el.tagName).toLowerCase();
+                return ['text', 'email', 'tel', 'url', 'search', 'password', 'number', 'textarea'].includes(t)
+                    && !el.getAttribute('aria-autocomplete') && el.getAttribute('role') !== 'combobox';
+            }};
+            const orderedItems = [
+                ...items.map((it, idx) => ({{it, idx}})).filter(x => isTextItem(x.it)),
+                ...items.map((it, idx) => ({{it, idx}})).filter(x => !isTextItem(x.it)),
+            ];
+            for (const {{it: item, idx: i}} of orderedItems) {{
                 const sel = item.selector || '';
                 const el = sel ? document.querySelector(sel) : null;
                 if (!el) {{
@@ -416,6 +434,10 @@ def run_cmd(req: dict) -> dict:
                             failed_fields: failedFields,
                             succeeded_count: 0,
                             already_matched_count: 0,
+                            skipped_disabled_count: skippedDisabledCount,
+                            skipped_readonly_count: skippedReadonlyCount,
+                            text_batch_count: textBatchCount,
+                            special_controls_count: specialControlsCount,
                             before_field_count: beforeCount,
                             after_field_count: beforeCount,
                             conditional_fields_added: 0,
@@ -425,8 +447,19 @@ def run_cmd(req: dict) -> dict:
                     }}
                     continue;
                 }}
+                if (el.disabled) {{
+                    skippedDisabledCount++;
+                    results.push({{selector: sel, ok: false, skipped: true, reason: 'disabled', verified: false}});
+                    continue;
+                }}
+                if (el.readOnly && el.tagName.toLowerCase() !== 'select') {{
+                    skippedReadonlyCount++;
+                    results.push({{selector: sel, ok: false, skipped: true, reason: 'read_only', verified: false}});
+                    continue;
+                }}
                 el.scrollIntoView({{block: 'center', behavior: 'instant'}});
                 const type = (el.type || el.tagName).toLowerCase();
+                if (isTextItem(item)) textBatchCount++; else specialControlsCount++;
                 let verified = false;
                 let actual = null;
                 let alreadyMatched = false;
@@ -457,6 +490,39 @@ def run_cmd(req: dict) -> dict:
                     }}
                     actual = !!el.checked;
                     verified = (actual === true);
+                }} else if (type === 'range') {{
+                    usedMethod = 'cdp_range_setter';
+                    const minV = el.min !== '' ? Number(el.min) : 0;
+                    const maxV = el.max !== '' ? Number(el.max) : 100;
+                    const wantNum = Math.max(minV, Math.min(maxV, Number(item.value)));
+                    if (Number(el.value) === wantNum) {{
+                        alreadyMatched = true;
+                        usedMethod = 'already_matched';
+                    }} else {{
+                        setNativeValue(el, String(wantNum));
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}
+                    actual = Number(el.value);
+                    verified = Math.abs(actual - wantNum) <= 0.01;
+                }} else if (el.getAttribute('aria-haspopup') === 'listbox' && el.tagName.toLowerCase() !== 'select' && el.tagName.toLowerCase() !== 'input') {{
+                    usedMethod = 'cdp_custom_dropdown';
+                    const want = String(item.value ?? '').trim().toLowerCase();
+                    el.click();
+                    await new Promise(r => setTimeout(r, 80));
+                    const opt = Array.from(document.querySelectorAll('[role="option"],li[data-value],.dropdown-item'))
+                        .find(n => (n.offsetParent !== null || n.getBoundingClientRect().height > 0)
+                            && ((n.innerText || n.textContent || '').trim().toLowerCase() === want
+                                || (n.innerText || n.textContent || '').trim().toLowerCase().includes(want)));
+                    if (opt) {{
+                        opt.click();
+                        await new Promise(r => setTimeout(r, 40));
+                        actual = (el.innerText || el.textContent || el.value || '').trim();
+                        verified = actual.toLowerCase().includes(want);
+                    }} else {{
+                        actual = '';
+                        verified = false;
+                    }}
                 }} else if (el.tagName.toLowerCase() === 'select') {{
                     const want = String(item.value ?? '').trim();
                     const opts = Array.from(el.options);
@@ -533,6 +599,10 @@ def run_cmd(req: dict) -> dict:
                 failed_fields: failedFields,
                 succeeded_count: succeededCount,
                 already_matched_count: alreadyMatchedCount,
+                skipped_disabled_count: skippedDisabledCount,
+                skipped_readonly_count: skippedReadonlyCount,
+                text_batch_count: textBatchCount,
+                special_controls_count: specialControlsCount,
                 before_field_count: beforeCount,
                 after_field_count: afterCount,
                 conditional_fields_added: Math.max(0, afterCount - beforeCount),
