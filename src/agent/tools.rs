@@ -123,6 +123,9 @@ Applications:
 - minimize_window {"title": ""} -> deterministically minimizes active (or matching) window & verifies IsIconic
 - restore_window {"title": ""} -> restores a maximized/minimized window & verifies
 - show_desktop {} -> minimizes all non-SkyDesk windows while keeping SkyDesk visible & topmost (NEVER press Win+D!)
+- set_timer {"duration": "5 minutes", "label": "Tea"} -> starts a real monotonic countdown timer (persisted, verified running, with expiration notification!)
+- pause_timer {"id": 1} | resume_timer {"id": 1} | cancel_timer {"id": 1} | get_timer_status {} -> controls & queries active timers
+- understand_app {"max_uia": 40} -> unified multi-source app understanding snapshot (app kind, hwnd, rect, DPI, UIA roles, CDP status, menu/dialog flags) WITHOUT sending screenshots!
 - delete_file {"path": "...", "permanent": false} -> moves a single named file/folder to the current user's Recycle Bin via SHFileOperationW (FOF_ALLOWUNDO) and verifies removal
 - query_recycle_bin {} -> queries the current interactive user's actual Recycle Bin item count and byte size (SHQueryRecycleBinW)
 - empty_recycle_bin {} -> empties the current interactive user's actual Recycle Bin (SHEmptyRecycleBinW) and verifies 0 items remain
@@ -580,45 +583,53 @@ pub fn execute_tool_with_opts(
             let button = if call.name == "right_click" { "right" } else { "left" };
             let count = if call.name == "double_click" { 2u8 } else { 1u8 };
             if let Some(label) = args.get("label").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                check_cancelled(cancel)?;
+                // Adaptive Navigation: try UIA semantic pattern FIRST (zero cursor offset!),
+                // then Win32 child control, then calibrated virtual-cursor click!
+                if let Ok(raw) = engine::uia_snapshot(45) {
+                    let needle = label.trim().to_lowercase();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let (Some(handle), Some(elems)) = (v.get("handle").and_then(|h| h.as_i64()), v.get("elements").and_then(|e| e.as_array())) {
+                            let pick = elems
+                                .iter()
+                                .find(|el| el.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.trim().to_lowercase() == needle))
+                                .or_else(|| elems.iter().find(|el| el.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.to_lowercase().contains(&needle))));
+                            if let Some(el) = pick {
+                                let enabled = el.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+                                let name = el.get("name").and_then(|n| n.as_str()).unwrap_or(label).to_string();
+                                if !enabled {
+                                    return Err(format!("Button “{name}” is disabled and cannot be clicked."));
+                                }
+                                if let Some(id) = el.get("id").and_then(|i| i.as_i64()) {
+                                    if crate::uia_worker::invoke_semantic(handle, id).is_ok() {
+                                        return Ok((format!("Clicked “{name}” via UI Automation (semantic, zero cursor offset)."), true, vec![]));
+                                    }
+                                    if let Some(bounds) = el.get("bounds").and_then(|b| b.as_array()) {
+                                        if bounds.len() == 4 {
+                                            let rect = [
+                                                bounds[0].as_i64().unwrap_or(0) as i32,
+                                                bounds[1].as_i64().unwrap_or(0) as i32,
+                                                bounds[2].as_i64().unwrap_or(0) as i32,
+                                                bounds[3].as_i64().unwrap_or(0) as i32,
+                                            ];
+                                            if let Ok((cx, cy)) = crate::coords::safe_rect_center(rect) {
+                                                return win::click_with_virtual_cursor(cx, cy, button, count, speed_px, true)
+                                                    .map(|msg| (format!("Clicked “{name}” via calibrated UIA bounds: {msg}"), true, vec![]));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 match win::find_control_by_name(label) {
                     Some((x, y, matched)) => {
                         check_cancelled(cancel)?;
                         win::click_with_virtual_cursor(x, y, button, count, speed_px, true)
                             .map(|msg| (format!("Clicked control “{matched}”: {msg}"), true, vec![]))
                     }
-                    None => {
-                        check_cancelled(cancel)?;
-                        let raw = engine::uia_snapshot(40)?;
-                        let needle = label.trim().to_lowercase();
-                        let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
-                        let found = parsed.as_ref().and_then(|v| {
-                            let handle = v.get("handle").and_then(|h| h.as_i64())?;
-                            let elems = v.get("elements").and_then(|e| e.as_array())?;
-                            let pick = elems
-                                .iter()
-                                .find(|el| {
-                                    el.get("name")
-                                        .and_then(|n| n.as_str())
-                                        .is_some_and(|n| n.trim().to_lowercase() == needle)
-                                })
-                                .or_else(|| {
-                                    elems.iter().find(|el| {
-                                        el.get("name")
-                                            .and_then(|n| n.as_str())
-                                            .is_some_and(|n| n.to_lowercase().contains(&needle))
-                                    })
-                                })?;
-                            let id = pick.get("id").and_then(|i| i.as_i64())?;
-                            let name = pick.get("name").and_then(|n| n.as_str()).unwrap_or(label).to_string();
-                            Some((handle, id, name))
-                        });
-                        if let Some((handle, id, matched)) = found {
-                            engine::uia_invoke(handle, id)
-                                .map(|_| (format!("Clicked “{matched}” via UI Automation."), true, vec![]))
-                        } else {
-                            Err(format!("Could not find visible control named “{label}” via Win32 or UI Automation."))
-                        }
-                    }
+                    None => Err(format!("Could not find visible control named “{label}” via UI Automation or Win32.")),
                 }
             } else if args.get("norm_x").is_some() || args.get("x").is_some() {
                 let (px, py) = resolve_point(args, "norm_x", "norm_y", "x", "y")?;
@@ -1494,6 +1505,53 @@ pub fn execute_tool_with_opts(
         "empty_recycle_bin" => {
             check_cancelled(cancel)?;
             info_tools::empty_recycle_bin().map(|(s, v)| (s, v, vec![]))
+        }
+        "set_timer" => {
+            let secs = args
+                .get("seconds")
+                .and_then(|v| v.as_u64())
+                .or_else(|| args.get("duration_secs").and_then(|v| v.as_u64()))
+                .or_else(|| args.get("duration").and_then(|v| v.as_str()).and_then(crate::timer::parse_duration_secs));
+            let Some(dur) = secs else {
+                return Err("set_timer requires a valid duration (e.g. `duration`: \"5 minutes\" or `seconds`: 300).".to_string());
+            };
+            let label = args.get("label").and_then(|v| v.as_str());
+            let rec = crate::timer::start_timer(dur, label)?;
+            let out = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+            Ok((out, rec.state == crate::timer::TimerState::Running, vec![]))
+        }
+        "pause_timer" => {
+            let id = args.get("id").and_then(|v| v.as_u64());
+            let rec = crate::timer::pause_timer(id)?;
+            let out = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+            Ok((out, rec.state == crate::timer::TimerState::Paused, vec![]))
+        }
+        "resume_timer" => {
+            let id = args.get("id").and_then(|v| v.as_u64());
+            let rec = crate::timer::resume_timer(id)?;
+            let out = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+            Ok((out, rec.state == crate::timer::TimerState::Running, vec![]))
+        }
+        "cancel_timer" => {
+            let id = args.get("id").and_then(|v| v.as_u64());
+            let rec = crate::timer::cancel_timer(id)?;
+            let out = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+            Ok((out, rec.state == crate::timer::TimerState::Cancelled, vec![]))
+        }
+        "get_timer_status" => {
+            let list = crate::timer::list_timers();
+            let out = serde_json::json!({
+                "active_count": list.len(),
+                "summary": crate::timer::status_summary(),
+                "timers": list,
+            }).to_string();
+            Ok((out, true, vec![]))
+        }
+        "understand_app" => {
+            let max_u = args.get("max_uia").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            let snap = crate::app_understanding::inspect_active_app(max_u);
+            let out = serde_json::to_string(&snap).map_err(|e| e.to_string())?;
+            Ok((out, snap.confidence >= 0.5, vec![]))
         }
         other => Err(format!("Unknown tool `{other}`.")),
     })();

@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 pub mod chess;
+pub mod timer;
 
 pub trait AppAdapter: Send + Sync {
     fn name(&self) -> &'static str;

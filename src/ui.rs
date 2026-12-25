@@ -4413,6 +4413,17 @@ impl eframe::App for SkyDeskApp {
         self.poll_screen_perception();
         self.poll_tts();
         self.poll_execution_events();
+        for note in crate::timer::drain_notifications() {
+            self.set_activity(ActivityKind::Success, note.clone());
+            self.set_hud_message(
+                note,
+                "Timer",
+                MessageSource::System,
+                MessagePriority::High,
+                Some(Duration::from_secs(12)),
+                true,
+            );
+        }
         self.poll_global_input(ctx);
         self.handle_composer_keys(ctx);
 

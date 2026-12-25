@@ -82,6 +82,8 @@ BLOCKING_TOOL_NAMES = {
     "uia_inspect_dropdown",
     "browser_list_accounts",
     "query_recycle_bin",
+    "get_timer_status",
+    "understand_app",
     "get_file_metadata",
     "get_current_time",
     "get_weather",
@@ -1135,6 +1137,43 @@ SKYDESK_TOOL_DECLARATIONS = [
             "properties": {"query": {"type": "STRING"}},
             "required": ["query"],
         },
+    },
+    {
+        "name": "set_timer",
+        "description": "Start a real monotonic countdown timer (persisted across restarts, deduplicated, with Windows expiration notification).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "duration": {"type": "STRING"},
+                "seconds": {"type": "INTEGER"},
+                "label": {"type": "STRING"},
+            },
+        },
+    },
+    {
+        "name": "pause_timer",
+        "description": "Pause a running SkyDesk countdown timer.",
+        "parameters": {"type": "OBJECT", "properties": {"id": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "resume_timer",
+        "description": "Resume a paused SkyDesk countdown timer.",
+        "parameters": {"type": "OBJECT", "properties": {"id": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "cancel_timer",
+        "description": "Cancel an active SkyDesk countdown timer.",
+        "parameters": {"type": "OBJECT", "properties": {"id": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "get_timer_status",
+        "description": "Check remaining time and state of all active SkyDesk timers.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "understand_app",
+        "description": "Build a unified multi-source understanding snapshot of the active application (app kind, HWND, rect, monitor/DPI, UIA roles & controls, menu/dialog flags, CDP status) without sending screenshots.",
+        "parameters": {"type": "OBJECT", "properties": {"max_uia": {"type": "INTEGER"}}},
     },
 ]
 

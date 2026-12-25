@@ -24,6 +24,7 @@ pub enum Action {
     Screenshot,
     InspectScreen(String),
     ShowDesktop,
+    Timer(String),
     Time,
     Note(String),
     ShowText(String),
@@ -90,6 +91,7 @@ impl Action {
             Action::Screenshot => "Take a screenshot".to_string(),
             Action::InspectScreen(_) => "Inspect the screen".to_string(),
             Action::ShowDesktop => "Show desktop".to_string(),
+            Action::Timer(s) => format!("Timer: {}", short(s, 28)),
             Action::Time => "Tell the time".to_string(),
             Action::Note(n) => format!("Save note “{}”", short(n, 28)),
             Action::ShowText(s) => format!("Show “{}”", short(s, 28)),
@@ -378,6 +380,9 @@ pub fn parse(raw: &str) -> Action {
     }
     if matches!(low, "show desktop" | "minimize all" | "minimize all windows") {
         return Action::ShowDesktop;
+    }
+    if low.contains("timer") || low.contains("countdown") {
+        return Action::Timer(raw.trim().to_string());
     }
 
     // Click.
@@ -981,6 +986,26 @@ pub fn execute(action: &Action, cursor_speed: &str, log: &mut dyn FnMut(String))
         Action::ShowDesktop => {
             log("Showing desktop while preserving SkyDesk".to_string());
             win::show_desktop_preserving_skydesk().map(|(msg, _)| msg)
+        }
+        Action::Timer(raw) => {
+            let low = raw.to_lowercase();
+            if low.contains("cancel") || low.contains("stop") {
+                let rec = crate::timer::cancel_timer(None)?;
+                Ok(format!("Cancelled timer “{}”.", rec.label))
+            } else if low.contains("pause") {
+                let rec = crate::timer::pause_timer(None)?;
+                Ok(format!("Paused timer “{}” with {} remaining.", rec.label, crate::timer::format_duration(rec.remaining_secs)))
+            } else if low.contains("resume") {
+                let rec = crate::timer::resume_timer(None)?;
+                Ok(format!("Resumed timer “{}” ({} remaining).", rec.label, crate::timer::format_duration(rec.remaining_secs)))
+            } else if low.contains("how much") || low.contains("remaining") || low.contains("status") || low.contains("left") {
+                Ok(crate::timer::status_summary())
+            } else if let Some(secs) = crate::timer::parse_duration_secs(&raw) {
+                let rec = crate::timer::start_timer(secs, None)?;
+                Ok(format!("Started timer for {} (id #{} — verified running).", crate::timer::format_duration(rec.total_secs), rec.id))
+            } else {
+                Err("How long should I set the timer for? (e.g. 'set a timer for 5 minutes' or '30 seconds'.)".to_string())
+            }
         }
         Action::Click { button, count, at } => {
             if let Some((x, y)) = at {

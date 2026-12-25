@@ -77,6 +77,7 @@ pub fn route(raw: &str) -> RouteResult {
         Action::Volume(_)
         | Action::Screenshot
         | Action::ShowDesktop
+        | Action::Timer(_)
         | Action::Time
         | Action::Note(_)
         | Action::ClearNotes

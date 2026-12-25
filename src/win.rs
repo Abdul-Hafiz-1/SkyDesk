@@ -1394,9 +1394,13 @@ mod imp {
         }
         crate::cursor_overlay::send(crate::cursor_overlay::CursorCmd::Click { x, y });
         crate::input_monitor::mark_self_input();
+        send_mouse_abs_input(x, y, MOUSEEVENTF_MOVE);
         unsafe {
             SetCursorPos(x, y);
         }
+        thread::sleep(Duration::from_millis(16));
+        let actual = cursor_pos();
+        let cal = crate::coords::record_calibration("virtual_click", "virtual_cursor", (0, 0), None, (x, y), actual);
         let res = click(button, count)?;
         if restore_physical {
             crate::input_monitor::mark_self_input();
@@ -1404,7 +1408,11 @@ mod imp {
                 SetCursorPos(orig_x, orig_y);
             }
         }
-        Ok(res)
+        if cal.verified {
+            Ok(res)
+        } else {
+            Ok(format!("{res} (cursor drift {:.1}px: intended {x},{y}, actual {},{})", cal.error_px, actual.0, actual.1))
+        }
     }
 
     fn window_title(hwnd: Hwnd) -> String {

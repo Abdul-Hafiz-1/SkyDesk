@@ -369,23 +369,40 @@ pub fn monitor_work_area_for_hmon(hmon: *mut std::ffi::c_void) -> Option<[i32; 4
 }
 
 #[cfg(windows)]
+fn monitor_dpi_scale(hmon: *mut std::ffi::c_void) -> f32 {
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(hmon: *mut std::ffi::c_void, dpi_type: i32, dx: *mut u32, dy: *mut u32) -> i32;
+    }
+    let mut dx: u32 = 0;
+    let mut dy: u32 = 0;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+    let hr = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+    if hr == 0 && (72..=480).contains(&dx) {
+        dx as f32 / 96.0
+    } else {
+        crate::win::dpi_scale()
+    }
+}
+
+#[cfg(windows)]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
-    for (_h, info) in win_mon::enum_all() {
+    for (h, info) in win_mon::enum_all() {
         let w = (info.rc_monitor.right - info.rc_monitor.left).max(0);
-        let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0);
-        if w > 0 && h > 0 {
+        let h_px = (info.rc_monitor.bottom - info.rc_monitor.top).max(0);
+        if w > 0 && h_px > 0 {
             let end = info.sz_device.iter().position(|&c| c == 0).unwrap_or(info.sz_device.len());
             let dev = String::from_utf16_lossy(&info.sz_device[..end]);
             let primary = (info.dw_flags & 1) != 0;
             monitors.push(MonitorInfo {
                 index: monitors.len(),
-                name: if primary { format!("Primary ({dev} {w}×{h})") } else { format!("Monitor {} ({dev} {w}×{h})", monitors.len() + 1) },
+                name: if primary { format!("Primary ({dev} {w}×{h_px})") } else { format!("Monitor {} ({dev} {w}×{h_px})", monitors.len() + 1) },
                 x: info.rc_monitor.left,
                 y: info.rc_monitor.top,
                 width: w,
-                height: h,
-                dpi_scale: crate::win::dpi_scale(),
+                height: h_px,
+                dpi_scale: monitor_dpi_scale(h as *mut std::ffi::c_void),
                 primary,
             });
         }
