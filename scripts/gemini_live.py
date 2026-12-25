@@ -93,6 +93,12 @@ BLOCKING_TOOL_NAMES = {
     "application_search",
     "application_resolve",
     "application_list_running",
+    "list_windows",
+    "inspect_window",
+    "get_window_state",
+    "get_window_bounds",
+    "lookup_procedure",
+    "research_procedure",
 }
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
@@ -340,27 +346,77 @@ SKYDESK_TOOL_DECLARATIONS = [
         },
     },
     {
+        "name": "list_windows",
+        "description": "List all top-level windows with hwnd, pid, exe, title, state (minimized/normal/maximized/hidden), and owner_hwnd.",
+        "parameters": {"type": "OBJECT", "properties": {"include_hidden": {"type": "BOOLEAN"}}},
+    },
+    {
+        "name": "inspect_window",
+        "description": "Inspect authoritative Win32 state (minimized/normal/maximized/hidden/occluded/not_responding/destroyed), bounds, normal placement, DPI, and foreground status of a specific window.",
+        "parameters": {"type": "OBJECT", "properties": {"hwnd": {"type": "INTEGER"}, "title": {"type": "STRING"}, "exe": {"type": "STRING"}, "pid": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "focus_window",
+        "description": "Restore if minimized while preserving prior normal/maximized placement, activate the exact HWND, and honestly verify foreground status.",
+        "parameters": {"type": "OBJECT", "properties": {"hwnd": {"type": "INTEGER"}, "title": {"type": "STRING"}, "exe": {"type": "STRING"}, "pid": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "get_window_state",
+        "description": "Return authoritative Win32 window state for the exact matching HWND/title/exe/pid.",
+        "parameters": {"type": "OBJECT", "properties": {"hwnd": {"type": "INTEGER"}, "title": {"type": "STRING"}, "exe": {"type": "STRING"}, "pid": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "get_window_bounds",
+        "description": "Return exact Win32 window bounds, normal placement rect, width, height, DPI, and monitor index.",
+        "parameters": {"type": "OBJECT", "properties": {"hwnd": {"type": "INTEGER"}, "title": {"type": "STRING"}, "exe": {"type": "STRING"}, "pid": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "wait_for_window",
+        "description": "Poll deterministically until a matching window appears or timeout_ms expires.",
+        "parameters": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}, "exe": {"type": "STRING"}, "pid": {"type": "INTEGER"}, "timeout_ms": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "close_window",
+        "description": "Safely close the matching window via WM_CLOSE and verify it closed.",
+        "parameters": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}, "confirm_close_all": {"type": "BOOLEAN"}}},
+    },
+    {
+        "name": "lookup_procedure",
+        "description": "Check SkyDesk's verified procedural knowledge cache for an app feature before searching the web.",
+        "parameters": {"type": "OBJECT", "properties": {"app": {"type": "STRING"}, "version": {"type": "STRING"}, "query": {"type": "STRING"}}, "required": ["app", "query"]},
+    },
+    {
+        "name": "research_procedure",
+        "description": "Quick targeted zero-cost web research (preferring official docs/GitHub) to extract concise actionable steps for an unfamiliar app workflow or after a failed attempt. Validate steps against the live screen before executing!",
+        "parameters": {"type": "OBJECT", "properties": {"app": {"type": "STRING"}, "version": {"type": "STRING"}, "goal": {"type": "STRING"}}, "required": ["goal"]},
+    },
+    {
+        "name": "save_procedure",
+        "description": "Persist a reusable procedural recipe ONLY after verifying it succeeded on the live UI.",
+        "parameters": {"type": "OBJECT", "properties": {"app": {"type": "STRING"}, "version": {"type": "STRING"}, "feature": {"type": "STRING"}, "initial_state": {"type": "STRING"}, "steps": {"type": "ARRAY", "items": {"type": "STRING"}}, "verification_method": {"type": "STRING"}, "source_url": {"type": "STRING"}, "verified": {"type": "BOOLEAN"}}, "required": ["app", "feature", "steps", "verified"]},
+    },
+    {
         "name": "maximize_window",
-        "description": "Deterministically maximize the active window (or a window matching `title`) via Win32 ShowWindow(SW_MAXIMIZE) and verify IsZoomed. ALWAYS use this instead of pressing hotkeys or guessing the maximize button!",
+        "description": "Deterministically maximize the target window (restoring first if minimized!) via Win32 ShowWindowAsync(SW_MAXIMIZE) and verify IsZoomed & usable bounds. ALWAYS use this instead of hotkeys!",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+            "properties": {"hwnd": {"type": "INTEGER"}, "pid": {"type": "INTEGER"}, "exe": {"type": "STRING"}, "title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
         },
     },
     {
         "name": "minimize_window",
-        "description": "Deterministically minimize the active window (or a window matching `title`) via Win32 ShowWindow(SW_MINIMIZE) and verify IsIconic.",
+        "description": "Deterministically minimize the target window via Win32 ShowWindowAsync(SW_MINIMIZE) and verify IsIconic.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+            "properties": {"hwnd": {"type": "INTEGER"}, "pid": {"type": "INTEGER"}, "exe": {"type": "STRING"}, "title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
         },
     },
     {
         "name": "restore_window",
-        "description": "Deterministically restore a maximized or minimized window via Win32 ShowWindow(SW_RESTORE).",
+        "description": "Deterministically restore a minimized/maximized window via Win32 ShowWindowAsync(SW_RESTORE), preserving prior placement and honestly distinguishing foreground refusal from restoration.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}},
+            "properties": {"hwnd": {"type": "INTEGER"}, "pid": {"type": "INTEGER"}, "exe": {"type": "STRING"}, "title": {"type": "STRING", "description": "Optional partial window title; omit for current active window"}, "require_foreground": {"type": "BOOLEAN"}, "show_hidden": {"type": "BOOLEAN"}},
         },
     },
     {

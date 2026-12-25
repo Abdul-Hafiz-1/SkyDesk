@@ -145,10 +145,17 @@ impl ExecutionStage {
                 | "application_resolve"
                 | "application_search"
                 | "application_list_running"
+                | "list_windows"
+                | "inspect_window"
+                | "get_window_state"
+                | "get_window_bounds"
+                | "lookup_procedure"
                 | "timer_list"
                 | "verify_screen_change"
         ) {
             Self::Observing
+        } else if low == "research_procedure" {
+            Self::Thinking
         } else if matches!(
             low.as_str(),
             "scroll"
@@ -164,6 +171,9 @@ impl ExecutionStage {
                 | "open_folder"
                 | "switch_application"
                 | "application_activate"
+                | "restore_window"
+                | "focus_window"
+                | "maximize_window"
                 | "show_desktop"
         ) {
             Self::Navigating
@@ -171,6 +181,29 @@ impl ExecutionStage {
             Self::Waiting
         } else {
             Self::Working
+        }
+    }
+
+    /// Crisp real-time pill subtitle for an actual running tool call.
+    pub fn detail_for_tool(tool_name: &str) -> String {
+        match tool_name {
+            "restore_window" | "focus_window" => "Restoring window…".into(),
+            "maximize_window" => "Maximizing window…".into(),
+            "minimize_window" => "Minimizing window…".into(),
+            "close_window" | "close_application" => "Closing window…".into(),
+            "wait_for_window" => "Waiting for window…".into(),
+            "list_windows" | "inspect_window" | "get_window_state" | "get_window_bounds" | "understand_app" => {
+                "Inspecting application…".into()
+            }
+            "lookup_procedure" => "Checking saved procedure…".into(),
+            "research_procedure" => "Researching procedure…".into(),
+            "save_procedure" => "Saving verified procedure…".into(),
+            "uia_act_in_context" | "uia_find_and_reveal" | "uia_scroll_container" | "scroll_to_element" | "scroll" => {
+                "Navigating application…".into()
+            }
+            "capture_screen" | "uia_inspect_hierarchy" | "uia_snapshot" => "Inspecting screen…".into(),
+            "verify_screen_change" => "Verifying result…".into(),
+            other => format!("Running {other}…"),
         }
     }
 

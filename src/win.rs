@@ -1525,11 +1525,624 @@ mod imp {
         Ok(take)
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WINDOWPLACEMENT {
+        length: u32,
+        flags: u32,
+        show_cmd: u32,
+        pt_min_position: POINT,
+        pt_max_position: POINT,
+        rc_normal_position: RECT,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn PostMessageW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> i32;
         fn IsZoomed(hwnd: Hwnd) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
+        fn GetWindowPlacement(hwnd: Hwnd, wp: *mut WINDOWPLACEMENT) -> i32;
+        fn IsHungAppWindow(hwnd: Hwnd) -> i32;
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    pub struct WindowMatchQuery {
+        pub hwnd: Option<isize>,
+        pub pid: Option<u32>,
+        pub exe: Option<String>,
+        pub title: Option<String>,
+        #[serde(default)]
+        pub include_hidden: bool,
+    }
+
+    #[derive(Debug, Clone, Default, serde::Serialize)]
+    pub struct WindowActionReport {
+        pub ok: bool,
+        pub verified: bool,
+        /// Structured status:
+        /// `restored_and_verified`, `already_restored`, `restored_foreground_refused`,
+        /// `maximized_and_verified`, `already_maximized`, `minimized_and_verified`,
+        /// `already_minimized`, `focused_and_verified`, `foreground_refused`,
+        /// `inspected`, `found`, `window_not_found`, `invalid_hwnd`, `hidden`,
+        /// `not_responding`, `timed_out`, `dispatched_unverified`.
+        pub status: String,
+        pub message: String,
+        pub hwnd: isize,
+        pub pid: u32,
+        pub exe_stem: String,
+        pub title: String,
+        /// Detailed state: `minimized`, `normal`, `maximized`, `hidden`, `occluded`, `not_responding`, `destroyed`.
+        pub state: String,
+        pub visible: bool,
+        pub iconic: bool,
+        pub zoomed: bool,
+        pub hung: bool,
+        pub occluded: bool,
+        pub foreground_active: bool,
+        pub bounds: [i32; 4],
+        pub normal_bounds: [i32; 4],
+        pub width: i32,
+        pub height: i32,
+        pub monitor_index: usize,
+        pub dpi: u32,
+        pub show_cmd: u32,
+        pub owner_hwnd: isize,
+        pub elapsed_ms: u64,
+    }
+
+    fn is_occluded_by_other(hwnd: Hwnd, rect: [i32; 4]) -> bool {
+        if unsafe { IsIconic(hwnd) } != 0 || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return false;
+        }
+        let w = rect[2] - rect[0];
+        let h = rect[3] - rect[1];
+        if w < 40 || h < 40 {
+            return false;
+        }
+        let cx = rect[0] + w / 2;
+        let cy = rect[1] + h / 2;
+        let samples = [
+            (cx, cy),
+            (rect[0] + w / 4, rect[1] + h / 4),
+            (rect[2] - w / 4, rect[1] + h / 4),
+        ];
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == hwnd {
+            return false;
+        }
+        let mut covered = 0usize;
+        for (sx, sy) in samples {
+            if let Some(_other) = is_point_occluded(sx, sy, hwnd as isize) {
+                covered += 1;
+            }
+        }
+        covered >= 2
+    }
+
+    fn read_placement(hwnd: Hwnd) -> (u32, [i32; 4]) {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0 {
+            (
+                wp.show_cmd,
+                [
+                    wp.rc_normal_position.left,
+                    wp.rc_normal_position.top,
+                    wp.rc_normal_position.right,
+                    wp.rc_normal_position.bottom,
+                ],
+            )
+        } else {
+            (0, [0, 0, 0, 0])
+        }
+    }
+
+    fn build_window_report(hwnd: Hwnd, status: &str, message: String, ok: bool, verified: bool, started: std::time::Instant) -> WindowActionReport {
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return WindowActionReport {
+                ok: false,
+                verified: false,
+                status: "invalid_hwnd".to_string(),
+                message,
+                hwnd: hwnd as isize,
+                state: "destroyed".to_string(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+        let (pid, exe_path) = process_exe_path_and_pid(hwnd);
+        let exe_stem = if exe_path.is_empty() {
+            String::new()
+        } else {
+            std::path::Path::new(&exe_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let title = window_title(hwnd);
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        let iconic = unsafe { IsIconic(hwnd) } != 0;
+        let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+        let hung = unsafe { IsHungAppWindow(hwnd) } != 0;
+        let fg_active = unsafe { GetForegroundWindow() } == hwnd;
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        let bounds = [r.left, r.top, r.right, r.bottom];
+        let (show_cmd, normal_bounds) = read_placement(hwnd);
+        const GW_OWNER: u32 = 4;
+        let owner_hwnd = unsafe { GetWindow(hwnd, GW_OWNER) } as isize;
+        let occluded = visible && !iconic && is_occluded_by_other(hwnd, bounds);
+        let state = if hung {
+            "not_responding"
+        } else if !visible {
+            "hidden"
+        } else if iconic {
+            "minimized"
+        } else if zoomed {
+            "maximized"
+        } else if occluded {
+            "occluded"
+        } else {
+            "normal"
+        };
+        let (mon_idx, _) = monitor_work_area_for_window(hwnd, None);
+        let dpi = {
+            let d = unsafe { GetDpiForWindow(hwnd) };
+            if (72..=480).contains(&d) { d } else { 96 }
+        };
+        WindowActionReport {
+            ok,
+            verified,
+            status: status.to_string(),
+            message,
+            hwnd: hwnd as isize,
+            pid,
+            exe_stem,
+            title,
+            state: state.to_string(),
+            visible,
+            iconic,
+            zoomed,
+            hung,
+            occluded,
+            foreground_active: fg_active,
+            bounds,
+            normal_bounds,
+            width: (bounds[2] - bounds[0]).max(0),
+            height: (bounds[3] - bounds[1]).max(0),
+            monitor_index: mon_idx,
+            dpi,
+            show_cmd,
+            owner_hwnd,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Safely attempts foreground activation without sticking TOPMOST or crashing if Windows
+    /// blocks focus stealing. Returns true ONLY when `GetForegroundWindow() == hwnd`.
+    fn try_activate_hwnd(hwnd: Hwnd) -> bool {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        unsafe {
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+        }
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        // Cooperative thread-input attach while Windows decides focus transfer (detached immediately!).
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_tid = if !fg.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) }
+        } else {
+            0
+        };
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && unsafe { AttachThreadInput(cur_tid, fg_tid, 1) } != 0;
+        unsafe {
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+        }
+        if attached {
+            unsafe { AttachThreadInput(cur_tid, fg_tid, 0) };
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        while std::time::Instant::now() < deadline {
+            if unsafe { GetForegroundWindow() } == hwnd {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
+    /// Enumerates ALL top-level windows (including minimized and optionally hidden windows)
+    /// excluding SkyDesk's own overlay windows.
+    pub fn enumerate_top_level_windows(include_hidden: bool) -> Vec<(Hwnd, u32, String, String, bool, bool, bool, isize)> {
+        struct Ctx {
+            include_hidden: bool,
+            rows: Vec<(Hwnd, u32, String, String, bool, bool, bool, isize)>,
+        }
+        extern "system" fn cb(hwnd: Hwnd, lp: isize) -> i32 {
+            let ctx = unsafe { &mut *(lp as *mut Ctx) };
+            let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            if !visible && !ctx.include_hidden {
+                return 1;
+            }
+            if is_skydesk_owned_hwnd(hwnd) {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() && !ctx.include_hidden {
+                return 1;
+            }
+            if is_tool_window(hwnd) {
+                return 1;
+            }
+            let (pid, exe_path) = process_exe_path_and_pid(hwnd);
+            let exe_stem = if exe_path.is_empty() {
+                String::new()
+            } else {
+                std::path::Path::new(&exe_path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default()
+            };
+            let iconic = unsafe { IsIconic(hwnd) } != 0;
+            let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+            const GW_OWNER: u32 = 4;
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) } as isize;
+            ctx.rows.push((hwnd, pid, title, exe_stem, visible, iconic, zoomed, owner));
+            1
+        }
+        let mut ctx = Ctx {
+            include_hidden,
+            rows: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(cb, &mut ctx as *mut Ctx as isize);
+        }
+        ctx.rows
+    }
+
+    /// Resolves the exact intended top-level HWND using title, PID, exe name, HWND,
+    /// owner relationship, visibility, and state (never selects an arbitrary window!).
+    pub fn resolve_window_exact(q: &WindowMatchQuery) -> Result<Hwnd, WindowActionReport> {
+        let started = std::time::Instant::now();
+        if let Some(hraw) = q.hwnd {
+            let h = hraw as Hwnd;
+            if h.is_null() || unsafe { IsWindow(h) } == 0 {
+                return Err(WindowActionReport {
+                    ok: false,
+                    verified: false,
+                    status: "invalid_hwnd".to_string(),
+                    message: format!("HWND {hraw} is invalid or destroyed."),
+                    hwnd: hraw,
+                    state: "destroyed".to_string(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+            }
+            return Ok(h);
+        }
+        let title_q = q.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
+        let exe_q = q.exe.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase().trim_end_matches(".exe").to_string());
+
+        // When no selector is provided, prefer current foreground non-SkyDesk window.
+        if q.pid.is_none() && title_q.is_none() && exe_q.is_none() {
+            if let Some((fg, _)) = resolve_target_window(None) {
+                return Ok(fg);
+            }
+            return Err(WindowActionReport {
+                ok: false,
+                verified: false,
+                status: "window_not_found".to_string(),
+                message: "No target window found.".to_string(),
+                state: "destroyed".to_string(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
+        }
+
+        let mut best: Option<(i32, Hwnd)> = None;
+        let exe_tokens = exe_q.as_deref().map(canonical_app_tokens).unwrap_or_default();
+        let title_tokens = title_q.as_deref().map(canonical_app_tokens).unwrap_or_default();
+
+        for (hwnd, pid, title, exe_stem, visible, iconic, _zoomed, owner) in enumerate_top_level_windows(q.include_hidden) {
+            let t_low = title.to_lowercase();
+            let mut score: i32 = 0;
+
+            if let Some(want_pid) = q.pid {
+                if pid != want_pid {
+                    continue;
+                }
+                score += 60;
+            }
+            if let Some(want_exe) = exe_q.as_deref() {
+                if exe_stem == want_exe || exe_tokens.iter().any(|tk| exe_stem == *tk) {
+                    score += 80;
+                } else if exe_stem.contains(want_exe) || exe_tokens.iter().any(|tk| exe_stem.contains(tk)) {
+                    score += 45;
+                } else {
+                    continue;
+                }
+            }
+            if let Some(want_title) = title_q.as_deref() {
+                if t_low == want_title {
+                    score += 120;
+                } else if t_low.contains(want_title) || title_tokens.iter().any(|tk| t_low.contains(tk)) {
+                    score += 70;
+                } else if q.exe.is_none() && q.pid.is_none() && (exe_stem == want_title || exe_tokens.iter().any(|tk| exe_stem == *tk)) {
+                    score += 65;
+                } else {
+                    continue;
+                }
+            }
+            // Prefer primary unowned visible windows with non-empty titles over hidden/owned helpers.
+            if owner == 0 {
+                score += 20;
+            }
+            if !title.is_empty() {
+                score += 15;
+            }
+            if visible {
+                score += 18;
+            }
+            if !iconic {
+                score += 4;
+            }
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, hwnd));
+            }
+        }
+        match best {
+            Some((_, h)) => Ok(h),
+            None => Err(WindowActionReport {
+                ok: false,
+                verified: false,
+                status: "window_not_found".to_string(),
+                message: format!(
+                    "No matching window found (title={:?}, exe={:?}, pid={:?}).",
+                    q.title, q.exe, q.pid
+                ),
+                state: "destroyed".to_string(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn inspect_window_state(hwnd_raw: isize) -> WindowActionReport {
+        let started = std::time::Instant::now();
+        let hwnd = hwnd_raw as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return build_window_report(hwnd, "invalid_hwnd", format!("HWND {hwnd_raw} does not exist."), false, false, started);
+        }
+        let rep = build_window_report(hwnd, "inspected", String::new(), true, true, started);
+        WindowActionReport {
+            message: format!(
+                "Window “{}” (hwnd={}, pid={}, state={}, bounds={:?}, fg={})",
+                rep.title, rep.hwnd, rep.pid, rep.state, rep.bounds, rep.foreground_active
+            ),
+            ..rep
+        }
+    }
+
+    /// Authoritative `RESTORE_AND_ACTIVATE_WINDOW(hwnd)`:
+    /// - Validates HWND still exists.
+    /// - Inspects hidden/minimized/maximized/normal/hung state.
+    /// - If minimized: calls `ShowWindowAsync(SW_RESTORE)` and waits until `!IsIconic`.
+    /// - Preserves prior normal/maximized placement (never centers or resizes!).
+    /// - Attempts foreground activation and HONESTLY distinguishes foreground refusal from restoration!
+    /// - Refreshes bounds and notifies `desktop_state` so UIA/screen observers stay synchronized.
+    pub fn restore_and_activate_window(hwnd_raw: isize, require_foreground: bool, show_hidden: bool) -> WindowActionReport {
+        let started = std::time::Instant::now();
+        let hwnd = hwnd_raw as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return build_window_report(hwnd, "invalid_hwnd", format!("HWND {hwnd_raw} is invalid or destroyed."), false, false, started);
+        }
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+        let was_visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        let was_iconic = unsafe { IsIconic(hwnd) } != 0;
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return build_window_report(hwnd, "not_responding", "Window is not responding.".to_string(), false, false, started);
+        }
+        if !was_visible {
+            if !show_hidden {
+                return build_window_report(
+                    hwnd,
+                    "hidden",
+                    "Window is hidden (not minimized). Pass show_hidden=true only if revealing it is intentional.".to_string(),
+                    false,
+                    true,
+                    started,
+                );
+            }
+            unsafe { ShowWindowAsync(hwnd, SW_SHOW) };
+            let vis_deadline = std::time::Instant::now() + Duration::from_millis(600);
+            while std::time::Instant::now() < vis_deadline {
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        if was_iconic {
+            unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            let deadline = std::time::Instant::now() + Duration::from_millis(900);
+            let mut restored = false;
+            while std::time::Instant::now() < deadline {
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return build_window_report(hwnd, "invalid_hwnd", "Window closed during restoration.".to_string(), false, false, started);
+                }
+                if unsafe { IsIconic(hwnd) } == 0 {
+                    restored = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !restored {
+                return build_window_report(hwnd, "timed_out", "Timed out waiting for minimized window to restore.".to_string(), false, false, started);
+            }
+        }
+        let fg_ok = try_activate_hwnd(hwnd);
+        let _ = crate::desktop_state::notify_change("window_restored", false);
+        let (status, ok, msg) = if was_iconic {
+            if fg_ok || !require_foreground {
+                (
+                    if fg_ok { "restored_and_verified" } else { "restored_foreground_refused" },
+                    true,
+                    if fg_ok {
+                        "Restored minimized window and verified active.".to_string()
+                    } else {
+                        "Restored minimized window (verified not iconic), but Windows blocked foreground activation.".to_string()
+                    },
+                )
+            } else {
+                (
+                    "restored_foreground_refused",
+                    true,
+                    "Restored minimized window (verified not iconic), but foreground activation was refused by Windows.".to_string(),
+                )
+            }
+        } else if fg_ok {
+            ("already_restored", true, "Window was already restored and is now active.".to_string())
+        } else {
+            ("foreground_refused", !require_foreground, "Window is already restored, but Windows blocked foreground activation.".to_string())
+        };
+        build_window_report(hwnd, status, msg, ok, true, started)
+    }
+
+    /// Authoritative `MAXIMIZE_WINDOW(hwnd)`:
+    /// - Restores first if minimized (`ShowWindowAsync(SW_RESTORE)` + waits until `!IsIconic`).
+    /// - Calls `ShowWindowAsync(SW_MAXIMIZE)` and verifies `IsZoomed` + usable bounds.
+    /// - Returns verified no-op `already_maximized` when already maximized.
+    pub fn maximize_window_exact(hwnd_raw: isize) -> WindowActionReport {
+        let started = std::time::Instant::now();
+        let hwnd = hwnd_raw as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return build_window_report(hwnd, "invalid_hwnd", format!("HWND {hwnd_raw} is invalid or destroyed."), false, false, started);
+        }
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return build_window_report(hwnd, "not_responding", "Window is not responding.".to_string(), false, false, started);
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return build_window_report(hwnd, "hidden", "Window is hidden; cannot maximize safely without showing it first.".to_string(), false, true, started);
+        }
+        if unsafe { IsIconic(hwnd) } == 0 && unsafe { IsZoomed(hwnd) } != 0 {
+            let _ = try_activate_hwnd(hwnd);
+            return build_window_report(hwnd, "already_maximized", "Window is already maximized (verified).".to_string(), true, true, started);
+        }
+        const SW_RESTORE: i32 = 9;
+        const SW_MAXIMIZE: i32 = 3;
+        if unsafe { IsIconic(hwnd) } != 0 {
+            unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            let r_deadline = std::time::Instant::now() + Duration::from_millis(900);
+            while std::time::Instant::now() < r_deadline {
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return build_window_report(hwnd, "invalid_hwnd", "Window closed while restoring before maximize.".to_string(), false, false, started);
+                }
+                if unsafe { IsIconic(hwnd) } == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) };
+        let deadline = std::time::Instant::now() + Duration::from_millis(900);
+        let mut verified = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return build_window_report(hwnd, "invalid_hwnd", "Window closed while maximizing.".to_string(), false, false, started);
+            }
+            if unsafe { IsIconic(hwnd) } == 0 && unsafe { IsZoomed(hwnd) } != 0 {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut r) };
+                if (r.right - r.left) > 200 && (r.bottom - r.top) > 150 {
+                    verified = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let fg_ok = try_activate_hwnd(hwnd);
+        let _ = crate::desktop_state::notify_change("window_maximized", false);
+        if verified {
+            let msg = if fg_ok {
+                "Maximized window and verified active.".to_string()
+            } else {
+                "Maximized window (verified zoomed), though Windows blocked foreground activation.".to_string()
+            };
+            build_window_report(hwnd, "maximized_and_verified", msg, true, true, started)
+        } else {
+            build_window_report(hwnd, "dispatched_unverified", "Sent SW_MAXIMIZE, but zoomed state was not confirmed.".to_string(), false, false, started)
+        }
+    }
+
+    pub fn minimize_window_exact(hwnd_raw: isize) -> WindowActionReport {
+        let started = std::time::Instant::now();
+        let hwnd = hwnd_raw as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return build_window_report(hwnd, "invalid_hwnd", format!("HWND {hwnd_raw} is invalid or destroyed."), false, false, started);
+        }
+        if unsafe { IsIconic(hwnd) } != 0 {
+            return build_window_report(hwnd, "already_minimized", "Window is already minimized (verified).".to_string(), true, true, started);
+        }
+        const SW_MINIMIZE: i32 = 6;
+        unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+        let deadline = std::time::Instant::now() + Duration::from_millis(700);
+        while std::time::Instant::now() < deadline {
+            if unsafe { IsIconic(hwnd) } != 0 {
+                let _ = crate::desktop_state::notify_change("window_minimized", false);
+                return build_window_report(hwnd, "minimized_and_verified", "Minimized window (verified iconic).".to_string(), true, true, started);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        build_window_report(hwnd, "timed_out", "Sent SW_MINIMIZE, but iconic state was not confirmed.".to_string(), false, false, started)
+    }
+
+    pub fn focus_window_exact(hwnd_raw: isize) -> WindowActionReport {
+        restore_and_activate_window(hwnd_raw, true, false)
+    }
+
+    pub fn get_window_bounds_exact(hwnd_raw: isize) -> WindowActionReport {
+        inspect_window_state(hwnd_raw)
+    }
+
+    pub fn wait_for_window_match(q: &WindowMatchQuery, timeout_ms: u64) -> WindowActionReport {
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(timeout_ms.clamp(100, 15_000));
+        let deadline = started + limit;
+        loop {
+            if let Ok(hwnd) = resolve_window_exact(q) {
+                return build_window_report(hwnd, "found", "Window found.".to_string(), true, true, started);
+            }
+            if std::time::Instant::now() >= deadline {
+                return WindowActionReport {
+                    ok: false,
+                    verified: false,
+                    status: "timed_out".to_string(),
+                    message: format!("Timed out after {}ms waiting for window {:?}/{:?}.", limit.as_millis(), q.title, q.exe),
+                    state: "destroyed".to_string(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                };
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn is_skydesk_title(title: &str) -> bool {
@@ -1561,64 +2174,37 @@ mod imp {
             .map(|(h, t)| (h as Hwnd, t))
     }
 
-    /// Deterministically maximizes a window using `ShowWindow(SW_MAXIMIZE)` — never uses
-    /// fragile `Win+Up` / `Alt+Space` keyboard hacks that can pop open Windows Search.
+    /// Deterministically maximizes a window (restoring first if minimized!) via `ShowWindowAsync`.
     pub fn maximize_window(needle: Option<&str>) -> Result<(String, bool), String> {
-        let Some((hwnd, title)) = resolve_target_window(needle) else {
-            return Err("No target window found to maximize.".to_string());
+        let q = WindowMatchQuery {
+            title: needle.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            ..Default::default()
         };
-        const SW_MAXIMIZE: i32 = 3;
-        unsafe {
-            ShowWindow(hwnd, SW_MAXIMIZE);
-            SetForegroundWindow(hwnd);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
-            if unsafe { IsZoomed(hwnd) } != 0 {
-                return Ok((format!("Maximized “{title}” (verified)."), true));
-            }
-            thread::sleep(Duration::from_millis(35));
-        }
-        Ok((format!("Sent maximize to “{title}” (window may not support maximizing)."), false))
+        let hwnd = resolve_window_exact(&q).map_err(|r| r.message)?;
+        let rep = maximize_window_exact(hwnd as isize);
+        Ok((format!("{} [{}]", rep.message, rep.title), rep.verified))
     }
 
-    /// Deterministically minimizes a window using `ShowWindow(SW_MINIMIZE)` and verifies `IsIconic`.
+    /// Deterministically minimizes a window via `ShowWindowAsync(SW_MINIMIZE)` and verifies `IsIconic`.
     pub fn minimize_window(needle: Option<&str>) -> Result<(String, bool), String> {
-        let Some((hwnd, title)) = resolve_target_window(needle) else {
-            return Err("No target window found to minimize.".to_string());
+        let q = WindowMatchQuery {
+            title: needle.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            ..Default::default()
         };
-        const SW_MINIMIZE: i32 = 6;
-        unsafe {
-            ShowWindow(hwnd, SW_MINIMIZE);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
-            if unsafe { IsIconic(hwnd) } != 0 {
-                return Ok((format!("Minimized “{title}” (verified)."), true));
-            }
-            thread::sleep(Duration::from_millis(35));
-        }
-        Ok((format!("Sent minimize to “{title}” (not confirmed iconic)."), false))
+        let hwnd = resolve_window_exact(&q).map_err(|r| r.message)?;
+        let rep = minimize_window_exact(hwnd as isize);
+        Ok((format!("{} [{}]", rep.message, rep.title), rep.verified))
     }
 
-    /// Deterministically restores a maximized or minimized window via `ShowWindow(SW_RESTORE)`.
+    /// Deterministically restores a minimized/maximized window via `ShowWindowAsync(SW_RESTORE)`.
     pub fn restore_window(needle: Option<&str>) -> Result<(String, bool), String> {
-        let Some((hwnd, title)) = resolve_target_window(needle) else {
-            return Err("No target window found to restore.".to_string());
+        let q = WindowMatchQuery {
+            title: needle.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            ..Default::default()
         };
-        const SW_RESTORE: i32 = 9;
-        unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
-            if unsafe { IsZoomed(hwnd) } == 0 && unsafe { IsIconic(hwnd) } == 0 {
-                return Ok((format!("Restored “{title}” (verified)."), true));
-            }
-            thread::sleep(Duration::from_millis(35));
-        }
-        Ok((format!("Sent restore to “{title}”."), false))
+        let hwnd = resolve_window_exact(&q).map_err(|r| r.message)?;
+        let rep = restore_and_activate_window(hwnd as isize, false, false);
+        Ok((format!("{} [{}]", rep.message, rep.title), rep.verified))
     }
 
     // -------------------------------------------------------------------------
@@ -2324,21 +2910,14 @@ mod imp {
         out
     }
 
-    /// Activates an exact HWND without ever changing its maximized/restored/minimized state.
+    /// Activates an exact HWND, restoring it if minimized while preserving maximized/normal state.
     pub fn activate_hwnd_preserving_state(hwnd_raw: isize) -> Result<(String, WindowState, bool), String> {
-        let hwnd = hwnd_raw as Hwnd;
-        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
-            return Err("Window handle is no longer valid.".to_string());
+        let rep = restore_and_activate_window(hwnd_raw, false, false);
+        if rep.status == "invalid_hwnd" {
+            return Err(rep.message);
         }
-        let title = window_title(hwnd);
-        let state = window_state_of(hwnd);
-        let fg_ok = if state == WindowState::Minimized {
-            false
-        } else {
-            unsafe { SetForegroundWindow(hwnd) != 0 }
-        };
-        let after = window_state_of(hwnd);
-        Ok((title, after, fg_ok))
+        let st = window_state_of(hwnd_raw as Hwnd);
+        Ok((rep.title, st, rep.foreground_active))
     }
 
     fn is_tool_window(hwnd: Hwnd) -> bool {
@@ -2732,6 +3311,66 @@ mod fallback {
     }
     pub fn class_name_of_hwnd(_hwnd_raw: isize) -> String {
         String::new()
+    }
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    pub struct WindowMatchQuery {
+        pub hwnd: Option<isize>,
+        pub pid: Option<u32>,
+        pub exe: Option<String>,
+        pub title: Option<String>,
+        #[serde(default)]
+        pub include_hidden: bool,
+    }
+    #[derive(Debug, Clone, Default, serde::Serialize)]
+    pub struct WindowActionReport {
+        pub ok: bool,
+        pub verified: bool,
+        pub status: String,
+        pub message: String,
+        pub hwnd: isize,
+        pub pid: u32,
+        pub exe_stem: String,
+        pub title: String,
+        pub state: String,
+        pub visible: bool,
+        pub iconic: bool,
+        pub zoomed: bool,
+        pub hung: bool,
+        pub occluded: bool,
+        pub foreground_active: bool,
+        pub bounds: [i32; 4],
+        pub normal_bounds: [i32; 4],
+        pub width: i32,
+        pub height: i32,
+        pub monitor_index: usize,
+        pub dpi: u32,
+        pub show_cmd: u32,
+        pub owner_hwnd: isize,
+        pub elapsed_ms: u64,
+    }
+    pub fn resolve_window_exact(_q: &WindowMatchQuery) -> Result<usize, WindowActionReport> {
+        Err(WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() })
+    }
+    pub fn inspect_window_state(_hwnd_raw: isize) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn restore_and_activate_window(_hwnd_raw: isize, _require_fg: bool, _show_hidden: bool) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn maximize_window_exact(_hwnd_raw: isize) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn minimize_window_exact(_hwnd_raw: isize) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn focus_window_exact(_hwnd_raw: isize) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn get_window_bounds_exact(_hwnd_raw: isize) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
+    }
+    pub fn wait_for_window_match(_q: &WindowMatchQuery, _timeout_ms: u64) -> WindowActionReport {
+        WindowActionReport { status: "unsupported".into(), message: "Windows only".into(), ..Default::default() }
     }
     pub fn snap_window(_needle: Option<&str>, _side: &str) -> Result<(String, bool), String> {
         Err("Window control is only available on Windows.".into())

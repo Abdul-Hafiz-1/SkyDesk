@@ -336,12 +336,12 @@ pub fn run_turn_controlled(
         }
         crate::agent::intent_engine::FastIntent::WindowState { title, action, .. } => {
             task_category = "window_state".into();
-            let tname = match action {
-                "maximize" => "maximize_window",
-                "minimize" => "minimize_window",
-                _ => "restore_window",
+            let (tname, pill_stage, pill_detail) = match action {
+                "maximize" => ("maximize_window", ExecutionStage::Navigating, "Maximizing window…"),
+                "minimize" => ("minimize_window", ExecutionStage::Navigating, "Minimizing window…"),
+                _ => ("restore_window", ExecutionStage::Navigating, "Restoring window…"),
             };
-            emit_stage(shared, turn_id, ExecutionStage::Working, format!("Applying {action}…"), emit);
+            emit_stage(shared, turn_id, pill_stage, pill_detail, emit);
             shared.mark_action_started(turn_id);
             let call = ToolCall {
                 id: format!("t{turn_id}_fast"),
@@ -489,6 +489,54 @@ pub fn run_turn_controlled(
     }
 
     let user_input = effective_input.as_str();
+
+    // Two-level procedural knowledge & rapid targeted research gate:
+    // - Never runs for deterministic fast-path ops (already returned above!).
+    // - Only hits web search when unfamiliar/unclear and no fresh verified procedure exists.
+    match crate::procedural::decide_strategy(user_input, &ledger.active_app, None, false) {
+        crate::procedural::ResearchDecision::ReuseCached { procedure, .. } => {
+            emit_stage(shared, turn_id, ExecutionStage::Observing, "Checking saved procedure…", emit);
+            local_history.push((
+                Role::Tool,
+                format!(
+                    "CACHED VERIFIED PROCEDURE ({} v{:?}, source={}): initial_state='{}'. Steps: {}. \
+                     VALIDATE against the live screen before executing; never replay blindly!",
+                    procedure.app_id,
+                    procedure.app_version,
+                    procedure.source_kind,
+                    procedure.initial_state,
+                    procedure.steps.join(" -> ")
+                ),
+            ));
+        }
+        crate::procedural::ResearchDecision::ResearchTargeted { query, reason } => {
+            emit_stage(shared, turn_id, ExecutionStage::Thinking, "Researching procedure…", emit);
+            let rep = crate::procedural::research_procedure(&ledger.active_app, None, user_input);
+            diagnostics::record(
+                turn_id,
+                "rapid_research",
+                rep.ok,
+                format!("q='{query}' reason='{reason}' cached={} steps={} {}ms", rep.cached, rep.extracted_steps.len(), rep.elapsed_ms),
+            );
+            if !rep.extracted_steps.is_empty() {
+                emit_stage(shared, turn_id, ExecutionStage::Thinking, "Preparing steps…", emit);
+                local_history.push((
+                    Role::Tool,
+                    format!(
+                        "RESEARCHED PROCEDURE ({}, conf={:.2}, {}ms, url={}): {}. \
+                         Validate every step against the actual live UI before acting; call save_procedure ONLY after verified success.",
+                        rep.source_kind,
+                        rep.confidence,
+                        rep.elapsed_ms,
+                        rep.source_url,
+                        rep.extracted_steps.join(" -> ")
+                    ),
+                ));
+            }
+        }
+        crate::procedural::ResearchDecision::ExecuteImmediately { .. }
+        | crate::procedural::ResearchDecision::InspectFirst { .. } => {}
+    }
 
     let budget = TaskBudget::for_category(&task_category);
     diagnostics::record(
@@ -756,7 +804,7 @@ pub fn run_turn_controlled(
                 emit(AgentEvent::LedgerUpdated(ledger.clone()));
             }
             let tool_stage = ExecutionStage::classify_tool(&call.name);
-            emit_stage(shared, turn_id, tool_stage, format!("Running {}…", call.name), emit);
+            emit_stage(shared, turn_id, tool_stage, ExecutionStage::detail_for_tool(&call.name), emit);
             shared.mark_action_started(turn_id);
             diagnostics::record(turn_id, "tool_selected", true, format!("{} {}", call.name, args_preview));
             emit(AgentEvent::ToolStarted {

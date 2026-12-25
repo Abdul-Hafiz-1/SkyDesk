@@ -124,9 +124,19 @@ Applications:
 - get_desktop_sync_state {} -> authoritative live WinEvent desktop state revision, foreground app, window/dialog counts
 - open_application {"app": "chrome"} -> launches & verifies window appeared (uses ApplicationRegistry)
 - open_folder {"path": "Downloads"} -> opens directory directly in File Explorer & verifies window appeared (prefer this over double-clicking folders!)
-- maximize_window {"title": ""} -> deterministically maximizes active (or matching) window via Win32 ShowWindow & verifies IsZoomed (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
-- minimize_window {"title": ""} -> deterministically minimizes active (or matching) window & verifies IsIconic
-- restore_window {"title": ""} -> restores a maximized/minimized window & verifies
+- list_windows {"include_hidden": false} -> list all top-level windows with hwnd, pid, exe, title, state (minimized/normal/maximized/hidden/occluded/not_responding), bounds, DPI
+- inspect_window {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> authoritative Win32 state, placement, bounds, occlusion, hung check, foreground status
+- focus_window {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> restores if minimized, preserves normal/maximized placement, activates & verifies foreground honestly
+- get_window_state {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> returns structured window state (`minimized|normal|maximized|hidden|occluded|not_responding|destroyed`)
+- get_window_bounds {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> returns exact bounds, normal placement rect, width, height, DPI, monitor
+- wait_for_window {"title": "", "exe": "", "pid": 0, "timeout_ms": 5000} -> polls deterministically until matching window exists
+- maximize_window {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> restores first if minimized, calls ShowWindowAsync(SW_MAXIMIZE), verifies IsZoomed & usable bounds (NEVER use Win+Up/Alt+Space/Win+Q hotkeys!)
+- minimize_window {"hwnd": 0, "title": "", "exe": "", "pid": 0} -> calls ShowWindowAsync(SW_MINIMIZE) & verifies IsIconic
+- restore_window {"hwnd": 0, "title": "", "exe": "", "pid": 0, "require_foreground": false, "show_hidden": false} -> validates HWND, calls ShowWindowAsync(SW_RESTORE), preserves prior placement, distinguishes foreground refusal from restoration
+- close_window {"title": "", "confirm_close_all": true} -> ordinary WM_CLOSE (safe; handles unsaved prompts) & verifies closed
+- lookup_procedure {"app": "", "version": "", "query": ""} -> check cached verified procedural knowledge before researching
+- research_procedure {"app": "", "version": "", "goal": ""} -> rapid zero-key targeted web search (prefers official docs/GitHub) extracting concise actionable steps; NEVER blindly replay without checking live screen!
+- save_procedure {"app": "", "version": "", "feature": "", "initial_state": "", "steps": [...], "verification_method": "", "source_url": "", "verified": true} -> persists ONLY verified reusable procedures
 - show_desktop {} -> minimizes all non-SkyDesk windows while keeping SkyDesk visible & topmost (NEVER press Win+D!)
 - set_timer {"duration": "5 minutes", "label": "Tea"} -> starts a real monotonic countdown timer (persisted, verified running, with expiration notification!)
 - pause_timer {"id": 1} | resume_timer {"id": 1} | cancel_timer {"id": 1} | get_timer_status {} -> controls & queries active timers
@@ -343,6 +353,8 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "maximize_window"
             | "minimize_window"
             | "restore_window"
+            | "focus_window"
+            | "close_window"
             | "snap_window"
             | "show_desktop"
             | "switch_application"
@@ -1086,20 +1098,226 @@ pub fn execute_tool_with_opts(
                 Err(format!("No open window matching “{title}” was found."))
             }
         }
-        "maximize_window" => {
-            let title = args.get("title").and_then(|v| v.as_str());
+        "list_windows" => {
+            let include_hidden = args.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            #[cfg(windows)]
+            {
+                let rows = win::enumerate_top_level_windows(include_hidden);
+                let items: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|(h, pid, title, exe, vis, iconic, zoomed, owner)| {
+                        let st = if !vis { "hidden" } else if iconic { "minimized" } else if zoomed { "maximized" } else { "normal" };
+                        serde_json::json!({
+                            "hwnd": h as isize, "pid": pid, "exe": exe, "title": title,
+                            "state": st, "visible": vis, "iconic": iconic, "zoomed": zoomed, "owner_hwnd": owner
+                        })
+                    })
+                    .collect();
+                let s = serde_json::json!({"ok": true, "count": items.len(), "windows": items}).to_string();
+                Ok((s, true, vec![]))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = include_hidden;
+                Err("list_windows is only available on Windows.".into())
+            }
+        }
+        "inspect_window" | "get_window_state" | "get_window_bounds" => {
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: args.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(true),
+            };
+            #[cfg(windows)]
+            {
+                let rep = match win::resolve_window_exact(&q) {
+                    Ok(h) => win::inspect_window_state(h as isize),
+                    Err(e) => e,
+                };
+                let ok = rep.ok;
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = q;
+                Err("Window inspection is only available on Windows.".into())
+            }
+        }
+        "focus_window" => {
             check_cancelled(cancel)?;
-            win::maximize_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: false,
+            };
+            #[cfg(windows)]
+            {
+                let rep = match win::resolve_window_exact(&q) {
+                    Ok(h) => win::focus_window_exact(h as isize),
+                    Err(e) => e,
+                };
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                if rep.ok { Ok((s, rep.verified, vec![])) } else { Err(s) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = q;
+                Err("focus_window is only available on Windows.".into())
+            }
+        }
+        "wait_for_window" => {
+            check_cancelled(cancel)?;
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: args.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let rep = win::wait_for_window_match(&q, timeout_ms);
+            let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+            if rep.ok { Ok((s, rep.verified, vec![])) } else { Err(s) }
+        }
+        "maximize_window" => {
+            check_cancelled(cancel)?;
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: false,
+            };
+            #[cfg(windows)]
+            {
+                let rep = match win::resolve_window_exact(&q) {
+                    Ok(h) => win::maximize_window_exact(h as isize),
+                    Err(e) => e,
+                };
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                if rep.ok { Ok((s, rep.verified, vec![])) } else { Err(s) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = q;
+                win::maximize_window(args.get("title").and_then(|v| v.as_str())).map(|(msg, ver)| (msg, ver, vec![]))
+            }
         }
         "minimize_window" => {
-            let title = args.get("title").and_then(|v| v.as_str());
             check_cancelled(cancel)?;
-            win::minimize_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: false,
+            };
+            #[cfg(windows)]
+            {
+                let rep = match win::resolve_window_exact(&q) {
+                    Ok(h) => win::minimize_window_exact(h as isize),
+                    Err(e) => e,
+                };
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                if rep.ok { Ok((s, rep.verified, vec![])) } else { Err(s) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = q;
+                win::minimize_window(args.get("title").and_then(|v| v.as_str())).map(|(msg, ver)| (msg, ver, vec![]))
+            }
         }
         "restore_window" => {
-            let title = args.get("title").and_then(|v| v.as_str());
             check_cancelled(cancel)?;
-            win::restore_window(title).map(|(msg, ver)| (msg, ver, vec![]))
+            let req_fg = args.get("require_foreground").and_then(|v| v.as_bool()).unwrap_or(false);
+            let show_hidden = args.get("show_hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            let q = win::WindowMatchQuery {
+                hwnd: args.get("hwnd").and_then(|v| v.as_i64()).filter(|v| *v != 0).map(|v| v as isize),
+                pid: args.get("pid").and_then(|v| v.as_u64()).filter(|v| *v != 0).map(|v| v as u32),
+                exe: args.get("exe").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                include_hidden: show_hidden,
+            };
+            #[cfg(windows)]
+            {
+                let rep = match win::resolve_window_exact(&q) {
+                    Ok(h) => win::restore_and_activate_window(h as isize, req_fg, show_hidden),
+                    Err(e) => e,
+                };
+                let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+                if rep.ok { Ok((s, rep.verified, vec![])) } else { Err(s) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (q, req_fg, show_hidden);
+                win::restore_window(args.get("title").and_then(|v| v.as_str())).map(|(msg, ver)| (msg, ver, vec![]))
+            }
+        }
+        "close_window" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let confirm_all = args.get("confirm_close_all").and_then(|v| v.as_bool()).unwrap_or(true);
+            win::close_window_smart(title, confirm_all).map(|(msg, ver)| (msg, ver, vec![]))
+        }
+        "lookup_procedure" => {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = args.get("version").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let found = {
+                let mut g = crate::procedural::global().lock().unwrap_or_else(|e| e.into_inner());
+                g.lookup(app, ver, query)
+            };
+            let payload = match found {
+                Some(p) => serde_json::json!({"ok": true, "found": true, "procedure": p}),
+                None => serde_json::json!({"ok": true, "found": false, "note": "No fresh verified procedure cached."}),
+            };
+            Ok((payload.to_string(), true, vec![]))
+        }
+        "research_procedure" => {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = args.get("version").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let goal = args.get("goal").or_else(|| args.get("query")).and_then(|v| v.as_str()).unwrap_or("");
+            let rep = crate::procedural::research_procedure(app, ver, goal);
+            let s = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+            Ok((s, rep.ok, vec![]))
+        }
+        "save_procedure" => {
+            let steps: Vec<String> = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let p = crate::procedural::Procedure {
+                id: String::new(),
+                app_id: args.get("app").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                app_version: args.get("version").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from),
+                feature: args.get("feature").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                keywords: Vec::new(),
+                initial_state: args.get("initial_state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                steps,
+                interaction_methods: vec!["verified_runtime".into()],
+                expected_intermediate: Vec::new(),
+                expected_final: args.get("expected_final").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                verification_method: args.get("verification_method").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_url: args.get("source_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_kind: args.get("source_kind").and_then(|v| v.as_str()).unwrap_or("observed_success").to_string(),
+                confidence: args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32,
+                verified: args.get("verified").and_then(|v| v.as_bool()).unwrap_or(false),
+                verified_at_ms: 0,
+                ttl_secs: crate::procedural::DEFAULT_PROCEDURE_TTL_SECS,
+                limitations: args.get("limitations").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                use_count: 0,
+                fail_count: 0,
+            };
+            let id = {
+                let mut g = crate::procedural::global().lock().unwrap_or_else(|e| e.into_inner());
+                g.record_verified(p)?
+            };
+            Ok((serde_json::json!({"ok": true, "saved": true, "id": id}).to_string(), true, vec![]))
         }
         "snap_window" => {
             let title = args.get("title").and_then(|v| v.as_str());

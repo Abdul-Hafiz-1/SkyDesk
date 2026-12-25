@@ -4142,7 +4142,11 @@ impl SkyDeskApp {
                     let ctx2 = ctx.clone();
                     let needs_obs = agent::tools::needs_post_action_observation(&name);
                     let live_stage = crate::task_state::ExecutionStage::classify_tool(&name);
-                    crate::task_state::global().set_stage(None, live_stage, format!("{}…", name));
+                    crate::task_state::global().set_stage(
+                        None,
+                        live_stage,
+                        crate::task_state::ExecutionStage::detail_for_tool(&name),
+                    );
                     self.last_auth_stage_at = Some(Instant::now());
                     if is_mut && agent::controller::is_precision_tool(&name) && share_screen {
                         self.screen_sched.enter_precision_mode(8, self.settings.precision_capture_fps);

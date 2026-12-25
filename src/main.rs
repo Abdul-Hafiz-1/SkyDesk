@@ -21,6 +21,7 @@ mod hud;
 mod info_tools;
 mod input_monitor;
 mod live_models;
+mod procedural;
 mod providers;
 mod router;
 mod screen_perception;
@@ -70,6 +71,38 @@ fn resolve_path(raw: String) -> PathBuf {
 
 fn maybe_run_probe() -> bool {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-window") {
+        // Usage: skydesk.exe --probe-window <action> <hwnd> [out.json]
+        // action: inspect | restore | maximize | minimize | focus | list
+        let action = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+        let hwnd: isize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let out_path = args.get(4).map(|s| s.as_str()).unwrap_or("probe_window.json");
+        #[cfg(windows)]
+        let payload = match action {
+            "inspect" => serde_json::to_string_pretty(&win::inspect_window_state(hwnd)).unwrap_or_default(),
+            "restore" => serde_json::to_string_pretty(&win::restore_and_activate_window(hwnd, false, false)).unwrap_or_default(),
+            "restore_hidden" => serde_json::to_string_pretty(&win::restore_and_activate_window(hwnd, false, true)).unwrap_or_default(),
+            "maximize" => serde_json::to_string_pretty(&win::maximize_window_exact(hwnd)).unwrap_or_default(),
+            "minimize" => serde_json::to_string_pretty(&win::minimize_window_exact(hwnd)).unwrap_or_default(),
+            "focus" => serde_json::to_string_pretty(&win::focus_window_exact(hwnd)).unwrap_or_default(),
+            _ => {
+                let rows: Vec<serde_json::Value> = win::enumerate_top_level_windows(false)
+                    .into_iter()
+                    .map(|(h, pid, title, exe, vis, iconic, zoomed, owner)| {
+                        serde_json::json!({
+                            "hwnd": h as isize, "pid": pid, "exe": exe, "title": title,
+                            "visible": vis, "iconic": iconic, "zoomed": zoomed, "owner_hwnd": owner
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&serde_json::json!({"ok": true, "windows": rows})).unwrap_or_default()
+            }
+        };
+        #[cfg(not(windows))]
+        let payload = serde_json::json!({"ok": false, "error": "windows only"}).to_string();
+        let _ = std::fs::write(out_path, payload);
+        return true;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--probe-snap") {
         // Usage: skydesk.exe --probe-snap <hwnd> <position> <out.json> [monitor]
         let hwnd: isize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);

@@ -206,6 +206,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "maximize_window"
             | "minimize_window"
             | "restore_window"
+            | "focus_window"
+            | "close_window"
             | "snap_window"
             | "show_desktop"
             | "switch_application"
