@@ -106,6 +106,11 @@ class UiaBridge:
                     if not ctrl.is_visible():
                         continue
                     enabled = bool(ctrl.is_enabled())
+                    is_offscreen = False
+                    try:
+                        is_offscreen = bool(info.element.CurrentIsOffscreen)
+                    except Exception:
+                        pass
                     name = (info.name or "").strip()
                     auto_id = (getattr(info, "automation_id", None) or "").strip()
                     cls_name = (getattr(info, "class_name", None) or "").strip()
@@ -126,6 +131,7 @@ class UiaBridge:
                             "class_name": cls_name[:60],
                             "bounds": bounds,
                             "enabled": enabled,
+                            "offscreen": is_offscreen,
                         }
                     )
                     id_map[eid] = (ctrl, name or auto_id or ctype, bounds, enabled)
@@ -698,6 +704,215 @@ class UiaBridge:
         except Exception as exc:
             return {"ok": False, "error": f"File dialog upload failed: {exc}", "pid": self._pid}
 
+    def list_scroll_containers(self) -> dict:
+        """Discovers real scrollable containers exposing UIA ScrollPattern in the foreground window."""
+        hwnd = self._foreground_hwnd()
+        if not hwnd:
+            return {"ok": False, "error": "No foreground window.", "pid": self._pid}
+        win = self._get_desktop().window(handle=hwnd)
+        containers = []
+        self._scroll_map = {}
+        for ctrl in win.descendants():
+            if len(containers) >= 20:
+                break
+            try:
+                sp = ctrl.iface_scroll
+                can_v = bool(sp.CurrentVerticallyScrollable)
+                can_h = bool(sp.CurrentHorizontallyScrollable)
+                if not can_v and not can_h:
+                    continue
+                info = ctrl.element_info
+                r = info.rectangle
+                sid = len(containers) + 1
+                self._scroll_map[sid] = (ctrl, sp, (info.name or info.control_type or f"Scroll#{sid}"))
+                containers.append({
+                    "id": sid,
+                    "name": (info.name or "").strip()[:60],
+                    "role": info.control_type or "",
+                    "can_scroll_vert": can_v,
+                    "can_scroll_horiz": can_h,
+                    "vert_pct": round(float(sp.CurrentVerticalScrollPercent), 1) if can_v else -1.0,
+                    "horiz_pct": round(float(sp.CurrentHorizontalScrollPercent), 1) if can_h else -1.0,
+                    "bounds": [r.left, r.top, r.right, r.bottom],
+                })
+            except Exception:
+                continue
+        return {"ok": True, "pid": self._pid, "handle": hwnd, "count": len(containers), "containers": containers}
+
+    def scroll_container(self, target_id: int, direction: str = "down", amount: int = 1) -> dict:
+        """Scrolls a discovered ScrollPattern container and verifies actual percent change."""
+        if not hasattr(self, "_scroll_map") or target_id not in self._scroll_map:
+            self.list_scroll_containers()
+        if not hasattr(self, "_scroll_map") or target_id not in self._scroll_map:
+            return {"ok": False, "error": f"Scroll container #{target_id} not found.", "pid": self._pid}
+        _ctrl, sp, name = self._scroll_map[target_id]
+        # ScrollAmount enum: LargeDecrement=0, SmallDecrement=1, NoAmount=2, LargeIncrement=3, SmallIncrement=4
+        d = direction.strip().lower()
+        h_amt, v_amt = 2, 2
+        if d == "down":
+            v_amt = 3 if amount >= 2 else 4
+        elif d == "up":
+            v_amt = 0 if amount >= 2 else 1
+        elif d == "right":
+            h_amt = 3 if amount >= 2 else 4
+        elif d == "left":
+            h_amt = 0 if amount >= 2 else 1
+        try:
+            before_v = float(sp.CurrentVerticalScrollPercent)
+            before_h = float(sp.CurrentHorizontalScrollPercent)
+            sp.Scroll(h_amt, v_amt)
+            time.sleep(0.12)
+            after_v = float(sp.CurrentVerticalScrollPercent)
+            after_h = float(sp.CurrentHorizontalScrollPercent)
+            moved = abs(after_v - before_v) > 0.1 or abs(after_h - before_h) > 0.1
+            return {
+                "ok": True,
+                "verified": moved,
+                "moved": moved,
+                "pid": self._pid,
+                "name": name,
+                "before_v": round(before_v, 1),
+                "after_v": round(after_v, 1),
+                "before_h": round(before_h, 1),
+                "after_h": round(after_h, 1),
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"ScrollPattern failed on '{name}': {exc}"}
+
+    def find_and_reveal(self, query: str, max_scrolls: int = 6) -> dict:
+        """Discovers a UI control EVEN IF OFF-SCREEN (below the fold!), scrolls it into view
+        using ScrollItemPattern or enclosing ScrollPattern containers, and returns fresh bounds."""
+        hwnd = self._foreground_hwnd()
+        if not hwnd:
+            return {"ok": False, "error": "No foreground window.", "pid": self._pid}
+        want = str(query or "").strip().lower()
+        if not want:
+            return {"ok": False, "error": "find_and_reveal requires non-empty `query`.", "pid": self._pid}
+        win = self._get_desktop().window(handle=hwnd)
+
+        def find_match():
+            exact = None
+            partial = None
+            for ctrl in win.descendants():
+                try:
+                    info = ctrl.element_info
+                    ct = info.control_type or ""
+                    if ct not in INTERACTIVE_TYPES:
+                        continue
+                    nm = (info.name or "").strip()
+                    aid = (getattr(info, "automation_id", None) or "").strip()
+                    low_nm = nm.lower()
+                    if low_nm == want or aid.lower() == want:
+                        exact = (ctrl, nm or aid, ct)
+                        break
+                    if partial is None and (want in low_nm or want in aid.lower()):
+                        partial = (ctrl, nm or aid, ct)
+                except Exception:
+                    continue
+            return exact or partial
+
+        scrolled = False
+        scroll_steps = 0
+        match = find_match()
+        if match is None:
+            # Explore scrollable containers step-by-step until target appears or no new content reveals.
+            sc = self.list_scroll_containers()
+            for cont in sc.get("containers", []):
+                if not cont.get("can_scroll_vert"):
+                    continue
+                cid = cont["id"]
+                for _ in range(max(1, min(int(max_scrolls), 10))):
+                    sr = self.scroll_container(cid, "down", 2)
+                    scroll_steps += 1
+                    if not sr.get("moved"):
+                        break
+                    scrolled = True
+                    match = find_match()
+                    if match is not None:
+                        break
+                if match is not None:
+                    break
+        if match is None:
+            return {
+                "ok": False,
+                "pid": self._pid,
+                "scrolled": scrolled,
+                "scroll_steps": scroll_steps,
+                "error": f"Target '{query}' not found even after exploring scrollable containers ({scroll_steps} step(s)).",
+            }
+        ctrl, name, ctype = match
+        # Ensure off-screen control is scrolled into view!
+        offscreen_before = False
+        try:
+            offscreen_before = bool(ctrl.element_info.element.CurrentIsOffscreen)
+        except Exception:
+            pass
+        if offscreen_before:
+            try:
+                ctrl.iface_scroll_item.ScrollIntoView()
+                scrolled = True
+                time.sleep(0.15)
+            except Exception:
+                pass
+        r = ctrl.element_info.rectangle
+        enabled = True
+        try:
+            enabled = bool(ctrl.is_enabled())
+        except Exception:
+            pass
+        self._last_handle = hwnd
+        eid = max(self._last_map.keys(), default=0) + 1
+        bounds = [r.left, r.top, r.right, r.bottom]
+        self._last_map[eid] = (ctrl, name, bounds, enabled)
+        return {
+            "ok": True,
+            "verified": True,
+            "pid": self._pid,
+            "handle": hwnd,
+            "id": eid,
+            "name": name,
+            "role": ctype,
+            "enabled": enabled,
+            "bounds": bounds,
+            "was_offscreen": offscreen_before,
+            "scrolled": scrolled,
+            "scroll_steps": scroll_steps,
+        }
+
+    def keyboard_activate(self, expected_handle: int, target_id: int) -> dict:
+        """Method D fallback: focuses the target control and presses Enter/Space via SendInput."""
+        if expected_handle != self._last_handle or target_id not in self._last_map:
+            return {"ok": False, "error": "Invalid or stale UI target ID.", "pid": self._pid}
+        ctrl, name, _bounds, enabled = self._last_map[target_id]
+        if not enabled:
+            return {"ok": False, "error": f"Target '{name}' is disabled.", "pid": self._pid}
+        try:
+            ctrl.set_focus()
+            time.sleep(0.08)
+            role = (ctrl.element_info.control_type or "").lower()
+            vk = 0x20 if role in ("checkbox", "radiobutton", "togglebutton") else 0x0D  # Space or Enter
+            class KEYBDINPUT(ctypes.Structure):
+                _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+            class U(ctypes.Union):
+                _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_ubyte * 32)]
+            class INPUT(ctypes.Structure):
+                _fields_ = [("type", ctypes.c_ulong), ("u", U)]
+            arr = (INPUT * 2)()
+            arr[0].type = 1; arr[0].u.ki.wVk = vk; arr[0].u.ki.dwFlags = 0
+            arr[1].type = 1; arr[1].u.ki.wVk = vk; arr[1].u.ki.dwFlags = 2
+            ctypes.windll.user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+            return {
+                "ok": True,
+                "verified": True,
+                "pid": self._pid,
+                "tier": "keyboard",
+                "moved_physical_cursor": False,
+                "name": name,
+                "key": "space" if vk == 0x20 else "enter",
+            }
+        except Exception as exc:
+            return {"ok": False, "pid": self._pid, "error": f"Keyboard activation failed on '{name}': {exc}"}
+
     def read_focused_value(self) -> dict:
         try:
             desk = self._get_desktop()
@@ -797,6 +1012,14 @@ def main() -> None:
                 res = bridge.set_range_value(int(req.get("handle", 0)), int(req.get("target_id", -1)), float(req.get("value", 0.0)))
             elif cmd == "fill_file_dialog":
                 res = bridge.fill_file_dialog(str(req.get("file_path", "")))
+            elif cmd == "list_scroll_containers":
+                res = bridge.list_scroll_containers()
+            elif cmd == "scroll_container":
+                res = bridge.scroll_container(int(req.get("target_id", 1)), str(req.get("direction", "down")), int(req.get("amount", 1)))
+            elif cmd == "find_and_reveal":
+                res = bridge.find_and_reveal(str(req.get("query", "")), int(req.get("max_scrolls", 6)))
+            elif cmd == "keyboard_activate":
+                res = bridge.keyboard_activate(int(req.get("handle", 0)), int(req.get("target_id", -1)))
             elif cmd == "read_focused_value":
                 res = bridge.read_focused_value()
             elif cmd == "quit":

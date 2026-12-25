@@ -84,6 +84,7 @@ BLOCKING_TOOL_NAMES = {
     "query_recycle_bin",
     "get_timer_status",
     "understand_app",
+    "uia_scroll_containers",
     "get_file_metadata",
     "get_current_time",
     "get_weather",
@@ -1174,6 +1175,36 @@ SKYDESK_TOOL_DECLARATIONS = [
         "name": "understand_app",
         "description": "Build a unified multi-source understanding snapshot of the active application (app kind, HWND, rect, monitor/DPI, UIA roles & controls, menu/dialog flags, CDP status) without sending screenshots.",
         "parameters": {"type": "OBJECT", "properties": {"max_uia": {"type": "INTEGER"}}},
+    },
+    {
+        "name": "uia_find_and_reveal",
+        "description": "Discover a native Windows control even when off-screen/below the fold, scroll enclosing ScrollPattern containers or call ScrollIntoView to reveal it, and return fresh bounds and enabled state.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING"},
+                "max_scrolls": {"type": "INTEGER"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "uia_scroll_containers",
+        "description": "List real scrollable UIA ScrollPattern containers in the foreground window with scroll percentages and bounds.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "uia_scroll_container",
+        "description": "Scroll a discovered UIA ScrollPattern container by direction (up/down/left/right) and amount, verifying actual scroll percent change.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "target_id": {"type": "INTEGER"},
+                "direction": {"type": "STRING"},
+                "amount": {"type": "INTEGER"},
+            },
+            "required": ["target_id"],
+        },
     },
 ]
 

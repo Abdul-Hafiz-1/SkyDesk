@@ -90,6 +90,9 @@ Desktop & Semantic UI Automation (NO physical mouse movement when pattern suppor
 - uia_select {"handle": 123, "target_id": 1} -> UIA SelectionItemPattern + readback
 - uia_expand_collapse {"handle": 123, "target_id": 1, "expand": true}
 - uia_set_range_value {"handle": 123, "target_id": 1, "value": 5} -> UIA RangeValuePattern / calibrated drag for sliders & spinners (verified!)
+- uia_find_and_reveal {"query": "Start", "max_scrolls": 6} -> discovers visible OR off-screen UIA controls, scrolls ScrollPattern containers/ScrollIntoView to reveal them, and returns fresh bounds + enabled state
+- uia_scroll_containers {} -> lists real ScrollPattern containers with scroll percentages
+- uia_scroll_container {"target_id": 1, "direction": "down", "amount": 1} -> scrolls a specific container and verifies percent change
 - browser_list_accounts {} -> lists visible accounts on Google/web account choosers & detects CAPTCHA/MFA/password gates
 - browser_select_account {"query": "user@example.com"} -> matches explicitly, asks on ambiguity, hands off on auth gates, verifies navigation
 - capture_screen {} -> capture primary display PNG
@@ -287,6 +290,9 @@ fn infer_tier(call: &ToolCall) -> crate::agent::ledger::InteractionTier {
         | "uia_select"
         | "uia_inspect_dropdown"
         | "uia_select_dropdown"
+        | "uia_find_and_reveal"
+        | "uia_scroll_containers"
+        | "uia_scroll_container"
         | "uia_expand_collapse"
         | "upload_file_dialog" => InteractionTier::WindowsUia,
         "move_mouse" | "double_click" | "right_click" | "drag" | "scroll" => InteractionTier::SharedPointer,
@@ -343,6 +349,7 @@ pub fn needs_post_action_observation(tool_name: &str) -> bool {
             | "uia_toggle"
             | "uia_select"
             | "uia_select_dropdown"
+            | "uia_scroll_container"
             | "browser_navigate"
             | "browser_open_tab"
             | "browser_click"
@@ -584,52 +591,126 @@ pub fn execute_tool_with_opts(
             let count = if call.name == "double_click" { 2u8 } else { 1u8 };
             if let Some(label) = args.get("label").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                 check_cancelled(cancel)?;
-                // Adaptive Navigation: try UIA semantic pattern FIRST (zero cursor offset!),
-                // then Win32 child control, then calibrated virtual-cursor click!
-                if let Ok(raw) = engine::uia_snapshot(45) {
-                    let needle = label.trim().to_lowercase();
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let (Some(handle), Some(elems)) = (v.get("handle").and_then(|h| h.as_i64()), v.get("elements").and_then(|e| e.as_array())) {
-                            let pick = elems
-                                .iter()
-                                .find(|el| el.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.trim().to_lowercase() == needle))
-                                .or_else(|| elems.iter().find(|el| el.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.to_lowercase().contains(&needle))));
-                            if let Some(el) = pick {
-                                let enabled = el.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
-                                let name = el.get("name").and_then(|n| n.as_str()).unwrap_or(label).to_string();
-                                if !enabled {
-                                    return Err(format!("Button “{name}” is disabled and cannot be clicked."));
-                                }
-                                if let Some(id) = el.get("id").and_then(|i| i.as_i64()) {
-                                    if crate::uia_worker::invoke_semantic(handle, id).is_ok() {
-                                        return Ok((format!("Clicked “{name}” via UI Automation (semantic, zero cursor offset)."), true, vec![]));
-                                    }
-                                    if let Some(bounds) = el.get("bounds").and_then(|b| b.as_array()) {
-                                        if bounds.len() == 4 {
-                                            let rect = [
-                                                bounds[0].as_i64().unwrap_or(0) as i32,
-                                                bounds[1].as_i64().unwrap_or(0) as i32,
-                                                bounds[2].as_i64().unwrap_or(0) as i32,
-                                                bounds[3].as_i64().unwrap_or(0) as i32,
-                                            ];
-                                            if let Ok((cx, cy)) = crate::coords::safe_rect_center(rect) {
-                                                return win::click_with_virtual_cursor(cx, cy, button, count, speed_px, true)
-                                                    .map(|msg| (format!("Clicked “{name}” via calibrated UIA bounds: {msg}"), true, vec![]));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                use crate::agent::adaptive_exec::{execute_with_fallback, ExecMethod, MethodOutcome, RetryPolicy};
+
+                // Discover target ONCE (including OFF-SCREEN controls via ScrollPattern/ScrollIntoView!).
+                let mut target_info: Option<(i64, i64, String, [i32; 4], bool, bool)> = None;
+                if let Ok(v) = crate::uia_worker::find_and_reveal(label, 6) {
+                    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        let handle = v.get("handle").and_then(|h| h.as_i64()).unwrap_or(0);
+                        let id = v.get("id").and_then(|i| i.as_i64()).unwrap_or(-1);
+                        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(label).to_string();
+                        let enabled = v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+                        let scrolled = v.get("scrolled").and_then(|b| b.as_bool()).unwrap_or(false);
+                        let rect = v
+                            .get("bounds")
+                            .and_then(|b| b.as_array())
+                            .filter(|a| a.len() == 4)
+                            .map(|a| [
+                                a[0].as_i64().unwrap_or(0) as i32,
+                                a[1].as_i64().unwrap_or(0) as i32,
+                                a[2].as_i64().unwrap_or(0) as i32,
+                                a[3].as_i64().unwrap_or(0) as i32,
+                            ])
+                            .unwrap_or([0, 0, 0, 0]);
+                        target_info = Some((handle, id, name, rect, enabled, scrolled));
                     }
                 }
-                match win::find_control_by_name(label) {
-                    Some((x, y, matched)) => {
-                        check_cancelled(cancel)?;
-                        win::click_with_virtual_cursor(x, y, button, count, speed_px, true)
-                            .map(|msg| (format!("Clicked control “{matched}”: {msg}"), true, vec![]))
-                    }
-                    None => Err(format!("Could not find visible control named “{label}” via UI Automation or Win32.")),
+
+                let win32_fallback = win::find_control_by_name(label);
+                if target_info.is_none() && win32_fallback.is_none() {
+                    return Err(format!("Target “{label}” not found (even after scrolling accessible containers)."));
+                }
+
+                // Multi-method adaptive execution: UIA Semantic -> Keyboard Activate -> Calibrated Mouse!
+                let mut methods: Vec<(ExecMethod, Box<dyn FnMut(usize) -> MethodOutcome>)> = Vec::new();
+                if let Some((handle, id, ref name, rect, enabled, scrolled)) = target_info {
+                    let n1 = name.clone();
+                    methods.push((
+                        ExecMethod::UiaSemantic,
+                        Box::new(move |_att| {
+                            if !enabled {
+                                return MethodOutcome {
+                                    ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                    detail: format!("Button “{n1}” is disabled and cannot be clicked."),
+                                };
+                            }
+                            match crate::uia_worker::invoke_semantic(handle, id) {
+                                Ok(_) => MethodOutcome {
+                                    ok: true, verified: true, state_changed: true, new_transient_evidence: false,
+                                    detail: format!("Clicked “{n1}” via UI Automation (semantic{}).", if scrolled { ", revealed by scrolling" } else { "" }),
+                                },
+                                Err(e) => MethodOutcome {
+                                    ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                    detail: format!("UIA pattern failed on “{n1}”: {e}"),
+                                },
+                            }
+                        }),
+                    ));
+                    let n2 = name.clone();
+                    methods.push((
+                        ExecMethod::Keyboard,
+                        Box::new(move |_att| match crate::uia_worker::keyboard_activate(handle, id) {
+                            Ok(_) => MethodOutcome {
+                                ok: true, verified: true, state_changed: true, new_transient_evidence: false,
+                                detail: format!("Activated “{n2}” via Keyboard fallback (focus + Enter/Space)."),
+                            },
+                            Err(e) => MethodOutcome {
+                                ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                detail: e,
+                            },
+                        }),
+                    ));
+                    let n3 = name.clone();
+                    methods.push((
+                        ExecMethod::Mouse,
+                        Box::new(move |_att| match crate::coords::safe_rect_center(rect) {
+                            Ok((cx, cy)) => match win::click_with_virtual_cursor(cx, cy, button, count, speed_px, true) {
+                                Ok(msg) => MethodOutcome {
+                                    ok: true, verified: true, state_changed: true, new_transient_evidence: false,
+                                    detail: format!("Clicked “{n3}” via calibrated Mouse fallback: {msg}"),
+                                },
+                                Err(e) => MethodOutcome {
+                                    ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                    detail: e,
+                                },
+                            },
+                            Err(e) => MethodOutcome {
+                                ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                detail: format!("Coordinates incorrect: {e}"),
+                            },
+                        }),
+                    ));
+                } else if let Some((x, y, matched)) = win32_fallback {
+                    methods.push((
+                        ExecMethod::Mouse,
+                        Box::new(move |_att| match win::click_with_virtual_cursor(x, y, button, count, speed_px, true) {
+                            Ok(msg) => MethodOutcome {
+                                ok: true, verified: true, state_changed: true, new_transient_evidence: false,
+                                detail: format!("Clicked control “{matched}” via Win32 Mouse: {msg}"),
+                            },
+                            Err(e) => MethodOutcome {
+                                ok: false, verified: false, state_changed: false, new_transient_evidence: false,
+                                detail: e,
+                            },
+                        }),
+                    ));
+                }
+
+                let adaptive = execute_with_fallback(label, &RetryPolicy::default(), methods);
+                crate::diagnostics::record(
+                    0,
+                    "adaptive_click",
+                    adaptive.ok,
+                    format!(
+                        "label='{label}' ok={} attempts={} recoveries={} reason={}",
+                        adaptive.ok, adaptive.total_attempts, adaptive.recovery_cycles, adaptive.stopped_reason
+                    ),
+                );
+                if adaptive.ok {
+                    Ok((adaptive.summary, adaptive.verified, vec![]))
+                } else {
+                    Err(adaptive.summary)
                 }
             } else if args.get("norm_x").is_some() || args.get("x").is_some() {
                 let (px, py) = resolve_point(args, "norm_x", "norm_y", "x", "y")?;
@@ -1552,6 +1633,36 @@ pub fn execute_tool_with_opts(
             let snap = crate::app_understanding::inspect_active_app(max_u);
             let out = serde_json::to_string(&snap).map_err(|e| e.to_string())?;
             Ok((out, snap.confidence >= 0.5, vec![]))
+        }
+        "uia_find_and_reveal" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_s = args.get("max_scrolls").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
+            check_cancelled(cancel)?;
+            crate::uia_worker::find_and_reveal(q, max_s).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_scroll_containers" => {
+            crate::uia_worker::list_scroll_containers().and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, true, vec![])) } else { Err(s) }
+            })
+        }
+        "uia_scroll_container" => {
+            let tid = args.get("target_id").and_then(|v| v.as_i64()).unwrap_or(1);
+            let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
+            let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            check_cancelled(cancel)?;
+            crate::uia_worker::scroll_container(tid, dir, amt).and_then(|v| {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ver = v.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+                if ok { Ok((s, ver, vec![])) } else { Err(s) }
+            })
         }
         other => Err(format!("Unknown tool `{other}`.")),
     })();

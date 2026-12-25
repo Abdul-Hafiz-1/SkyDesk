@@ -219,6 +219,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "uia_select"
             | "uia_select_dropdown"
             | "uia_expand_collapse"
+            | "uia_scroll_container"
             | "browser_navigate"
             | "browser_open_tab"
             | "browser_close_tab"

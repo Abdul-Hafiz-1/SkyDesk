@@ -1,3 +1,4 @@
+pub mod adaptive_exec;
 pub mod approval;
 pub mod capabilities;
 pub mod context;

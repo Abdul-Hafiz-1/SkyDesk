@@ -85,6 +85,38 @@ pub fn decide_recovery(node: &StepNode, error_msg: &str) -> RecoveryDecision {
         };
     }
 
+    // Fine-grained 14-category reason from adaptive_exec prevents blind retries on disabled/uncertain controls!
+    let reason = crate::agent::adaptive_exec::classify_reason(error_msg);
+    if reason == crate::agent::adaptive_exec::FailureReason::TargetNotEnabled {
+        return RecoveryDecision::Abort {
+            category: reason.as_str().into(),
+            reason: format!("Control is disabled on '{}': {error_msg}", node.description),
+        };
+    }
+    if reason == crate::agent::adaptive_exec::FailureReason::OutcomeUncertain {
+        return RecoveryDecision::AskUser {
+            category: reason.as_str().into(),
+            reason: format!(
+                "Action outcome uncertain on '{}' ({error_msg}); verify state before retrying to avoid duplicate execution.",
+                node.description
+            ),
+        };
+    }
+    if reason == crate::agent::adaptive_exec::FailureReason::TargetNotVisible {
+        return RecoveryDecision::Retry {
+            category: reason.as_str().into(),
+            strategy: "Scroll container via uia_find_and_reveal / scroll_to_element and re-observe before clicking.".into(),
+            backoff_ms: 150,
+        };
+    }
+    if reason.stops_same_method() {
+        return RecoveryDecision::EscalateToModel {
+            category: reason.as_str().into(),
+            reason: format!("{} on '{}': {error_msg}", reason.as_str(), node.description),
+            strategy: reason.recovery_action().into(),
+        };
+    }
+
     match cat {
         FailureCategory::FocusLost | FailureCategory::Occluded | FailureCategory::Timeout => {
             RecoveryDecision::Retry {

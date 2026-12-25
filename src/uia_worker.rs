@@ -336,6 +336,30 @@ pub fn fill_file_dialog(file_path: &str) -> Result<Value, String> {
     request_with_timeout(json!({"cmd": "fill_file_dialog", "file_path": file_path}), Duration::from_secs(10))
 }
 
+pub fn list_scroll_containers() -> Result<Value, String> {
+    request(json!({"cmd": "list_scroll_containers"}))
+}
+
+pub fn scroll_container(target_id: i64, direction: &str, amount: i32) -> Result<Value, String> {
+    request(json!({
+        "cmd": "scroll_container",
+        "target_id": target_id,
+        "direction": direction,
+        "amount": amount
+    }))
+}
+
+pub fn find_and_reveal(query: &str, max_scrolls: i32) -> Result<Value, String> {
+    request_with_timeout(
+        json!({"cmd": "find_and_reveal", "query": query, "max_scrolls": max_scrolls}),
+        Duration::from_secs(12),
+    )
+}
+
+pub fn keyboard_activate(handle: i64, target_id: i64) -> Result<Value, String> {
+    request(json!({"cmd": "keyboard_activate", "handle": handle, "target_id": target_id}))
+}
+
 pub fn shutdown() {
     if let Some(m) = WORKER.get() {
         let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
