@@ -138,6 +138,8 @@ enum MenuKind {
 
 enum EngineMsg {
     Log { task_id: u64, line: String },
+    Stage { task_id: u64, stage: crate::task_state::ExecutionStage, detail: String },
+    Progress { task_id: u64, text: String, stage: crate::task_state::ExecutionStage },
     Done { task_id: u64, result: String, restore: bool },
     Failed { task_id: u64, error: String, restore: bool },
     AiReply { task_id: u64, reply: String, command: String },
@@ -201,6 +203,8 @@ pub struct SkyDeskApp {
     msg_layout_cache: MessageLayoutCache,
     last_compact_size: Option<Vec2>,
     last_exec_event_seq: u64,
+    last_auth_rev: u64,
+    last_auth_stage_at: Option<Instant>,
     subtitle_dark_theme: bool,
     last_lum_sample: Option<Instant>,
     pending_confirm: Option<String>,
@@ -323,6 +327,8 @@ impl SkyDeskApp {
             msg_layout_cache: MessageLayoutCache::default(),
             last_compact_size: None,
             last_exec_event_seq: 0,
+            last_auth_rev: 0,
+            last_auth_stage_at: None,
             subtitle_dark_theme: true,
             last_lum_sample: None,
             pending_confirm: None,
@@ -469,6 +475,38 @@ impl SkyDeskApp {
             "compact_error" => {
                 self.compact_hud = true;
                 self.shot_orb_override = Some(OrbState::Error);
+            }
+            "compact_thinking" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Thinking);
+            }
+            "compact_observing" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Observing);
+            }
+            "compact_navigating" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Navigating);
+            }
+            "compact_verifying" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Verifying);
+            }
+            "compact_waiting" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Waiting);
+            }
+            "compact_recovering" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Recovering);
+            }
+            "compact_failed" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Failed);
+            }
+            "compact_cancelled" => {
+                self.compact_hud = true;
+                self.shot_orb_override = Some(OrbState::Cancelled);
             }
             "compact_short" => {
                 self.compact_hud = true;
@@ -647,6 +685,37 @@ impl SkyDeskApp {
                     }
                     if self.working == Some(task_id) {
                         self.set_activity(ActivityKind::Info, line);
+                    }
+                }
+                EngineMsg::Stage { task_id, stage, detail } => {
+                    if self.working == Some(task_id) {
+                        self.last_auth_rev = crate::task_state::global().snapshot().revision;
+                        self.last_auth_stage_at = Some(Instant::now());
+                        if !detail.is_empty() && stage.is_executing() {
+                            self.set_activity(ActivityKind::Info, format!("{}: {detail}", stage.label()));
+                        }
+                    }
+                }
+                EngineMsg::Progress { task_id, text, stage } => {
+                    if self.working == Some(task_id) {
+                        let snap = crate::task_state::global().snapshot();
+                        let safe = crate::task_state::guard_response_consistency(stage, snap.verified, &text);
+                        if !safe.is_empty() {
+                            self.set_hud_message(
+                                safe.clone(),
+                                format!("SkyDesk · {}", stage.label()),
+                                MessageSource::Runtime,
+                                MessagePriority::Normal,
+                                Some(hud::RUNTIME_MSG_TTL),
+                                true,
+                            );
+                            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                                if task.status == TaskStatus::Working {
+                                    task.log.push(format!("{}  · [{}] {safe}", now_label(), stage.label()));
+                                }
+                            }
+                            self.set_activity(ActivityKind::Info, safe);
+                        }
                     }
                 }
                 EngineMsg::Done { task_id, result, restore } => {
@@ -1156,6 +1225,8 @@ impl SkyDeskApp {
         self.last_cancelled_at = Some(Instant::now());
         self.last_completed_at = None;
         self.last_error_at = None;
+        crate::task_state::global().cancel(self.working, message);
+        self.last_auth_stage_at = Some(Instant::now());
         self.hud_msg.clear_active_transient();
         self.last_esc_press = None;
         self.esc_hint_until = None;
@@ -1277,7 +1348,20 @@ impl SkyDeskApp {
             self.start_voice(ctx);
             return;
         }
-        // Mid-task steering: cancel any running task before launching the new one.
+        // Mid-task steering / interruption: cancel active runtime, controller & DAG workers,
+        // preserve session memory, and re-synchronize live desktop state before replanning!
+        let had_active = self.working.is_some()
+            || crate::task_state::global().current_stage().is_executing()
+            || execution::global().active_task().is_some();
+        if had_active {
+            agent::controller::global().trigger_cancel();
+            execution::global().cancel_all("Redirected to new instruction");
+            self.live_intent.reset();
+            crate::task_state::global().cancel(self.working, "Interrupted by new instruction");
+            let _ = crate::desktop_state::sync_now("interrupt_reassess");
+            self.last_auth_stage_at = Some(Instant::now());
+            agent::controller::global().reset_cancel();
+        }
         if let Some(old_id) = self.working.take() {
             if let Some(cancel) = self.active_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
@@ -1381,20 +1465,39 @@ impl SkyDeskApp {
                         self.active_pause = Some(pause.clone());
                         self.working = Some(id);
                         self.working_since = Some(Instant::now());
-                        self.set_activity(ActivityKind::Info, format!("Thinking via {}…", cfg.ai_provider));
+                        let immediate_ack = crate::task_state::contextual_ack(
+                            &prompt_text,
+                            crate::task_state::ExecutionStage::Understanding,
+                        );
+                        self.set_hud_message(
+                            immediate_ack.clone(),
+                            "SkyDesk · Understanding",
+                            MessageSource::Runtime,
+                            MessagePriority::Normal,
+                            Some(hud::RUNTIME_MSG_TTL),
+                            true,
+                        );
+                        self.set_activity(ActivityKind::Info, immediate_ack);
                         self.save_tasks();
                         thread::spawn(move || {
-                            agent::runtime::run_turn_controlled(
+                            agent::runtime::run_parallel_turn(
                                 turn_id,
-                                &prompt_text,
-                                &history,
-                                &cfg,
-                                &cancel,
-                                &pause,
-                                &mut |ev| {
+                                prompt_text,
+                                history,
+                                cfg,
+                                cancel,
+                                pause,
+                                crate::task_state::global(),
+                                move |ev| {
                                     match ev {
                                         agent::runtime::AgentEvent::Status(s) => {
                                             let _ = tx.send(EngineMsg::Log { task_id: id, line: s });
+                                        }
+                                        agent::runtime::AgentEvent::Stage { stage, detail } => {
+                                            let _ = tx.send(EngineMsg::Stage { task_id: id, stage, detail });
+                                        }
+                                        agent::runtime::AgentEvent::Progress { text, stage } => {
+                                            let _ = tx.send(EngineMsg::Progress { task_id: id, text, stage });
                                         }
                                         agent::runtime::AgentEvent::LedgerUpdated(ledger) => {
                                             let _ = tx.send(EngineMsg::LedgerUpdated(ledger));
@@ -1735,7 +1838,12 @@ impl SkyDeskApp {
         }
     }
 
-    fn compute_hud_presentation(&self, now: Instant) -> HudPresentation {
+    fn compute_hud_presentation(&mut self, now: Instant) -> HudPresentation {
+        let auth = crate::task_state::global().snapshot();
+        if auth.revision != self.last_auth_rev {
+            self.last_auth_rev = auth.revision;
+            self.last_auth_stage_at = Some(now);
+        }
         let inputs = HudInputs {
             now,
             runtime_working: self.working.is_some(),
@@ -1759,6 +1867,9 @@ impl SkyDeskApp {
             screen_live_active: self.screen_live_active,
             mic_rms: self.mic_audio.fresh(now),
             tts_rms: self.tts_audio.fresh(now),
+            authoritative_stage: Some(auth.stage),
+            authoritative_detail: if auth.detail.is_empty() { None } else { Some(auth.detail) },
+            authoritative_updated_at: self.last_auth_stage_at,
             shot_override: self.shot_orb_override,
         };
         HudPresentation::compute(&inputs, &self.hud_msg)
@@ -1915,12 +2026,12 @@ impl SkyDeskApp {
         );
         p.rect_stroke(pill_rect, pill_radius, Stroke::new(1.0_f32, white_a(230)), StrokeKind::Inside);
 
-        let text_col = if pres.state == OrbState::Error {
-            ERROR_RED
-        } else if pres.state == OrbState::Success {
-            OK_GREEN
-        } else {
-            TEXT
+        let text_col = match pres.state {
+            OrbState::Error | OrbState::Failed => ERROR_RED,
+            OrbState::Success => OK_GREEN,
+            OrbState::Recovering => WARN_AMBER,
+            OrbState::Cancelled => TEXT_SECONDARY,
+            _ => TEXT,
         };
         let has_right = pres.show_stop || pres.show_working_ring;
         let text_x = if has_right { pill_rect.left() + 13.0 } else { pill_rect.center().x };
@@ -2143,9 +2254,11 @@ impl SkyDeskApp {
         let st_dot_col = match self.orb_ctrl.state {
             OrbState::Idle => OK_GREEN,
             OrbState::Listening | OrbState::Understanding | OrbState::Speaking => ACCENT,
-            OrbState::Working => CYAN_GLOW,
+            OrbState::Thinking | OrbState::Observing | OrbState::Navigating | OrbState::Working | OrbState::Verifying => CYAN_GLOW,
+            OrbState::Waiting | OrbState::Recovering => WARN_AMBER,
             OrbState::Success => OK_GREEN,
-            OrbState::Error => ERROR_RED,
+            OrbState::Cancelled => TEXT_TERTIARY,
+            OrbState::Failed | OrbState::Error => ERROR_RED,
         };
         let st_rect = Rect::from_min_size(
             Pos2::new(nav_inner.left(), nav_rect.bottom() - 40.0),
@@ -3742,6 +3855,14 @@ impl SkyDeskApp {
                     }
                     self.live_in_buf.push_str(text.trim());
                     self.live_in_updated_at = Some(Instant::now());
+                    if !crate::task_state::global().current_stage().is_executing() {
+                        crate::task_state::global().set_stage(
+                            None,
+                            crate::task_state::ExecutionStage::Understanding,
+                            "Understanding speech…",
+                        );
+                        self.last_auth_stage_at = Some(Instant::now());
+                    }
                     self.set_hud_message(
                         self.live_in_buf.clone(),
                         "You (Live)",
@@ -3841,6 +3962,10 @@ impl SkyDeskApp {
                         self.conversations.save();
                     }
                     diagnostics::record(0, "live_interrupted", true, "Playback cleared");
+                    if crate::task_state::global().current_stage().is_executing() {
+                        crate::task_state::global().cancel(None, "Interrupted by you");
+                        self.last_auth_stage_at = Some(Instant::now());
+                    }
                     self.set_activity(ActivityKind::Info, "Interrupted — listening.");
                 }
                 LiveEvent::ToolCall { call_id, name, args } => {
@@ -3980,6 +4105,8 @@ impl SkyDeskApp {
                         }
                         let reason = format!("Consequential action `{}` with {}", call.name, call.arguments);
                         let pending = self.approvals.create(call.clone(), reason.clone(), "live");
+                        crate::task_state::global().set_stage(None, crate::task_state::ExecutionStage::Waiting, format!("Approval needed: {}", call.name));
+                        self.last_auth_stage_at = Some(Instant::now());
                         diagnostics::record(exec_id, "approval_created", true, format!("id={} tool={}", pending.id, call.name));
                         self.set_activity(ActivityKind::Warn, format!("Approve `{}`? Click Approve or say yes.", call.name));
                         if let Some(live) = self.live.as_mut() {
@@ -4014,6 +4141,9 @@ impl SkyDeskApp {
                     let tx = self.live_tool_tx.clone();
                     let ctx2 = ctx.clone();
                     let needs_obs = agent::tools::needs_post_action_observation(&name);
+                    let live_stage = crate::task_state::ExecutionStage::classify_tool(&name);
+                    crate::task_state::global().set_stage(None, live_stage, format!("{}…", name));
+                    self.last_auth_stage_at = Some(Instant::now());
                     if is_mut && agent::controller::is_precision_tool(&name) && share_screen {
                         self.screen_sched.enter_precision_mode(8, self.settings.precision_capture_fps);
                     }
@@ -4043,6 +4173,7 @@ impl SkyDeskApp {
                         let mut obs_error = String::new();
                         if is_mut {
                             if needs_obs && share_screen {
+                                crate::task_state::global().set_stage(None, crate::task_state::ExecutionStage::Verifying, format!("Verifying {}…", call.name));
                                 thread::sleep(Duration::from_millis(settle_ms));
                                 let (obs, frame) = screen_perception::capture_post_action_observation(
                                     exec_id,
@@ -4074,21 +4205,37 @@ impl SkyDeskApp {
                             if is_mut {
                                 agent::controller::global().record_failure(&res.name, &call.arguments);
                             }
+                            crate::task_state::global().record_error(&res.output);
+                            crate::task_state::global().set_stage(
+                                None,
+                                crate::task_state::ExecutionStage::Recovering,
+                                format!("Retrying after {} error…", res.name),
+                            );
                             "failed"
                         } else if res.verified {
+                            crate::task_state::global().record_action_completed(res.name.clone(), true);
+                            crate::task_state::global().finish_verified(None, format!("{} verified", res.name));
                             "verified"
                         } else if observed {
+                            crate::task_state::global().record_action_completed(res.name.clone(), false);
+                            crate::task_state::global().set_stage(
+                                None,
+                                crate::task_state::ExecutionStage::Verifying,
+                                format!("Checking {} result…", res.name),
+                            );
                             "unverified"
                         } else {
+                            crate::task_state::global().record_action_completed(res.name.clone(), false);
                             "not_observed"
                         };
+                        let auth_now = crate::task_state::global().snapshot();
                         diagnostics::record(
                             exec_id,
                             "live_tool_result",
                             res.ok,
                             format!(
-                                "{} exec=#{exec_id} tier={} moved_mouse={} ok={} obs={}({obs_id}) ver={ver_state} {}ms",
-                                res.name, res.tier, res.moved_physical_cursor, res.ok, observed, res.elapsed_ms
+                                "{} exec=#{exec_id} tier={} moved_mouse={} ok={} obs={}({obs_id}) ver={ver_state} stage={} {}ms",
+                                res.name, res.tier, res.moved_physical_cursor, res.ok, observed, auth_now.stage.as_str(), res.elapsed_ms
                             ),
                         );
                         let payload = serde_json::json!({
@@ -4098,6 +4245,8 @@ impl SkyDeskApp {
                             "observed": observed,
                             "verified": res.verified,
                             "verification_state": ver_state,
+                            "current_stage": auth_now.stage.as_str(),
+                            "stage_label": auth_now.stage.label(),
                             "ok": res.ok,
                             "tier": res.tier,
                             "moved_physical_cursor": res.moved_physical_cursor,
@@ -4332,23 +4481,43 @@ impl SkyDeskApp {
 
     fn poll_execution_events(&mut self) {
         let evs = execution::global().recent_events(self.last_exec_event_seq, 12);
+        let shared = crate::task_state::global();
         for ev in evs {
             self.last_exec_event_seq = self.last_exec_event_seq.max(ev.seq);
+            self.last_auth_stage_at = Some(Instant::now());
             match ev.kind {
-                execution::TaskEventKind::TaskCreated
-                | execution::TaskEventKind::PlanCreated
-                | execution::TaskEventKind::WorkerStarted
-                | execution::TaskEventKind::ActionCompleted
-                | execution::TaskEventKind::ObservationUpdated
-                | execution::TaskEventKind::TaskResumed
-                | execution::TaskEventKind::TaskRedirected => {
+                execution::TaskEventKind::TaskCreated | execution::TaskEventKind::PlanCreated => {
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Thinking, ev.message.clone());
                     self.set_activity(ActivityKind::Info, ev.message);
                 }
-                execution::TaskEventKind::RecoveryStarted
-                | execution::TaskEventKind::UserInterventionDetected
+                execution::TaskEventKind::ObservationUpdated => {
+                    shared.record_observation(&ev.message);
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Observing, ev.message.clone());
+                    self.set_activity(ActivityKind::Info, ev.message);
+                }
+                execution::TaskEventKind::WorkerStarted | execution::TaskEventKind::ActionStarted => {
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Working, ev.message.clone());
+                    if !matches!(ev.kind, execution::TaskEventKind::ActionStarted) {
+                        self.set_activity(ActivityKind::Info, ev.message);
+                    }
+                }
+                execution::TaskEventKind::ActionCompleted => {
+                    shared.record_action_completed(ev.message.clone(), true);
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Verifying, ev.message.clone());
+                    self.set_activity(ActivityKind::Info, ev.message);
+                }
+                execution::TaskEventKind::TaskResumed | execution::TaskEventKind::TaskRedirected => {
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Thinking, ev.message.clone());
+                    self.set_activity(ActivityKind::Info, ev.message);
+                }
+                execution::TaskEventKind::RecoveryStarted => {
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Recovering, ev.message.clone());
+                    self.set_activity(ActivityKind::Warn, ev.message);
+                }
+                execution::TaskEventKind::UserInterventionDetected
                 | execution::TaskEventKind::ApprovalRequired
-                | execution::TaskEventKind::TaskPaused
-                | execution::TaskEventKind::TaskCancelled => {
+                | execution::TaskEventKind::TaskPaused => {
+                    shared.set_stage(None, crate::task_state::ExecutionStage::Waiting, ev.message.clone());
                     self.set_activity(ActivityKind::Warn, ev.message.clone());
                     if matches!(ev.kind, execution::TaskEventKind::ApprovalRequired) {
                         self.set_hud_message(
@@ -4361,7 +4530,12 @@ impl SkyDeskApp {
                         );
                     }
                 }
+                execution::TaskEventKind::TaskCancelled => {
+                    shared.cancel(None, ev.message.clone());
+                    self.set_activity(ActivityKind::Warn, ev.message);
+                }
                 execution::TaskEventKind::TaskCompleted => {
+                    shared.finish_verified(None, ev.message.clone());
                     self.last_completed_at = Some(Instant::now());
                     self.set_activity(ActivityKind::Success, ev.message.clone());
                     self.set_hud_message(
@@ -4374,6 +4548,7 @@ impl SkyDeskApp {
                     );
                 }
                 execution::TaskEventKind::TaskFailed => {
+                    shared.fail(None, ev.message.clone());
                     self.last_error_at = Some(Instant::now());
                     self.set_activity(ActivityKind::Error, ev.message.clone());
                     self.set_hud_message(
@@ -4385,7 +4560,6 @@ impl SkyDeskApp {
                         true,
                     );
                 }
-                execution::TaskEventKind::ActionStarted => {}
             }
         }
     }

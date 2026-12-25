@@ -766,9 +766,22 @@ def run_cmd(req: dict) -> dict:
             const beforeRect = el.getBoundingClientRect();
             const wasVisible = inView(beforeRect);
             const beforeY = window.scrollY || 0;
+            const scrollAncestors = [];
+            let cur = el.parentElement;
+            while (cur) {{
+                if (cur.scrollHeight > cur.clientHeight + 1 || cur.scrollWidth > cur.clientWidth + 1) {{
+                    scrollAncestors.push({{node: cur, top: cur.scrollTop, left: cur.scrollLeft}});
+                }}
+                cur = cur.parentElement;
+            }}
             if (!wasVisible) el.scrollIntoView({{block: 'center', inline: 'nearest', behavior: 'instant'}});
             const afterRect = el.getBoundingClientRect();
             const nowVisible = inView(afterRect);
+            const windowScrolled = Math.abs((window.scrollY || 0) - beforeY) > 1;
+            const nestedScrolled = scrollAncestors.some(a =>
+                Math.abs(a.node.scrollTop - a.top) > 1 || Math.abs(a.node.scrollLeft - a.left) > 1
+            );
+            const rectMoved = Math.abs(afterRect.top - beforeRect.top) > 1 || Math.abs(afterRect.left - beforeRect.left) > 1;
             const cx = afterRect.left + afterRect.width / 2;
             const cy = afterRect.top + afterRect.height / 2;
             const hit = (cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)
@@ -778,7 +791,8 @@ def run_cmd(req: dict) -> dict:
                 ok: true,
                 verified: nowVisible,
                 already_visible: wasVisible,
-                scrolled: Math.abs((window.scrollY || 0) - beforeY) > 1,
+                scrolled: windowScrolled || nestedScrolled || rectMoved,
+                nested_scrolled: nestedScrolled,
                 in_viewport: nowVisible,
                 obstructed: obstructed,
                 obstructed_by: obstructed && hit ? (hit.id || hit.className || hit.tagName) : '',

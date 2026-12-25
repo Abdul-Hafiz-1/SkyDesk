@@ -66,9 +66,17 @@ pub enum OrbState {
     Idle,
     Listening,
     Understanding,
+    Thinking,
+    Observing,
+    Navigating,
     Working,
+    Verifying,
+    Waiting,
+    Recovering,
     Speaking,
     Success,
+    Failed,
+    Cancelled,
     Error,
 }
 
@@ -78,15 +86,35 @@ impl OrbState {
             Self::Idle => "Ready",
             Self::Listening => "Listening",
             Self::Understanding => "Understanding",
+            Self::Thinking => "Thinking",
+            Self::Observing => "Observing",
+            Self::Navigating => "Navigating",
             Self::Working => "Working",
+            Self::Verifying => "Verifying",
+            Self::Waiting => "Waiting",
+            Self::Recovering => "Recovering",
             Self::Speaking => "Speaking",
             Self::Success => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
             Self::Error => "Needs attention",
         }
     }
 
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Listening | Self::Understanding | Self::Working | Self::Speaking)
+        matches!(
+            self,
+            Self::Listening
+                | Self::Understanding
+                | Self::Thinking
+                | Self::Observing
+                | Self::Navigating
+                | Self::Working
+                | Self::Verifying
+                | Self::Waiting
+                | Self::Recovering
+                | Self::Speaking
+        )
     }
 
     fn target_energy(self) -> f32 {
@@ -94,10 +122,17 @@ impl OrbState {
             Self::Idle => 0.18,
             Self::Listening => 0.78,
             Self::Understanding => 0.65,
+            Self::Thinking => 0.72,
+            Self::Observing => 0.68,
+            Self::Navigating => 0.80,
             Self::Working => 0.90,
+            Self::Verifying => 0.76,
+            Self::Waiting => 0.42,
+            Self::Recovering => 0.74,
             Self::Speaking => 0.82,
             Self::Success => 0.70,
-            Self::Error => 0.55,
+            Self::Failed | Self::Error => 0.55,
+            Self::Cancelled => 0.35,
         }
     }
 
@@ -107,10 +142,17 @@ impl OrbState {
             Self::Idle => [0.32, 0.68, 0.98],
             Self::Listening => [0.16, 0.75, 1.00],
             Self::Understanding => [0.24, 0.60, 0.98],
+            Self::Thinking => [0.26, 0.58, 0.96],
+            Self::Observing => [0.18, 0.72, 0.96],
+            Self::Navigating => [0.15, 0.66, 0.98],
             Self::Working => [0.12, 0.56, 0.98],
+            Self::Verifying => [0.14, 0.72, 0.82],
+            Self::Waiting => [0.72, 0.64, 0.42],
+            Self::Recovering => [0.84, 0.60, 0.24],
             Self::Speaking => [0.22, 0.80, 0.98],
             Self::Success => [0.11, 0.72, 0.58],
-            Self::Error => [0.82, 0.34, 0.38],
+            Self::Failed | Self::Error => [0.82, 0.34, 0.38],
+            Self::Cancelled => [0.56, 0.62, 0.72],
         }
     }
 }
@@ -190,8 +232,8 @@ impl OrbController {
             return false;
         }
         match self.state {
-            OrbState::Idle => false, // gentle slow repaint handled by UI throttle
-            OrbState::Success | OrbState::Error => self.state_elapsed < 1.1,
+            OrbState::Idle | OrbState::Waiting => false, // gentle/still — never wastes CPU
+            OrbState::Success | OrbState::Error | OrbState::Failed | OrbState::Cancelled => self.state_elapsed < 1.1,
             _ => true,
         }
     }
@@ -434,7 +476,13 @@ pub fn paint_orb_controlled(painter: &Painter, center: Pos2, diameter: f32, ctrl
                 (0.0, s, None)
             }
             OrbState::Understanding => (0.0, 1.0 + 0.012 * (t * 1.6).sin(), None),
+            OrbState::Thinking => (0.0, 1.0 + 0.011 * (t * 1.3).sin(), None),
+            OrbState::Observing => (0.0, 1.0 + 0.010 * (t * 1.9).sin(), None),
+            OrbState::Navigating => (0.0, 1.0 + 0.013 * (t * 2.0).cos(), None),
             OrbState::Working => (0.0, 1.0 + 0.014 * (t * 1.8).cos(), None),
+            OrbState::Verifying => (0.0, 1.0 + 0.011 * (t * 2.1).sin(), None),
+            OrbState::Waiting => (0.0, 1.0, None),
+            OrbState::Recovering => (0.0, 1.0 + 0.012 * (t * 2.2).cos(), None),
             // Real TTS / playback RMS ONLY — never synthesize an imaginary waveform!
             OrbState::Speaking => {
                 let s = if ctrl.has_real_audio {
@@ -449,11 +497,12 @@ pub fn paint_orb_controlled(painter: &Painter, center: Pos2, diameter: f32, ctrl
                 let rg = if p < 1.0 { Some((p, rgba(0x12, 0x9B, 0x6C, ((1.0 - p) * 95.0) as u8))) } else { None };
                 (0.0, 1.0 + 0.028 * (p * std::f32::consts::PI).sin(), rg)
             }
-            OrbState::Error => {
+            OrbState::Error | OrbState::Failed => {
                 let p = (se / 0.65).clamp(0.0, 1.0);
                 let rg = if p < 1.0 { Some((p, rgba(0xD1, 0x3F, 0x4B, ((1.0 - p) * 85.0) as u8))) } else { None };
                 (0.0, 1.0 + 0.016 * (p * std::f32::consts::PI).sin(), rg)
             }
+            OrbState::Cancelled => (0.0, 1.0, None),
         }
     };
 
@@ -470,10 +519,17 @@ pub fn paint_orb_controlled(painter: &Painter, center: Pos2, diameter: f32, ctrl
         OrbState::Idle => Color32::from_rgba_unmultiplied(245, 250, 255, 240),
         OrbState::Listening => Color32::from_rgba_unmultiplied(220, 248, 255, 255),
         OrbState::Understanding => Color32::from_rgba_unmultiplied(225, 238, 255, 255),
+        OrbState::Thinking => Color32::from_rgba_unmultiplied(218, 232, 255, 255),
+        OrbState::Observing => Color32::from_rgba_unmultiplied(208, 244, 255, 255),
+        OrbState::Navigating => Color32::from_rgba_unmultiplied(212, 240, 255, 255),
         OrbState::Working => Color32::from_rgba_unmultiplied(210, 236, 255, 255),
+        OrbState::Verifying => Color32::from_rgba_unmultiplied(195, 246, 242, 255),
+        OrbState::Waiting => Color32::from_rgba_unmultiplied(248, 242, 224, 245),
+        OrbState::Recovering => Color32::from_rgba_unmultiplied(255, 226, 178, 250),
         OrbState::Speaking => Color32::from_rgba_unmultiplied(220, 252, 255, 255),
         OrbState::Success => Color32::from_rgba_unmultiplied(150, 245, 215, 250),
-        OrbState::Error => Color32::from_rgba_unmultiplied(255, 175, 180, 245),
+        OrbState::Error | OrbState::Failed => Color32::from_rgba_unmultiplied(255, 175, 180, 245),
+        OrbState::Cancelled => Color32::from_rgba_unmultiplied(220, 228, 238, 225),
     };
     let rect = Rect::from_center_size(c, Vec2::splat(draw_d));
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));

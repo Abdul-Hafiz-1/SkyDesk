@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+use crate::task_state::ExecutionStage;
 use crate::theme::OrbState;
 use egui::{Align, Color32, FontId, Galley, Pos2, Rect, TextFormat, Vec2};
 use std::sync::Arc;
@@ -330,6 +331,9 @@ pub struct HudInputs {
     pub screen_live_active: bool,
     pub mic_rms: Option<f32>,
     pub tts_rms: Option<f32>,
+    pub authoritative_stage: Option<ExecutionStage>,
+    pub authoritative_detail: Option<String>,
+    pub authoritative_updated_at: Option<Instant>,
     pub shot_override: Option<OrbState>,
 }
 
@@ -393,8 +397,28 @@ impl HudPresentation {
                 .map(|ts| now.saturating_duration_since(ts) < COMPLETED_HOLD)
                 .unwrap_or(false);
 
+        let auth_stage = inputs.authoritative_stage.unwrap_or(ExecutionStage::Idle);
+        let auth_active = auth_stage.is_executing();
+        let auth_terminal_fresh = auth_stage.is_terminal()
+            && inputs
+                .authoritative_updated_at
+                .map(|ts| {
+                    let hold = match auth_stage {
+                        ExecutionStage::Cancelled => CANCELLED_HOLD,
+                        ExecutionStage::Failed => ERROR_HOLD,
+                        ExecutionStage::Completed => COMPLETED_HOLD,
+                        _ => Duration::ZERO,
+                    };
+                    now.saturating_duration_since(ts) < hold
+                })
+                .unwrap_or(false);
+
         let state = if let Some(ov) = inputs.shot_override {
             ov
+        } else if auth_active {
+            // Authoritative execution pipeline ALWAYS wins so pill accurately reflects
+            // Understanding / Thinking / Observing / Navigating / Working / Verifying / Waiting / Recovering!
+            auth_stage.to_orb_state()
         } else if inputs.runtime_working {
             OrbState::Working
         } else if speaking {
@@ -403,6 +427,8 @@ impl HudPresentation {
             OrbState::Understanding
         } else if inputs.voice_listening || inputs.voice_starting {
             OrbState::Listening
+        } else if auth_terminal_fresh {
+            auth_stage.to_orb_state()
         } else if error_recent {
             OrbState::Error
         } else if completed_recent {
@@ -413,11 +439,27 @@ impl HudPresentation {
 
         let show_stop = matches!(
             state,
-            OrbState::Listening | OrbState::Understanding | OrbState::Speaking
+            OrbState::Listening | OrbState::Understanding | OrbState::Speaking | OrbState::Waiting
         );
-        let show_working_ring = state == OrbState::Working;
-        let sub_label = if state == OrbState::Working && msg.is_none() {
-            inputs.active_task_title.clone()
+        let show_working_ring = matches!(
+            state,
+            OrbState::Thinking
+                | OrbState::Observing
+                | OrbState::Navigating
+                | OrbState::Working
+                | OrbState::Verifying
+                | OrbState::Recovering
+        );
+        let sub_label = if show_working_ring || state == OrbState::Waiting {
+            if msg.is_none() {
+                inputs
+                    .authoritative_detail
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| inputs.active_task_title.clone())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -474,6 +516,20 @@ impl HudPresentation {
                 }
             }
         }
+        if auth_terminal_fresh {
+            if let Some(ts) = inputs.authoritative_updated_at {
+                let hold = match auth_stage {
+                    ExecutionStage::Cancelled => CANCELLED_HOLD,
+                    ExecutionStage::Failed => ERROR_HOLD,
+                    ExecutionStage::Completed => COMPLETED_HOLD,
+                    _ => Duration::ZERO,
+                };
+                let el = now.saturating_duration_since(ts);
+                if el < hold {
+                    push_exp(hold - el);
+                }
+            }
+        }
         if let Some(m) = msg {
             if let Some(rem) = m.remaining(now) {
                 push_exp(rem);
@@ -507,7 +563,15 @@ impl HudPresentation {
         }
         matches!(
             self.state,
-            OrbState::Listening | OrbState::Understanding | OrbState::Working | OrbState::Speaking
+            OrbState::Listening
+                | OrbState::Understanding
+                | OrbState::Thinking
+                | OrbState::Observing
+                | OrbState::Navigating
+                | OrbState::Working
+                | OrbState::Verifying
+                | OrbState::Recovering
+                | OrbState::Speaking
         )
     }
 }
@@ -835,6 +899,9 @@ mod tests {
             screen_live_active: false,
             mic_rms: None,
             tts_rms: None,
+            authoritative_stage: None,
+            authoritative_detail: None,
+            authoritative_updated_at: None,
             shot_override: None,
         }
     }
@@ -956,9 +1023,17 @@ mod tests {
             (OrbState::Idle, false, false),
             (OrbState::Listening, true, false),
             (OrbState::Understanding, true, false),
+            (OrbState::Thinking, false, true),
+            (OrbState::Observing, false, true),
+            (OrbState::Navigating, false, true),
             (OrbState::Working, false, true),
+            (OrbState::Verifying, false, true),
+            (OrbState::Waiting, true, false),
+            (OrbState::Recovering, false, true),
             (OrbState::Speaking, true, false),
             (OrbState::Success, false, false),
+            (OrbState::Failed, false, false),
+            (OrbState::Cancelled, false, false),
             (OrbState::Error, false, false),
         ] {
             let mut inp = base_inputs(t0);
@@ -1117,5 +1192,45 @@ mod tests {
             );
         }
         assert_eq!(slot.get(t0).unwrap().text, "Update #49");
+    }
+
+    #[test]
+    fn t13_authoritative_stage_drives_pill_over_stale_voice_flags() {
+        let t0 = Instant::now();
+        let slot = HudMessageSlot::default();
+        for (stage, expected_lbl) in [
+            (ExecutionStage::Thinking, "Thinking"),
+            (ExecutionStage::Observing, "Observing"),
+            (ExecutionStage::Navigating, "Navigating"),
+            (ExecutionStage::Working, "Working"),
+            (ExecutionStage::Verifying, "Verifying"),
+            (ExecutionStage::Waiting, "Waiting"),
+            (ExecutionStage::Recovering, "Recovering"),
+        ] {
+            let mut inp = base_inputs(t0);
+            inp.voice_listening = true;
+            inp.live_state_speaking = true;
+            inp.authoritative_stage = Some(stage);
+            inp.authoritative_detail = Some(format!("Detail for {expected_lbl}"));
+            inp.authoritative_updated_at = Some(t0);
+            let p = HudPresentation::compute(&inp, &slot);
+            assert_eq!(p.label, expected_lbl);
+            assert_eq!(p.sub_label.as_deref(), Some(format!("Detail for {expected_lbl}").as_str()));
+        }
+
+        // Terminal Cancelled / Failed / Completed hold cleanly then auto-expire to Ready
+        for (stage, expected_lbl, hold) in [
+            (ExecutionStage::Cancelled, "Cancelled", CANCELLED_HOLD),
+            (ExecutionStage::Failed, "Failed", ERROR_HOLD),
+            (ExecutionStage::Completed, "Completed", COMPLETED_HOLD),
+        ] {
+            let mut inp = base_inputs(t0);
+            inp.authoritative_stage = Some(stage);
+            inp.authoritative_updated_at = Some(t0);
+            assert_eq!(HudPresentation::compute(&inp, &slot).label, expected_lbl);
+
+            inp.now = t0 + hold + Duration::from_millis(20);
+            assert_eq!(HudPresentation::compute(&inp, &slot).state, OrbState::Idle);
+        }
     }
 }

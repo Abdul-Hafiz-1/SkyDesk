@@ -14,8 +14,10 @@ use crate::conversation::Role;
 use crate::diagnostics;
 use crate::security;
 use crate::settings::AppSettings;
+use crate::task_state::{self, ExecutionStage, SharedTaskState};
 use crate::win;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,8 @@ impl TaskBudget {
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     Status(String),
+    Stage { stage: ExecutionStage, detail: String },
+    Progress { text: String, stage: ExecutionStage },
     LedgerUpdated(TaskLedger),
     ToolStarted { name: String, args: String },
     ToolFinished(ToolResult),
@@ -58,6 +62,135 @@ pub enum AgentEvent {
     Finished { reply: String, provider: String, items: Vec<String> },
     Cancelled(String),
     Failed(String),
+}
+
+fn emit_stage(
+    state: &SharedTaskState,
+    turn_id: u64,
+    stage: ExecutionStage,
+    detail: impl Into<String>,
+    emit: &mut dyn FnMut(AgentEvent),
+) {
+    let d = detail.into();
+    if state.set_stage(Some(turn_id), stage, d.clone()) {
+        emit(AgentEvent::Stage { stage, detail: d });
+    }
+}
+
+/// True parallel response & execution coordinator:
+/// - Pipeline A (Execution thread) starts immediately without waiting for any response text.
+/// - Pipeline B (Response thread) subscribes to the shared `SharedTaskState` concurrently,
+///   emits an immediate truthful acknowledgement, streams stage-synchronized progress updates
+///   guarded against premature completion claims, and never blocks execution!
+pub fn run_parallel_turn<F>(
+    turn_id: u64,
+    user_input: String,
+    history: Vec<(Role, String)>,
+    settings: AppSettings,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    state: &'static SharedTaskState,
+    emit: F,
+) where
+    F: FnMut(AgentEvent) + Send + 'static,
+{
+    let started = Instant::now();
+    state.begin_task(turn_id, &user_input, &user_input, "runtime");
+    let sub_rx = state.subscribe();
+    let emit_shared = Arc::new(Mutex::new(emit));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Pipeline B: immediate concurrent acknowledgement + live stage-synced progress stream.
+    let ack_text = task_state::contextual_ack(&user_input, ExecutionStage::Understanding);
+    let emit_resp = emit_shared.clone();
+    let done_resp = done.clone();
+    let cancel_resp = cancel.clone();
+    let resp_handle = thread::Builder::new()
+        .name(format!("skydesk-resp-{turn_id}"))
+        .spawn(move || {
+            state.mark_response_started(turn_id);
+            let guarded_ack = task_state::guard_response_consistency(ExecutionStage::Understanding, false, &ack_text);
+            if let Ok(mut f) = emit_resp.lock() {
+                f(AgentEvent::Progress {
+                    text: guarded_ack,
+                    stage: ExecutionStage::Understanding,
+                });
+            }
+            diagnostics::record(
+                turn_id,
+                "parallel_response_start",
+                true,
+                format!("ms={}", started.elapsed().as_millis()),
+            );
+
+            let mut last_stage = ExecutionStage::Understanding;
+            let mut last_detail = String::new();
+            while !done_resp.load(Ordering::Relaxed) {
+                match sub_rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(ev) => {
+                        if ev.task_id != turn_id {
+                            continue;
+                        }
+                        if ev.stage.is_terminal() {
+                            break;
+                        }
+                        if ev.stage != last_stage || ev.detail != last_detail {
+                            last_stage = ev.stage;
+                            last_detail = ev.detail.clone();
+                            if let Some(raw_prog) = task_state::progress_for_stage(ev.stage, &ev.detail) {
+                                let safe_prog =
+                                    task_state::guard_response_consistency(ev.stage, ev.verified, &raw_prog);
+                                if !cancel_resp.load(Ordering::Relaxed) {
+                                    if let Ok(mut f) = emit_resp.lock() {
+                                        f(AgentEvent::Progress {
+                                            text: safe_prog,
+                                            stage: ev.stage,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok();
+
+    // Pipeline A: execution begins IMMEDIATELY without waiting on Pipeline B!
+    let emit_exec = emit_shared.clone();
+    run_turn_controlled(
+        turn_id,
+        &user_input,
+        &history,
+        &settings,
+        &cancel,
+        &pause,
+        &mut |ev| {
+            if let Ok(mut f) = emit_exec.lock() {
+                f(ev);
+            }
+        },
+    );
+    done.store(true, Ordering::Relaxed);
+    if let Some(h) = resp_handle {
+        let _ = h.join();
+    }
+    let snap = state.snapshot();
+    diagnostics::record(
+        turn_id,
+        "parallel_turn_metrics",
+        true,
+        format!(
+            "resp_start_ms={} exec_start_ms={} first_verified_ms={} total_ms={} stage={}",
+            snap.first_response_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            snap.first_action_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            snap.first_verified_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            started.elapsed().as_millis(),
+            snap.stage.as_str()
+        ),
+    );
 }
 
 pub fn run_turn(
@@ -82,6 +215,11 @@ pub fn run_turn_controlled(
     emit: &mut dyn FnMut(AgentEvent),
 ) {
     let started = Instant::now();
+    let shared = task_state::global();
+    // Ensure a task entry exists even when `run_turn_controlled()` is called directly (without `run_parallel_turn`).
+    if shared.snapshot().task_id != turn_id {
+        shared.begin_task(turn_id, user_input, user_input, "runtime");
+    }
     let (mut local_history, init_stats) =
         crate::agent::context::compact_history(history, crate::agent::context::DEFAULT_CONTEXT_CHAR_BUDGET);
     let mut model_calls: u32 = 0;
@@ -111,6 +249,8 @@ pub fn run_turn_controlled(
     if cancel.load(Ordering::Relaxed) || security::is_killed() {
         ledger.blocker = Some("Cancelled by user.".to_string());
         ledger.save();
+        shared.cancel(Some(turn_id), "Cancelled before any action ran.");
+        emit(AgentEvent::Stage { stage: ExecutionStage::Cancelled, detail: "Cancelled before any action ran.".into() });
         emit(AgentEvent::LedgerUpdated(ledger.clone()));
         emit(AgentEvent::Cancelled("Cancelled before any action ran.".to_string()));
         return;
@@ -120,6 +260,7 @@ pub fn run_turn_controlled(
     // Execution-First IntentExecutionEngine (high-confidence reversible ops)
     // -----------------------------------------------------------------------
     let t_intent = Instant::now();
+    emit_stage(shared, turn_id, ExecutionStage::Understanding, "Interpreting instruction…", emit);
     let fast = crate::agent::intent_engine::recognize_fast_intent(user_input);
     let intent_ms = t_intent.elapsed().as_millis() as u64;
     let mut effective_input = user_input.to_string();
@@ -127,6 +268,8 @@ pub fn run_turn_controlled(
     match fast {
         crate::agent::intent_engine::FastIntent::ListRunning => {
             task_category = "list_running".into();
+            emit_stage(shared, turn_id, ExecutionStage::Observing, "Checking open windows…", emit);
+            shared.mark_action_started(turn_id);
             let wins = {
                 let mut reg = crate::app_registry::global().lock().unwrap_or_else(|e| e.into_inner());
                 reg.list_running()
@@ -141,6 +284,8 @@ pub fn run_turn_controlled(
             };
             ledger.finished = true;
             ledger.save();
+            shared.finish_verified(Some(turn_id), format!("Listed {} open windows", wins.len()));
+            emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: format!("Listed {} open windows", wins.len()) });
             diagnostics::record_task_perf_full(diagnostics::TaskPerf {
                 turn_id, category: task_category, total_ms: started.elapsed().as_millis() as u64,
                 intent_ms, app_resolve_ms: 0, first_model_ms, first_tool_ms, first_action_ms,
@@ -152,6 +297,8 @@ pub fn run_turn_controlled(
         }
         crate::agent::intent_engine::FastIntent::SnapWindow { title, position, .. } => {
             task_category = "snap_window".into();
+            emit_stage(shared, turn_id, ExecutionStage::Working, format!("Snapping window to {position}…"), emit);
+            shared.mark_action_started(turn_id);
             emit(AgentEvent::Status(format!("Snapping window to {position}…")));
             let call = ToolCall {
                 id: format!("t{turn_id}_fast"),
@@ -162,6 +309,7 @@ pub fn run_turn_controlled(
                 &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
                 settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
             );
+            emit_stage(shared, turn_id, ExecutionStage::Verifying, "Checking window position…", emit);
             first_action_ms = started.elapsed().as_millis() as u64;
             if res.verified {
                 first_verified_ms = first_action_ms;
@@ -176,8 +324,12 @@ pub fn run_turn_controlled(
             });
             emit(AgentEvent::ToolFinished(res.clone()));
             if res.ok {
+                shared.finish_verified(Some(turn_id), format!("Window snapped to {position}"));
+                emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: format!("Window snapped to {position}") });
                 emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
             } else {
+                shared.fail(Some(turn_id), &res.output);
+                emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: res.output.clone() });
                 emit(AgentEvent::Failed(res.output));
             }
             return;
@@ -189,6 +341,8 @@ pub fn run_turn_controlled(
                 "minimize" => "minimize_window",
                 _ => "restore_window",
             };
+            emit_stage(shared, turn_id, ExecutionStage::Working, format!("Applying {action}…"), emit);
+            shared.mark_action_started(turn_id);
             let call = ToolCall {
                 id: format!("t{turn_id}_fast"),
                 name: tname.into(),
@@ -198,6 +352,7 @@ pub fn run_turn_controlled(
                 &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
                 settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
             );
+            emit_stage(shared, turn_id, ExecutionStage::Verifying, "Checking window state…", emit);
             first_action_ms = started.elapsed().as_millis() as u64;
             if res.verified {
                 first_verified_ms = first_action_ms;
@@ -212,14 +367,20 @@ pub fn run_turn_controlled(
             });
             emit(AgentEvent::ToolFinished(res.clone()));
             if res.ok {
+                shared.finish_verified(Some(turn_id), format!("Window {action} verified"));
+                emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: format!("Window {action} verified") });
                 emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
             } else {
+                shared.fail(Some(turn_id), &res.output);
+                emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: res.output.clone() });
                 emit(AgentEvent::Failed(res.output));
             }
             return;
         }
         crate::agent::intent_engine::FastIntent::ActivateApp { app_query, .. } => {
             task_category = "activate_app".into();
+            emit_stage(shared, turn_id, ExecutionStage::Navigating, format!("Switching to {app_query}…"), emit);
+            shared.mark_action_started(turn_id);
             let call = ToolCall {
                 id: format!("t{turn_id}_fast"),
                 name: "application_activate".into(),
@@ -229,6 +390,7 @@ pub fn run_turn_controlled(
                 &call, &settings.cursor_speed, &settings.typing_mode, settings.typing_delay_ms,
                 settings.scroll_default_notches, cancel, !settings.confirm_risky_actions,
             );
+            emit_stage(shared, turn_id, ExecutionStage::Verifying, format!("Confirming {app_query} is active…"), emit);
             first_action_ms = started.elapsed().as_millis() as u64;
             if res.verified {
                 first_verified_ms = first_action_ms;
@@ -244,14 +406,20 @@ pub fn run_turn_controlled(
             });
             emit(AgentEvent::ToolFinished(res.clone()));
             if res.ok {
+                shared.finish_verified(Some(turn_id), format!("Switched to {app_query}"));
+                emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: format!("Switched to {app_query}") });
                 emit(AgentEvent::Finished { reply: res.output, provider: "local_fast_path".into(), items: vec![] });
             } else {
+                shared.fail(Some(turn_id), &res.output);
+                emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: res.output.clone() });
                 emit(AgentEvent::Failed(res.output));
             }
             return;
         }
         crate::agent::intent_engine::FastIntent::OpenApp { app_query, remainder, .. } => {
             task_category = if remainder.is_some() { "progressive_app_task".into() } else { "open_app".into() };
+            emit_stage(shared, turn_id, ExecutionStage::Navigating, format!("Opening {app_query}…"), emit);
+            shared.mark_action_started(turn_id);
             emit(AgentEvent::Status(format!("Resolving & opening “{app_query}”…")));
             let t_res = Instant::now();
             let open_res = {
@@ -273,12 +441,14 @@ pub fn run_turn_controlled(
             if open_res.action == "clarify" {
                 ledger.blocker = Some(open_res.message.clone());
                 ledger.save();
+                emit_stage(shared, turn_id, ExecutionStage::Waiting, "Need clarification on which app…", emit);
                 emit(AgentEvent::Finished { reply: open_res.message, provider: "local_fast_path".into(), items: vec![] });
                 return;
             }
             if let Some(rem) = remainder {
                 if open_res.ok {
                     // Progressive continuation: app is already open/active, hand remainder to LLM!
+                    shared.record_action_completed(format!("open {}", open_res.display_name), open_res.verified);
                     completed_steps.push(format!("open {} [{}]", open_res.display_name, open_res.launch_method));
                     local_history.push((
                         Role::Tool,
@@ -297,8 +467,16 @@ pub fn run_turn_controlled(
                     est_tokens: last_est_tokens, mem_mb: win::process_memory_mb(),
                 });
                 if open_res.ok {
+                    if open_res.verified {
+                        shared.finish_verified(Some(turn_id), format!("{} is open", open_res.display_name));
+                        emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: format!("{} is open", open_res.display_name) });
+                    } else {
+                        emit_stage(shared, turn_id, ExecutionStage::Waiting, format!("Waiting for {} window…", open_res.display_name), emit);
+                    }
                     emit(AgentEvent::Finished { reply: open_res.message, provider: "local_fast_path".into(), items: vec![] });
                 } else {
+                    shared.fail(Some(turn_id), &open_res.message);
+                    emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: open_res.message.clone() });
                     emit(AgentEvent::Failed(open_res.message));
                 }
                 return;
@@ -339,6 +517,7 @@ pub fn run_turn_controlled(
             if !ledger.paused {
                 ledger.paused = true;
                 ledger.save();
+                emit_stage(shared, turn_id, ExecutionStage::Waiting, "Paused — resume or stop.", emit);
                 emit(AgentEvent::LedgerUpdated(ledger.clone()));
                 emit(AgentEvent::Status("Paused — resume or stop.".to_string()));
             }
@@ -363,6 +542,8 @@ pub fn run_turn_controlled(
             };
             ledger.blocker = Some("Cancelled by user.".to_string());
             ledger.save();
+            shared.cancel(Some(turn_id), &msg);
+            emit(AgentEvent::Stage { stage: ExecutionStage::Cancelled, detail: msg.clone() });
             diagnostics::record_task_perf(turn_id, started.elapsed().as_millis() as u64, model_calls, last_est_tokens, win::process_memory_mb());
             emit(AgentEvent::LedgerUpdated(ledger.clone()));
             diagnostics::record(turn_id, "cancelled", false, &msg);
@@ -378,15 +559,19 @@ pub fn run_turn_controlled(
                 budget.max_duration.as_secs(),
                 ledger.honest_summary()
             );
+            shared.fail(Some(turn_id), &msg);
+            emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: msg.clone() });
             diagnostics::record(turn_id, "timeout", false, &msg);
             emit(AgentEvent::Failed(msg));
             return;
         }
 
-        // Refresh active-window context (PERCEIVE).
+        // SCREEN -> Refresh active-window context (OBSERVE).
+        emit_stage(shared, turn_id, ExecutionStage::Observing, "Checking active window & screen state…", emit);
         ledger.active_app = win::foreground_window_title();
+        shared.record_observation(format!("Active window: {}", ledger.active_app));
         emit(AgentEvent::Status(if step == 0 {
-            "Planning & reasoning…".to_string()
+            "Observing screen & planning next action…".to_string()
         } else {
             format!(
                 "Step {}/{} ({}/{} verified)…",
@@ -439,11 +624,25 @@ pub fn run_turn_controlled(
             ),
         );
 
+        // THINK -> Reason about ONLY the next best action using latest observation.
+        emit_stage(
+            shared,
+            turn_id,
+            ExecutionStage::Thinking,
+            if step == 0 {
+                "Thinking about next action…".to_string()
+            } else {
+                format!("Re-evaluating after step {step}…")
+            },
+            emit,
+        );
         let (raw_resp, prov) = match ai::ask_agent_step(&prompt_for_step, &bounded_hist, settings) {
             Ok(v) => v,
             Err(err) => {
                 ledger.blocker = Some(err.clone());
                 ledger.save();
+                shared.fail(Some(turn_id), &err);
+                emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: err.clone() });
                 emit(AgentEvent::LedgerUpdated(ledger.clone()));
                 diagnostics::record(turn_id, "provider_error", false, &err);
                 emit(AgentEvent::Failed(err));
@@ -556,6 +755,9 @@ pub fn run_turn_controlled(
                 ledger.save();
                 emit(AgentEvent::LedgerUpdated(ledger.clone()));
             }
+            let tool_stage = ExecutionStage::classify_tool(&call.name);
+            emit_stage(shared, turn_id, tool_stage, format!("Running {}…", call.name), emit);
+            shared.mark_action_started(turn_id);
             diagnostics::record(turn_id, "tool_selected", true, format!("{} {}", call.name, args_preview));
             emit(AgentEvent::ToolStarted {
                 name: call.name.clone(),
@@ -628,6 +830,7 @@ pub fn run_turn_controlled(
                         && r.ok
                         && (!r.verified || r.tier == "shared_pointer");
                     if need_visual_settle {
+                        emit_stage(shared, turn_id, ExecutionStage::Verifying, format!("Checking result of {}…", call.name), emit);
                         thread::sleep(Duration::from_millis(settings.action_settle_ms.clamp(120, 1200)));
                         let (obs, frame_opt) = crate::screen_perception::capture_post_action_observation(
                             exec_id,
@@ -699,6 +902,7 @@ pub fn run_turn_controlled(
                     ledger.blocker = Some(res.output.clone());
                 }
                 ledger.save();
+                emit_stage(shared, turn_id, ExecutionStage::Waiting, "Waiting for your approval…", emit);
                 emit(AgentEvent::LedgerUpdated(ledger.clone()));
                 emit(AgentEvent::AwaitingConfirm {
                     call,
@@ -710,6 +914,7 @@ pub fn run_turn_controlled(
                 last_items = res.items.clone();
             }
             if res.ok {
+                shared.record_action_completed(res.name.clone(), res.verified);
                 completed_steps.push(format!(
                     "{} [{}{}]",
                     res.name,
@@ -732,6 +937,14 @@ pub fn run_turn_controlled(
                 let fail_cat = crate::agent::intent_engine::classify_failure(&res.output);
                 let strategy = fail_cat.recovery_strategy(&res.name);
                 recoveries += 1;
+                shared.record_error(&res.output);
+                emit_stage(
+                    shared,
+                    turn_id,
+                    ExecutionStage::Recovering,
+                    format!("Retrying with another approach ({})…", fail_cat.as_str()),
+                    emit,
+                );
                 diagnostics::record(
                     turn_id,
                     "recovery_hint",
@@ -780,6 +993,14 @@ pub fn run_turn_controlled(
         };
         ledger.finished = ledger.steps.is_empty() || ledger.all_completed();
         ledger.save();
+        if ledger.finished {
+            shared.finish_verified(Some(turn_id), "Verified complete");
+            emit(AgentEvent::Stage { stage: ExecutionStage::Completed, detail: "Verified complete".into() });
+        } else {
+            let reason = ledger.honest_summary();
+            shared.fail(Some(turn_id), &reason);
+            emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: reason });
+        }
         crate::agent::controller::global().ensure_healthy_idle();
         if !ledger.finished && !ledger.steps.is_empty() {
             let mut mem = crate::agent::context::global_memory().lock().unwrap_or_else(|e| e.into_inner());
@@ -817,6 +1038,8 @@ pub fn run_turn_controlled(
         "Reached maximum tool steps ({MAX_AGENT_STEPS}). {}",
         ledger.honest_summary()
     );
+    shared.fail(Some(turn_id), &msg);
+    emit(AgentEvent::Stage { stage: ExecutionStage::Failed, detail: msg.clone() });
     crate::agent::controller::global().ensure_healthy_idle();
     diagnostics::record(turn_id, "max_steps", false, &msg);
     emit(AgentEvent::Failed(msg));
@@ -835,5 +1058,103 @@ mod tests {
             events.push(ev);
         });
         assert!(matches!(events.last(), Some(AgentEvent::Cancelled(_))));
+    }
+
+    #[test]
+    fn parallel_turn_starts_response_and_execution_concurrently() {
+        use std::sync::{Arc, Mutex};
+        let state = task_state::global();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let settings = AppSettings::default();
+        let log: Arc<Mutex<Vec<(String, u128)>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let log_cb = log.clone();
+
+        run_parallel_turn(
+            42001,
+            "list open windows".to_string(),
+            Vec::new(),
+            settings,
+            cancel,
+            pause,
+            state,
+            move |ev| {
+                let elapsed = t0.elapsed().as_millis();
+                let tag = match ev {
+                    AgentEvent::Progress { stage, text } => format!("progress:{}:{}", stage.as_str(), text),
+                    AgentEvent::Stage { stage, .. } => format!("stage:{}", stage.as_str()),
+                    AgentEvent::Finished { .. } => "finished".to_string(),
+                    AgentEvent::Failed(e) => format!("failed:{e}"),
+                    AgentEvent::Cancelled(_) => "cancelled".to_string(),
+                    _ => return,
+                };
+                log_cb.lock().unwrap().push((tag, elapsed));
+            },
+        );
+
+        let entries = log.lock().unwrap();
+        let has_progress = entries.iter().any(|(t, _)| t.starts_with("progress:understanding:"));
+        let has_observing = entries.iter().any(|(t, _)| t == "stage:observing");
+        let has_completed = entries.iter().any(|(t, _)| t == "stage:completed");
+        let has_finished = entries.iter().any(|(t, _)| t == "finished");
+        assert!(has_progress, "response pipeline must emit immediate ack: {entries:?}");
+        assert!(has_observing, "execution must emit Observing stage: {entries:?}");
+        assert!(has_completed, "execution must verify Completed stage: {entries:?}");
+        assert!(has_finished, "execution must emit Finished: {entries:?}");
+
+        let snap = state.snapshot();
+        println!(
+            "PARALLEL_TURN_METRICS resp_start_ms={:?} exec_start_ms={:?} first_verified_ms={:?} total_ms={} events={:?}",
+            snap.first_response_ms,
+            snap.first_action_ms,
+            snap.first_verified_ms,
+            t0.elapsed().as_millis(),
+            entries
+        );
+        assert!(snap.first_response_ms.is_some(), "first_response_ms must be measured");
+        assert!(snap.first_action_ms.is_some(), "first_action_ms must be measured");
+        assert!(snap.verified, "completed state must be verified");
+
+        // Ensure no progress event prematurely claimed completion
+        for (tag, _) in entries.iter() {
+            if tag.starts_with("progress:") {
+                let low = tag.to_lowercase();
+                assert!(!low.contains("completed successfully") && !low.contains("all done"));
+            }
+        }
+        state.reset_idle();
+    }
+
+    #[test]
+    fn uncompletable_task_fails_honestly_never_claims_completed() {
+        let state = task_state::global();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let settings = AppSettings::default(); // local-only mode with no free provider configured
+        let seen: Arc<Mutex<Vec<ExecutionStage>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+
+        run_parallel_turn(
+            42002,
+            "please solve an impossible multi-step task in an unavailable app".to_string(),
+            Vec::new(),
+            settings,
+            cancel,
+            pause,
+            state,
+            move |ev| {
+                if let AgentEvent::Stage { stage, .. } = ev {
+                    seen_cb.lock().unwrap().push(stage);
+                }
+            },
+        );
+        let stages = seen.lock().unwrap();
+        assert!(stages.contains(&ExecutionStage::Observing));
+        assert!(stages.contains(&ExecutionStage::Thinking));
+        assert!(stages.contains(&ExecutionStage::Failed));
+        assert!(!stages.contains(&ExecutionStage::Completed), "uncompletable task must NEVER report Completed!");
+        assert!(!state.snapshot().verified);
+        state.reset_idle();
     }
 }

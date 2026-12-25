@@ -26,6 +26,7 @@ mod router;
 mod screen_perception;
 mod security;
 mod settings;
+mod task_state;
 mod theme;
 mod timer;
 mod uia_worker;
