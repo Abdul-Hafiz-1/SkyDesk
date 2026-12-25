@@ -4210,20 +4210,21 @@ impl SkyDeskApp {
                                 agent::controller::global().record_failure(&res.name, &call.arguments);
                             }
                             crate::task_state::global().record_error(&res.output);
-                            crate::task_state::global().set_stage(
+                            let fail_cat = agent::intent_engine::classify_failure(&res.output);
+                            let allowed = crate::task_state::global().enter_recovery(
                                 None,
-                                crate::task_state::ExecutionStage::Recovering,
-                                format!("Retrying after {} error…", res.name),
+                                fail_cat.as_str(),
+                                &res.output,
+                                fail_cat.recovery_strategy(&res.name),
                             );
-                            "failed"
+                            if allowed { "failed" } else { "recovery_exhausted" }
                         } else if res.verified {
                             crate::task_state::global().record_action_completed(res.name.clone(), true);
                             crate::task_state::global().finish_verified(None, format!("{} verified", res.name));
                             "verified"
                         } else if observed {
                             crate::task_state::global().record_action_completed(res.name.clone(), false);
-                            crate::task_state::global().set_stage(
-                                None,
+                            crate::task_state::global().exit_recovery(
                                 crate::task_state::ExecutionStage::Verifying,
                                 format!("Checking {} result…", res.name),
                             );

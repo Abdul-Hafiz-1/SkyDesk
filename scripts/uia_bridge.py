@@ -821,14 +821,27 @@ class UiaBridge:
                 if not cont.get("can_scroll_vert"):
                     continue
                 cid = cont["id"]
-                for _ in range(max(1, min(int(max_scrolls), 10))):
-                    sr = self.scroll_container(cid, "down", 2)
+                no_move_streak = 0
+                prev_v = cont.get("vert_pct", -1.0)
+                for step_idx in range(max(1, min(int(max_scrolls), 10))):
+                    # Use controlled smaller increment after initial large jumps to avoid overshooting.
+                    amt = 2 if step_idx < 3 else 1
+                    sr = self.scroll_container(cid, "down", amt)
                     scroll_steps += 1
-                    if not sr.get("moved"):
-                        break
+                    after_v = sr.get("after_v", prev_v)
+                    if not sr.get("moved") or abs(after_v - prev_v) <= 0.1:
+                        no_move_streak += 1
+                        if no_move_streak >= 1:
+                            break
+                    else:
+                        no_move_streak = 0
+                    prev_v = after_v
                     scrolled = True
                     match = find_match()
                     if match is not None:
+                        break
+                    # Stop cleanly at bottom boundary instead of repeating ineffective scrolls.
+                    if after_v >= 99.5:
                         break
                 if match is not None:
                     break

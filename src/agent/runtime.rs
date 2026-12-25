@@ -140,7 +140,9 @@ pub fn run_parallel_turn<F>(
                             if let Some(raw_prog) = task_state::progress_for_stage(ev.stage, &ev.detail) {
                                 let safe_prog =
                                     task_state::guard_response_consistency(ev.stage, ev.verified, &raw_prog);
-                                if !cancel_resp.load(Ordering::Relaxed) {
+                                if !cancel_resp.load(Ordering::Relaxed)
+                                    && state.should_emit_progress(ev.stage, &safe_prog)
+                                {
                                     if let Ok(mut f) = emit_resp.lock() {
                                         f(AgentEvent::Progress {
                                             text: safe_prog,
@@ -490,6 +492,34 @@ pub fn run_turn_controlled(
 
     let user_input = effective_input.as_str();
 
+    // Semantic outcome & collateral-change policy: understand what the user ACTUALLY wants
+    // (e.g. Windows Light Mode -> ms-settings:colors ONLY, never wallpaper/accent/theme!).
+    let semantic_plan = crate::semantic_plan::analyze_intent(user_input);
+    if let Some(sp) = &semantic_plan {
+        if let Some(clarify) = &sp.ambiguous_clarification {
+            emit_stage(shared, turn_id, ExecutionStage::Waiting, "Asking a quick clarification…", emit);
+            emit(AgentEvent::Finished {
+                reply: clarify.clone(),
+                provider: "semantic_planner".into(),
+                items: vec![],
+            });
+            return;
+        }
+        local_history.push((
+            Role::Tool,
+            format!(
+                "SEMANTIC PLAN: outcome='{}' | target='{}' | allowed='{}' | FORBIDDEN collateral={:?} | method={} | hint={} | verify='{}'",
+                sp.requested_outcome,
+                sp.target_component,
+                sp.allowed_scope,
+                sp.forbidden_collateral,
+                sp.preferred_method,
+                sp.navigation_hint,
+                sp.verification_postcondition
+            ),
+        ));
+    }
+
     // Two-level procedural knowledge & rapid targeted research gate:
     // - Never runs for deterministic fast-path ops (already returned above!).
     // - Only hits web search when unfamiliar/unclear and no fresh verified procedure exists.
@@ -798,6 +828,14 @@ pub fn run_turn_controlled(
                 arguments: rtc.arguments,
             };
             let args_preview: String = call.arguments.to_string().chars().take(120).collect();
+            // Enforce semantic collateral-change guard (e.g. block wallpaper edits during Light Mode!).
+            if let Some(sp) = &semantic_plan {
+                if let Some(violation) = crate::semantic_plan::violates_collateral_policy(sp, &call.name, &call.arguments.to_string()) {
+                    local_history.push((Role::Tool, format!("BLOCKED: {violation} Use `{}` instead.", sp.navigation_hint)));
+                    emit(AgentEvent::Status(violation));
+                    continue;
+                }
+            }
             if let Some(cur_id) = ledger.current_step().map(|s| s.id) {
                 ledger.mark_executing(cur_id);
                 ledger.save();
@@ -986,13 +1024,27 @@ pub fn run_turn_controlled(
                 let strategy = fail_cat.recovery_strategy(&res.name);
                 recoveries += 1;
                 shared.record_error(&res.output);
-                emit_stage(
-                    shared,
-                    turn_id,
-                    ExecutionStage::Recovering,
-                    format!("Retrying with another approach ({})…", fail_cat.as_str()),
-                    emit,
+                let allowed = shared.enter_recovery(
+                    Some(turn_id),
+                    fail_cat.as_str(),
+                    &res.output,
+                    strategy,
                 );
+                emit(AgentEvent::Stage {
+                    stage: if allowed { ExecutionStage::Recovering } else { ExecutionStage::Failed },
+                    detail: if allowed {
+                        format!("{}; switching to {strategy}…", fail_cat.as_str())
+                    } else {
+                        format!("Recovery limit reached: {}", res.output)
+                    },
+                });
+                if !allowed {
+                    ledger.blocker = Some(format!("Recovery exhausted ({}): {}", fail_cat.as_str(), res.output));
+                    ledger.save();
+                    emit(AgentEvent::LedgerUpdated(ledger.clone()));
+                    emit(AgentEvent::Failed(format!("Stopped after bounded recovery attempts: {}", res.output)));
+                    return;
+                }
                 diagnostics::record(
                     turn_id,
                     "recovery_hint",
