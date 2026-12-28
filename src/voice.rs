@@ -358,6 +358,9 @@ try {
             std::env::current_dir().ok().map(|d| d.join("scripts").join("tts_worker.py")),
             std::env::current_exe()
                 .ok()
+                .and_then(|e| e.parent().map(|d| d.join("scripts").join("tts_worker.py"))),
+            std::env::current_exe()
+                .ok()
                 .and_then(|e| e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|d| d.join("scripts").join("tts_worker.py"))),
             Some(crate::settings::data_dir().join("tts_worker.py")),
         ];
@@ -367,6 +370,9 @@ try {
 fn parakeet_script_path() -> Option<std::path::PathBuf> {
     let candidates = [
         std::env::current_dir().ok().map(|d| d.join("scripts").join("parakeet_stt.py")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("scripts").join("parakeet_stt.py"))),
         std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|d| d.join("scripts").join("parakeet_stt.py"))),

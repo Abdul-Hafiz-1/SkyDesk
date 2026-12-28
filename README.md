@@ -22,6 +22,24 @@ No paid subscriptions, billing accounts, or credit cards are required. Paid/tria
 - **Strict zero-cost provider waterfall:** `Groq Free Tier (openai/gpt-oss-20b)` / `Google AI Studio Gemini Free Tier (gemini-2.5-flash)` / `OpenRouter (:free)` / `Ollama (local CPU)` with 429 cooldowns, usage counters, daily budget caps, and `4.5 s` hard timeouts.
 - **Safety & privacy:** Windows DPAPI encryption for API keys, secret redaction, destructive-action confirmation gate, physical input quiet-period guard, and instant double-`Esc` kill switch.
 
+## Download (Windows 10/11 x64)
+
+**[Download Latest SkyDesk Release (ZIP)](https://github.com/Abdul-Hafiz-1/SkyDesk/releases/latest)** — free, portable, no Rust toolchain required!
+
+1. Download **`SkyDesk-v*-win64.zip`** from the [Releases page](https://github.com/Abdul-Hafiz-1/SkyDesk/releases/latest) and **extract the entire folder**.
+2. Double-click **`Launch-SkyDesk.bat`** (runs `Setup-SkyDesk.ps1` once automatically if free Python worker packages aren't installed yet).
+3. Click the **cloud-blossom orb** to speak, or click the pill / press **`Ctrl + Space`** to expand the composer and **Settings**.
+
+> Requires Windows 10/11 x64. Python 3.11+ is recommended for voice, UI Automation, and browser CDP workers (`winget install -e --id Python.Python.3.11`). Optional free API keys (Google AI Studio / Groq) are stored encrypted with Windows DPAPI — never required to try local commands.
+
+## Build from Source
+
+```powershell
+cargo test -- --test-threads=1
+cargo build --release
+.\scripts\package_release.ps1
+```
+
 ## Quick Start
 
-Run `target\release\skydesk.exe`, click the **cloud-blossom orb** to speak, or click the pill / press **`Ctrl + Space`** to expand the composer and settings.
+Run `Launch-SkyDesk.bat` (or `target\release\skydesk.exe`), click the **cloud-blossom orb** to speak, or click the pill / press **`Ctrl + Space`** to expand the composer and settings.

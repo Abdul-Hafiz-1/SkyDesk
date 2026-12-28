@@ -1,0 +1,73 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Python worker syntax
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m py_compile scripts/gemini_live.py scripts/cdp_bridge.py scripts/uia_bridge.py scripts/parakeet_stt.py scripts/tts_worker.py
+
+      - name: Run unit tests
+        run: cargo test -- --test-threads=1
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package portable Windows ZIP
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          ./scripts/package_release.ps1 -Version $tag
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: skydesk-win64
+          path: |
+            dist/SkyDesk-*-win64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: SkyDesk ${{ github.event.inputs.tag || github.ref_name }} (Windows 11 x64)
+          generate_release_notes: true
+          files: |
+            dist/SkyDesk-*-win64.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ## Download SkyDesk (Free Windows 11 Desktop AI Assistant)
+
+            1. Download **`SkyDesk-*-win64.zip`** below and **extract the entire folder** (e.g. to `C:\Apps\SkyDesk\`).
+            2. Double-click **`Launch-SkyDesk.bat`** (automatically installs the free Python worker packages on first run if Python 3.11+ is installed).
+            3. Optional: Click the pill / press **`Ctrl + Space`** → **Settings** to paste a free Google AI Studio (Gemini) or Groq API key (encrypted locally via Windows DPAPI).
+
+            > **Zero cost:** No paid APIs, subscriptions, or billing accounts are required.
+            > Verify integrity using `SHA256SUMS.txt`.

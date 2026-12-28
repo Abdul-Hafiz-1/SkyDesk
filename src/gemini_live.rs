@@ -108,6 +108,7 @@ pub fn parse_live_event(line: &str) -> Option<LiveEvent> {
 fn script_path() -> Option<PathBuf> {
     let candidates = [
         std::env::current_dir().ok().map(|d| d.join("scripts").join("gemini_live.py")),
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("scripts").join("gemini_live.py"))),
         std::env::current_exe().ok().and_then(|e| {
             e.parent()
                 .and_then(|p| p.parent())

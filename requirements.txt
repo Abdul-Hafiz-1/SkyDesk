@@ -1,0 +1,10 @@
+# Free, open-source Python worker dependencies for SkyDesk (Windows 11 x64)
+# Core real-time voice, browser CDP, and Windows UI Automation:
+websockets>=12.0
+sounddevice>=0.4.6
+numpy>=1.26.0
+pywinauto>=0.6.8
+
+# Optional offline speech recognition (Parakeet TDT 0.6B v2 INT8 ONNX) & offline TTS:
+onnx-asr[cpu,hub]>=0.7.0
+piper-tts>=1.2.0

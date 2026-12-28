@@ -139,6 +139,7 @@ pub fn shutdown() {
 fn script_path() -> Option<PathBuf> {
     let candidates = [
         std::env::current_dir().ok().map(|d| d.join("scripts").join("cdp_bridge.py")),
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("scripts").join("cdp_bridge.py"))),
         std::env::current_exe().ok().and_then(|e| {
             e.parent()
                 .and_then(|p| p.parent())
